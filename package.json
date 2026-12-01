@@ -1,0 +1,27 @@
+{
+  "name": "taskmaster-desktop",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Task Master desktop browser for interactive agents",
+  "main": "src/main.cjs",
+  "scripts": {
+    "start": "electron .",
+    "test": "node --test test/*.test.cjs",
+    "test:desktop": "electron . --smoke",
+    "dist": "electron-builder --win nsis --x64"
+  },
+  "devDependencies": {
+    "electron": "45.5.0",
+    "electron-builder": "26.18.0"
+  },
+  "build": {
+    "appId": "site.npctech.taskmaster.desktop",
+    "productName": "TaskMaster Desktop",
+    "artifactName": "TaskMaster-Desktop-${version}-${arch}-Setup.${ext}",
+    "directories": { "output": "dist" },
+    "files": ["src/**/*", "tools/**/*", "test/desktop-smoke.cjs", "package.json"],
+    "extraResources": [{ "from": "tools/taskmaster.cmd", "to": "taskmaster.cmd" }],
+    "win": { "target": "nsis" },
+    "nsis": { "oneClick": true, "perMachine": false }
+  }
+}

@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>销售报表演示</title>
+  <style>
+    * { box-sizing: border-box; }
+    body { margin: 0; font: 15px/1.55 "Segoe UI", "Microsoft YaHei", sans-serif; color: #192d30; background: #ecf1ed; min-height: 100vh; }
+    main { margin: auto; max-width: 1060px; padding: 48px 40px 56px; }
+    h1 { margin: 0 0 5px; font-size: 36px; letter-spacing: -.04em; }
+    h2 { font-size: 17px; margin: 0; }
+    p { color: #4b6260; margin: 0; }
+    header { margin-bottom: 29px; }
+    .panel { background: white; border: 1px solid #d7e1db; border-radius: 17px; padding: 23px 26px; }
+    table { width: 100%; border-collapse: collapse; margin-top: 10px; text-align: left; }
+    th, td { padding: 15px 12px; border-bottom: 1px solid #ebefee; }
+    thead th { color: #48605e; font-weight: 600; font-size: 13px; }
+    tbody th { font-weight: 650; }
+    button { border: 1px solid #a8cbb4; background: #e6f6e9; color: #123b2d; border-radius: 8px; padding: 8px 16px; cursor: pointer; }
+    #result { min-height: 24px; margin-top: 16px; color: #176847; font-weight: 650; }
+  </style>
+</head>
+<body>
+  <main>
+    <header>
+      <h1>销售报表</h1>
+      <p>任务大师本地演示</p>
+    </header>
+    <section class="panel">
+      <h2>月度报表</h2>
+      <table>
+        <thead><tr><th scope="col">报表</th><th scope="col">范围</th><th scope="col">操作</th></tr></thead>
+        <tbody>
+          <tr><th scope="row">10 月销售报表</th><td>10 月 1–31 日</td><td><button data-month="10">下载</button></td></tr>
+          <tr><th scope="row">11 月销售报表</th><td>11 月 1–30 日</td><td><button data-month="11">下载</button></td></tr>
+          <tr><th scope="row">12 月销售报表</th><td>12 月 1–31 日</td><td><button data-month="12">下载</button></td></tr>
+        </tbody>
+      </table>
+      <p id="result" role="status"></p>
+    </section>
+  </main>
+  <script>
+    document.querySelector('tbody').addEventListener('click', event => {
+      const month = event.target.closest('button')?.dataset.month;
+      if (!month) return;
+      document.querySelector('#result').textContent = '已请求 ' + month + ' 月销售报表';
+      const link = document.createElement('a');
+      link.href = '/report/' + month;
+      link.download = 'sales-' + month + '.csv';
+      link.click();
+    });
+  </script>
+</body>
+</html>

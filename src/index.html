@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' data:; script-src 'self'; style-src 'self'; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'">
+  <title>任务大师</title>
+  <link rel="stylesheet" href="desktop.css">
+  <script src="desktop.js" defer></script>
+</head>
+<body>
+  <nav class="appbar" aria-label="应用工具栏">
+    <div class="identity"><span class="logo" aria-hidden="true">T</span><span>任务大师</span></div>
+    <button class="nav-link" id="overviewLink">窗口总览</button>
+    <div class="top-actions">
+      <button class="quiet" id="jobsLink">后台任务</button>
+      <button class="quiet" id="settingsLink">模型设置</button>
+    </div>
+  </nav>
+  <main id="overview">
+    <header class="page-header">
+      <div><h1>浏览器窗口</h1><p id="windowCount"></p></div>
+      <button id="newWindow" class="solid"><span aria-hidden="true">＋</span> 新建窗口</button>
+    </header>
+    <section id="grid" class="grid" aria-label="已打开的浏览器窗口"></section>
+  </main>
+  <main id="focused" hidden>
+    <header class="toolbar">
+      <button id="minimize" class="quiet" type="button">↙ 最小化</button>
+      <button id="back" class="icon" type="button" aria-label="返回上一页">‹</button>
+      <button id="reload" class="icon" type="button" aria-label="刷新网页">↻</button>
+      <form id="addressForm" class="address">
+        <label class="sr" for="address">网页地址</label>
+        <input id="address" type="text" spellcheck="false" placeholder="输入网页地址">
+      </form>
+      <button id="batchMode" class="quiet" type="button" aria-pressed="false">打开批量模式</button>
+      <button id="manual" class="quiet" type="button">手动接管</button>
+    </header>
+    <section class="workbench">
+      <div id="browserPanel" class="browser-panel" aria-label="内置浏览器"><p>在地址栏输入网页地址。</p></div>
+      <aside class="assistant" aria-label="Agent">
+        <header class="assistant-header"><h2>Agent</h2><span id="focusStatus" class="badge">就绪</span></header>
+        <div class="assistant-body">
+          <p id="currentTask" role="status"></p>
+          <button class="text-action" type="button" id="demoTask" hidden>下载 11 月销售报表</button>
+          <button class="text-action" type="button" id="download" hidden></button>
+          <dl id="metrics" class="metrics" hidden></dl>
+        </div>
+        <form id="agentForm" class="command">
+          <label class="sr" for="task">告诉 Agent 要做什么</label>
+          <textarea id="task" rows="3" maxlength="1200" placeholder="告诉 Agent 要做什么"></textarea>
+          <div class="command-end"><button id="stopAgent" class="quiet" type="button" hidden>停止</button><button class="solid" id="runAgent">执行 <span aria-hidden="true">↑</span></button></div>
+        </form>
+      </aside>
+    </section>
+  </main>
+  <dialog id="settingsDialog" aria-labelledby="settingsTitle">
+    <form id="settingsForm">
+      <div class="modal-header"><h1 id="settingsTitle">模型设置</h1><button type="button" data-close class="icon" aria-label="关闭">×</button></div>
+      <label>模型地址<input id="modelEndpoint" autofocus placeholder="https://…/v1" type="url"></label>
+      <label>模型名称<input id="modelName" placeholder="模型标识" type="text"></label>
+      <label>API 密钥<input id="modelKey" type="password" autocomplete="off"></label>
+      <p class="form-error" id="settingsError" role="status"></p>
+      <footer><button type="button" class="quiet" data-close>取消</button><button class="solid">保存</button></footer>
+    </form>
+  </dialog>
+  <dialog id="jobsDialog" aria-labelledby="jobsTitle">
+    <div class="modal-header"><h1 id="jobsTitle">后台任务</h1><button type="button" data-close class="icon" aria-label="关闭">×</button></div>
+    <div id="jobList"></div>
+  </dialog>
+  <p id="toast" role="status" hidden></p>
+</body>
+</html>
