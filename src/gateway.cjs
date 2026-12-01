@@ -9,7 +9,9 @@ const { randomBytes, timingSafeEqual } = require('node:crypto');
 const HOST = '127.0.0.1';
 const ROUTE = '/command';
 const MAX_REQUEST = 128 * 1024;
-const ACTIONS = new Set(['list', 'observe', 'act', 'batch', 'status', 'jobs', 'submitJob', 'resumeJob', 'stopJob']);
+const MAX_RESPONSE = 768 * 1024;
+const ACTIONS = new Set(['list', 'observe', 'find', 'wait', 'capture', 'extract', 'feed', 'act', 'batch', 'status',
+  'crawl', 'crawlRows', 'jobs', 'submitJob', 'resumeJob', 'stopJob']);
 
 function defaultEndpointFile(env = process.env) {
   if (env.TASKMASTER_ENDPOINT_FILE) return path.resolve(env.TASKMASTER_ENDPOINT_FILE);
@@ -18,10 +20,16 @@ function defaultEndpointFile(env = process.env) {
 }
 
 function reply(response, status, data) {
-  const body = JSON.stringify(data);
+  let body = JSON.stringify(data);
+  let bytes = Buffer.byteLength(body);
+  if (bytes > MAX_RESPONSE) {
+    status = 413;
+    body = JSON.stringify({ code: 'response_limit', error: 'Result exceeds the response limit; narrow the scope or reduce the limit' });
+    bytes = Buffer.byteLength(body);
+  }
   response.writeHead(status, {
     'Content-Type': 'application/json; charset=utf-8',
-    'Content-Length': Buffer.byteLength(body),
+    'Content-Length': bytes,
     'Cache-Control': 'no-store',
     'X-Content-Type-Options': 'nosniff',
   });
@@ -121,4 +129,4 @@ async function startGateway({ dispatch, endpointFile = defaultEndpointFile() }) 
   return { close, endpointFile };
 }
 
-module.exports = { HOST, ROUTE, MAX_REQUEST, defaultEndpointFile, startGateway };
+module.exports = { HOST, ROUTE, MAX_REQUEST, MAX_RESPONSE, defaultEndpointFile, startGateway };

@@ -32,8 +32,15 @@ function runningJob(id) {
 }
 function jobProgress(job) {
   if (typeof job?.progress === 'string') return job.progress;
-  const { done, total } = job?.progress || {};
-  if (Number.isFinite(done) && Number.isFinite(total)) return `${done} / ${total}`;
+  const { done, total, succeeded, failed, rowsPerSecond } = job?.progress || {};
+  if (Number.isFinite(done) && Number.isFinite(total)) {
+    if (job.kind === 'crawl' && Number.isFinite(rowsPerSecond)) {
+      return job.status === 'completed'
+        ? `已采集 ${succeeded} 条${failed ? ` · ${failed} 条失败` : ''}`
+        : `采集 ${done} 条 · ${rowsPerSecond.toFixed(1)} 条/秒`;
+    }
+    return `${done} / ${total}`;
+  }
   return job?.purpose || job?.project?.purpose || '';
 }
 function createCard(entry) {

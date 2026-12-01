@@ -1,6 +1,6 @@
 {
   "name": "taskmaster-desktop",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "description": "Task Master desktop browser for interactive agents",
   "main": "src/main.cjs",
@@ -8,6 +8,7 @@
     "start": "electron .",
     "test": "node --test test/*.test.cjs",
     "test:desktop": "electron . --smoke",
+    "test:frames": "electron test/oopif-smoke.cjs",
     "dist": "electron-builder --win nsis --x64"
   },
   "devDependencies": {
@@ -18,10 +19,30 @@
     "appId": "site.npctech.taskmaster.desktop",
     "productName": "TaskMaster Desktop",
     "artifactName": "TaskMaster-Desktop-${version}-${arch}-Setup.${ext}",
-    "directories": { "output": "dist" },
-    "files": ["src/**/*", "tools/**/*", "test/desktop-smoke.cjs", "package.json"],
-    "extraResources": [{ "from": "tools/taskmaster.cmd", "to": "taskmaster.cmd" }],
-    "win": { "target": "nsis" },
-    "nsis": { "oneClick": true, "perMachine": false }
+    "directories": {
+      "output": "dist"
+    },
+    "files": [
+      "src/**/*",
+      "tools/**/*",
+      "test/desktop-smoke.cjs",
+      "package.json"
+    ],
+    "extraResources": [
+      {
+        "from": "tools/taskmaster.cmd",
+        "to": "taskmaster.cmd"
+      }
+    ],
+    "win": {
+      "target": "nsis"
+    },
+    "nsis": {
+      "oneClick": true,
+      "perMachine": false
+    }
+  },
+  "dependencies": {
+    "htmlparser2": "10.0.0"
   }
 }

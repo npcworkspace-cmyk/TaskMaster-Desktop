@@ -1,0 +1,129 @@
+'use strict';
+
+const MAX_IMAGE_BYTES = 160 * 1024;
+const MAX_IMAGE_SIDE = 1280;
+const DEFAULT_IMAGE_BYTES = 96 * 1024;
+const DEFAULT_IMAGE_SIDE = 768;
+const SCREENSHOT_TIMEOUT_MS = 3000;
+
+function captureError(code, message) {
+  return Object.assign(Error(message), { code });
+}
+
+function bounded(value, fallback, min, max, label) {
+  if (value === undefined) return fallback;
+  if (!Number.isInteger(value) || value < min || value > max) {
+    throw captureError('capture_invalid', `${label} must be an integer from ${min} to ${max}`);
+  }
+  return value;
+}
+
+function clipToViewport(rect, viewport) {
+  const width = viewport?.width ?? viewport?.clientWidth;
+  const height = viewport?.height ?? viewport?.clientHeight;
+  if (!rect || ![rect.x, rect.y, rect.width, rect.height, width, height].every(Number.isFinite) ||
+      rect.width <= 0 || rect.height <= 0 || width <= 0 || height <= 0) {
+    throw captureError('capture_invalid', 'Expected a positive crop and visible viewport');
+  }
+  const x = Math.max(0, rect.x);
+  const y = Math.max(0, rect.y);
+  const right = Math.min(width, rect.x + rect.width);
+  const bottom = Math.min(height, rect.y + rect.height);
+  if (right <= x || bottom <= y) throw captureError('capture_not_visible', 'The selected region is outside the viewport');
+  return { x, y, width: right - x, height: bottom - y };
+}
+
+function jpegDimensions(buffer) {
+  if (buffer.length < 4 || buffer[0] !== 0xff || buffer[1] !== 0xd8) return null;
+  const isFrame = marker => marker >= 0xc0 && marker <= 0xcf && ![0xc4, 0xc8, 0xcc].includes(marker);
+  let offset = 2;
+  while (offset + 3 < buffer.length && buffer[offset] === 0xff) {
+    while (buffer[offset] === 0xff) offset++;
+    const marker = buffer[offset++];
+    if (marker === 0xda || marker === 0xd9 || offset + 2 > buffer.length) return null;
+    if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) continue;
+    const length = buffer.readUInt16BE(offset);
+    if (length < 2 || offset + length > buffer.length) return null;
+    if (isFrame(marker) && length >= 7) {
+      const height = buffer.readUInt16BE(offset + 3);
+      const width = buffer.readUInt16BE(offset + 5);
+      return width > 0 && height > 0 ? { width, height } : null;
+    }
+    offset += length;
+  }
+  return null;
+}
+
+async function screenshot(send, params, deadline) {
+  const remaining = Math.ceil(deadline - performance.now());
+  const timeoutError = () => captureError('capture_timeout', 'No rendered crop was available in time');
+  if (remaining <= 0) throw timeoutError();
+  let timer;
+  try {
+    return await Promise.race([send('Page.captureScreenshot', params), new Promise((_, reject) => {
+      timer = setTimeout(() => reject(timeoutError()), remaining);
+    })]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function captureRegion({ engine, options = {} }) {
+  const { ref, rect: requested, revision } = options;
+  if (typeof revision !== 'string' || !revision || revision.length > 128 ||
+      (ref === undefined) === (requested === undefined) ||
+      (ref !== undefined && (typeof ref !== 'string' || !ref || ref.length > 128))) {
+    throw captureError('capture_invalid', 'Provide the current revision and exactly one ref or rect');
+  }
+  if (requested && ![requested.x, requested.y, requested.width, requested.height].every(Number.isFinite)) {
+    throw captureError('capture_invalid', 'Crop coordinates must be finite numbers');
+  }
+  if (requested !== undefined && (!requested || requested.width <= 0 || requested.height <= 0)) {
+    throw captureError('capture_invalid', 'Crop width and height must be positive');
+  }
+  let quality = bounded(options.quality, 60, 35, 85, 'quality');
+  const maxWidth = bounded(options.maxWidth, DEFAULT_IMAGE_SIDE, 16, MAX_IMAGE_SIDE, 'maxWidth');
+  const maxHeight = bounded(options.maxHeight, DEFAULT_IMAGE_SIDE, 16, MAX_IMAGE_SIDE, 'maxHeight');
+  const maxBytes = bounded(options.maxBytes, DEFAULT_IMAGE_BYTES, 4096, MAX_IMAGE_BYTES, 'maxBytes');
+
+  const resolved = await engine.resolveCaptureRegion(options);
+  if (resolved?.revision !== revision) throw captureError('stale_ref', 'Read the latest snapshot before capturing');
+  const { viewport, scroll, verify } = resolved;
+  const rect = clipToViewport(resolved.rect, viewport);
+  const scrollX = scroll?.x ?? viewport.pageX ?? 0;
+  const scrollY = scroll?.y ?? viewport.pageY ?? 0;
+  const x = scrollX + rect.x;
+  const y = scrollY + rect.y;
+  if (![x, y].every(Number.isFinite)) throw captureError('capture_invalid', 'Invalid viewport position');
+
+  const send = resolved.send ?? ((method, params) => engine.command(method, params));
+  const dpr = Number.isFinite(resolved.dpr) && resolved.dpr >= 1 ? resolved.dpr : 1;
+  let scale = Math.min(1, maxWidth / (dpr * rect.width), maxHeight / (dpr * rect.height));
+  const deadline = performance.now() + SCREENSHOT_TIMEOUT_MS;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    await verify?.();
+    const { data } = await screenshot(send, {
+      format: 'jpeg', quality, fromSurface: true, captureBeyondViewport: false, optimizeForSpeed: true,
+      clip: { x, y, width: rect.width, height: rect.height, scale },
+    }, deadline);
+    await verify?.();
+    if (typeof data !== 'string' || data.length > 8 * 1024 * 1024) {
+      throw captureError('capture_limit', 'Chromium produced an invalid or excessively large crop');
+    }
+    const buffer = Buffer.from(data, 'base64');
+    const dimensions = jpegDimensions(buffer);
+    if (!dimensions) throw captureError('capture_failed', 'Chromium did not return a JPEG crop');
+    const { width, height } = dimensions;
+    const bytes = buffer.length;
+    if (width <= maxWidth && height <= maxHeight && bytes <= maxBytes) {
+      return { type: 'image', mimeType: 'image/jpeg', data, width, height, bytes, revision, rect,
+        ...(ref ? { ref } : {}) };
+    }
+    const ratio = Math.min(maxWidth / width, maxHeight / height, Math.sqrt(maxBytes / bytes));
+    scale *= 0.9 * ratio;
+    quality = Math.max(35, quality - 8);
+  }
+  throw captureError('capture_limit', 'The region could not fit the image limits. Use a smaller crop.');
+}
+
+module.exports = { MAX_IMAGE_BYTES, MAX_IMAGE_SIDE, captureRegion, jpegDimensions };

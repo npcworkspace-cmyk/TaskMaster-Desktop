@@ -10,6 +10,7 @@ Windows 应用内置 Chromium。每个浏览器窗口独立保存登录状态，
 npm ci
 npm run start
 npm test
+npm run test:frames
 npm run dist
 ```
 
@@ -38,12 +39,33 @@ node tools/taskmaster.cjs click <窗口ID> <元素引用> --revision <快照版�
 
 CLI/MCP 共用窗口和引用版本。MCP 工具返回小结果，可用 `since` 请求增量。Windows 的端点路径默认为 `%APPDATA%/TaskMaster Desktop/endpoint.json`，设置 `TASKMASTER_ENDPOINT_FILE` 可切换到隔离实例。
 
+`find` 按当前任务查找少量候选，带回控件所在行的上下文和页面版本。`click --op` 可携带调用方生成的动作 ID，超时重连时同一 ID 只重放已有回执。近期回执保存在当前执行器内。`wait` 可等待文本、页面地址、元素状态或文件完成。`capture` 给出按元素或视口矩形裁切的 JPEG。`extract` 按 CSS 选择器和字段类型读当前页的数据，支持分批读取。
+
+跨站 iframe 的观察和输入走对应 Chromium 调试会话。可用 `--frame` 指定字段读取范围或等待对象。截图的矩形使用顶层视口坐标。跨进程子框架中的元素可通过覆盖该子框架的顶层矩形截图。
+
+```powershell
+node tools/taskmaster.cjs find <窗口ID> "下载 11 月销售报表" --role button --limit 3
+node tools/taskmaster.cjs capture <窗口ID> <元素引用> --revision <快照版本> --output target.jpg
+```
+
 ## 后台批量
 
 Agent 可以建议启用。客户在对应窗口点击「打开批量模式」后，调度器才接收该窗口的 MJS，并要求任务明确需要后台与自定义逻辑，同时填写目的、范围、停止条件、输出和恢复方式。关闭批量模式后，已经接受的任务继续跑，新的任务需要重新开启。后台任务面板支持停止和续跑。
 
 MJS 导出 `run` 函数，通过受控的 `observe`、`act`、`checkpoint` 和 `progress` 操作本机执行器。持久任务数据在用户数据目录的 `jobs` 下。
 
+内置采集也使用当前窗口的「打开批量模式」。Agent 选择 `render:"http"` 并指定 URL，就能直接处理 HTML、JSON 和文本。对必须执行 JavaScript 的网页可选 `render:"browser"`，设 `readySelector` 来等待真实数据就绪。Chromium 采集用独立会话，省去图片、字体和媒体请求。两个模式都记录逐页来源、结果与错误。完整内容保存在 NDJSON。`crawl-rows` 使用行游标分页，每一页约束在 64 KiB，并用字节位置索引重复寻址。
+
+```powershell
+$crawlConfig = @{ seeds = @('https://your-site.example/feed.json'); render = 'http'; maxPages = 10; concurrency = 4 } | ConvertTo-Json -Compress
+node tools/taskmaster.cjs crawl <窗口ID> $crawlConfig
+node tools/taskmaster.cjs crawl-rows <窗口ID> <任务ID> --limit 20
+```
+
+只操作网页的 MCP 客户端可在 `mcp` 参数后加 `--toolset interactive`。只跑内置采集用 `--toolset crawl`。需要浏览器交互和 MJS 后台任务时，用默认的完整工具集。
+
+页面已经通过 XHR 或 Fetch 收到数据时，`feed` 可以按当前页面同源路径收集原始 JSON。先启动观察，再让网站执行原有操作，之后分页读结果。其作用域和缓存随当前文档结束，观察期间只收指定路径下已完成的 JSON 响应。
+
 ## Chromium 深度改造
 
-`chromium` 中保存精简快照协议的 Blink/Chromium 源码补丁和构建步骤。浏览器服务会自动探测新接口，实测返回结果可通过 `source` 区分原生精简构建和标准 Chromium。
+`chromium` 中保存 Blink/Chromium 和 Electron 的源码补丁、构建步骤与原生验收。浏览器服务会探测 APC、精简 AX 和原生命中校验接口，快照的 `source` 区分原生路径与标准 Chromium。默认安装器使用标准 Electron。

@@ -5,6 +5,10 @@ const { readFile, writeFile, mkdir, rename } = require('node:fs/promises');
 const path = require('node:path');
 const { BrowserEngine } = require('./browser.cjs');
 const { JobManager } = require('./jobs.cjs');
+const { CrawlManager, crawlSummary } = require('./crawl.cjs');
+const { CrawlBrowserPool } = require('./crawl-browser.cjs');
+const { captureRegion } = require('./visual.cjs');
+const { NetworkJsonTap } = require('./network-json.cjs');
 const { startGateway } = require('./gateway.cjs');
 const { runAgent } = require('./agent.cjs');
 
@@ -16,7 +20,8 @@ if (process.argv.includes('--smoke') && !isSmoke) {
 }
 if (process.env.TASKMASTER_DATA_DIR) app.setPath('userData', process.env.TASKMASTER_DATA_DIR);
 const windows = new Map();
-let host, jobs, gateway, demo, demoBase, activeId, layout, previewTimer;
+const demoStats = { crawlerMediaRequests: 0 };
+let host, jobs, crawls, crawlBrowser, gateway, demo, demoBase, activeId, layout, previewTimer;
 let settings = {};
 let stateWrite = Promise.resolve();
 let previewIndex = 0;
@@ -74,14 +79,27 @@ function updateView() {
     height: Math.max(0, Math.min(height - y, Math.round(layout.height)))
   });
   host.contentView.addChildView(entry.view);
+  entry.parked = false;
   entry.engine.presented = true;
   entry.view.setVisible(true);
 }
 function parkView(entry) {
+  entry.parked = true;
   entry.engine.presented = false;
-  entry.view.setVisible(false);
+  entry.view.setVisible(Boolean(entry.surfaceLeases));
   host.contentView.removeChildView(entry.view);
   host.contentView.addChildView(entry.view, 0);
+}
+function useParkedSurface(entry) {
+  if (!entry.parked || activeId === entry.id || !host?.isVisible() || host.isMinimized()) return null;
+  entry.surfaceLeases = (entry.surfaceLeases || 0) + 1;
+  entry.view.setVisible(true);
+  return () => {
+    entry.surfaceLeases -= 1;
+    if (!entry.surfaceLeases && entry.parked && activeId !== entry.id && !entry.view.webContents.isDestroyed()) {
+      entry.view.setVisible(false);
+    }
+  };
 }
 function selectWindow(id) {
   if (activeId) {
@@ -97,12 +115,11 @@ function selectWindow(id) {
 }
 async function refreshPreview(entry) {
   if (!entry || entry.previewing || entry.url === 'about:blank' || entry.view.webContents.isDestroyed()) return;
-  if (entry.agent || jobs?.owns(entry.id)) return;
+  if (entry.agent || backgroundOwns(entry.id)) return;
   entry.previewing = true;
-  const parked = activeId !== entry.id;
+  const release = useParkedSurface(entry);
   try {
-    if (parked) {
-      entry.view.setVisible(true);
+    if (release) {
       await new Promise(resolve => setTimeout(resolve, 35));
     }
     const image = await entry.engine.preview();
@@ -118,7 +135,7 @@ async function refreshPreview(entry) {
     }
   } catch {}
   finally {
-    if (parked && activeId !== entry.id && !entry.view.webContents.isDestroyed()) entry.view.setVisible(false);
+    release?.();
     entry.previewing = false;
   }
 }
@@ -134,6 +151,7 @@ async function createWindow({ id = randomUUID(), title = '新浏览器窗口', u
     id, view, title, url: 'about:blank', engine: new BrowserEngine({ view, id }), batchEnabled: false,
     status: 'ready', task: '', manual: false, queue: Promise.resolve()
   };
+  entry.engine.nativeSurface = () => useParkedSurface(entry);
   parkView(entry);
   windows.set(id, entry);
   const page = view.webContents;
@@ -177,30 +195,63 @@ function withWindow(entry, callback) {
   entry.queue = result.catch(() => {});
   return result;
 }
+function allJobs(id) {
+  return [...(jobs?.list(id) || []), ...(crawls?.summaries(id) || [])]
+    .sort((left, right) => String(right.createdAt).localeCompare(String(left.createdAt)));
+}
+function backgroundOwns(id) {
+  return jobs?.owns(id) || crawls?.owns(id);
+}
+function isCrawl(jobId) {
+  return crawls?.has(jobId);
+}
+function backgroundChanged(job) {
+  emit('jobs', allJobs());
+  const entry = windows.get(job.windowId);
+  if (entry) report(entry);
+  if (isCrawl(job.id) && !['running', 'stopping', 'queued'].includes(job.status)) crawlBrowser?.closeJob(job.id);
+}
 function publicState() {
   return {
-    windows: [...windows.values()].map(publicWindow), jobs: jobs?.list() || [],
+    windows: [...windows.values()].map(publicWindow), jobs: allJobs(),
     configured: Boolean(settings.endpoint && settings.model), demoUrl: demoBase,
     chromium: process.versions.chrome, activeId
   };
 }
 async function dispatch(action, args = {}, source = 'external') {
   if (action === 'list') return [...windows.values()].map(publicWindow);
-  if (action === 'jobs') return jobs.list(args.id);
-  if (action === 'stopJob') return jobs.stop(args.jobId);
+  if (action === 'jobs') return allJobs(args.id);
+  if (action === 'stopJob') return isCrawl(args.jobId) ? crawls.stop(args.jobId).then(crawlSummary) : jobs.stop(args.jobId);
   const entry = entryFor(args.id);
-  if (action === 'status') return { ...publicWindow(entry), jobs: jobs.list(args.id) };
-  if (action === 'submitJob' || action === 'resumeJob') {
+  if (action === 'status') return { ...publicWindow(entry), jobs: allJobs(args.id) };
+  if (action === 'crawlRows') return crawls.rows(args);
+  if (action === 'submitJob' || action === 'resumeJob' || action === 'crawl') {
     return withWindow(entry, () => {
-      if (entry.agent || entry.manual) throw Error('请等当前操作结束，或交回 Agent 控制。');
+      if ((entry.agent && source !== 'agent') || entry.manual || backgroundOwns(entry.id)) {
+        throw Error('请等当前操作结束，或交回 Agent 控制。');
+      }
+      if (action === 'crawl') return crawls.submit(args).then(crawlSummary);
+      if (action === 'resumeJob' && isCrawl(args.jobId)) return crawls.resume(args).then(crawlSummary);
       return action === 'submitJob' ? jobs.submit(args) : jobs.resume(args);
     });
   }
   if (action === 'observe') return withWindow(entry, () => entry.engine.observe(args));
+  if (action === 'find') return withWindow(entry, () => entry.engine.find(args));
+  if (action === 'extract') return withWindow(entry, () => entry.engine.extract(args));
+  if (action === 'wait') return entry.engine.wait(args);
+  if (action === 'feed') {
+    entry.feed ||= new NetworkJsonTap({ engine: entry.engine });
+    return withWindow(entry, () => entry.feed.request(args));
+  }
+  if (action === 'capture') return withWindow(entry, () => entry.engine.enqueue(async () => {
+    const release = useParkedSurface(entry);
+    try { return await captureRegion({ engine: entry.engine, options: args }); }
+    finally { release?.(); }
+  }));
   if (action === 'image' && source === 'agent') return withWindow(entry, () => entry.engine.preview());
   if (action !== 'act' && action !== 'batch') throw Error('未知浏览器指令。');
   return withWindow(entry, async () => {
-    if (jobs.owns(entry.id)) throw Error('当前窗口有后台任务在运行。');
+    if (backgroundOwns(entry.id)) throw Error('当前窗口有后台任务在运行。');
     if (entry.agent && source !== 'agent') throw Error('当前窗口有 Agent 正在操作。');
     if (entry.manual && source !== 'human') throw Error('当前窗口由用户接管。');
     const group = action === 'batch' ? args.steps : [args];
@@ -224,6 +275,20 @@ async function dispatch(action, args = {}, source = 'external') {
 async function serveDemo() {
   const html = await readFile(path.join(__dirname, 'demo.html'));
   demo = createServer((req, res) => {
+    if (req.url === '/sample/feed') {
+      res.setHeader('content-type', 'application/json; charset=utf-8');
+      return res.end(JSON.stringify({ records: [{ name: '11 月公开样本', count: 12 }] }));
+    }
+    if (/^\/sample\/rendered(?:\?row=\d{1,2})?$/.test(req.url)) {
+      const row = new URL(req.url, 'http://127.0.0.1').searchParams.get('row') || '0';
+      res.setHeader('content-type', 'text/html; charset=utf-8');
+      return res.end('<meta charset=utf-8><title>渲染样本</title><img src="/sample/media"><main></main><script>setTimeout(() => {const row=document.createElement("p");row.id="generated";row.textContent="Chromium 生成记录 ' +
+        row + '";document.querySelector("main").append(row);},55);</script>');
+    }
+    if (req.url === '/sample/media') {
+      demoStats.crawlerMediaRequests += 1;
+      return res.writeHead(204).end();
+    }
     const match = /^\/report\/(10|11|12)$/.exec(req.url);
     if (match) {
       const month = match[1];
@@ -248,7 +313,7 @@ function modelEndpoint(raw) {
   return endpoint.href.replace(/\/$/, '');
 }
 async function agentStart(entry, task) {
-  if (entry.agent || jobs.owns(entry.id) || entry.manual) throw Error('请先结束当前操作。');
+  if (entry.agent || backgroundOwns(entry.id) || entry.manual) throw Error('请先结束当前操作。');
   if (typeof task !== 'string' || !task.trim() || task.length > 1200) throw Error('请输入有效指令，最多 1200 个字符。');
   const controller = new AbortController();
   entry.agent = controller;
@@ -287,7 +352,7 @@ async function shellRequest(action, args) {
     }
     case 'manual': {
       const entry = entryFor(args.id);
-      if (jobs.owns(args.id)) throw Error('请先停止该窗口的后台任务。');
+      if (backgroundOwns(args.id)) throw Error('请先停止该窗口的后台任务。');
       if (!entry.manual) entry.agent?.abort();
       report(entry, { manual: !entry.manual, status: entry.manual ? 'ready' : 'manual' });
       return entry.manual;
@@ -342,11 +407,12 @@ async function start() {
     }
     return shellRequest(action, args);
   });
-  jobs = new JobManager({ root: dataPath('jobs'), getWindow: id => windows.get(id), onChange: job => {
-    emit('jobs', jobs.list());
-    const entry = windows.get(job.windowId || job.idWindow || job.browserId);
-    if (entry) report(entry);
-  } });
+  jobs = new JobManager({ root: dataPath('jobs'), getWindow: id => windows.get(id), onChange: backgroundChanged });
+  crawlBrowser = new CrawlBrowserPool();
+  crawls = new CrawlManager({
+    root: dataPath('crawler'), getWindow: id => windows.get(id), onChange: backgroundChanged,
+    browserPage: details => crawlBrowser.page(details)
+  });
   await host.loadFile(path.join(__dirname, 'index.html'));
   const existing = isSmoke ? [] : await readJson(dataPath('windows.json'), []);
   if (!existing.length) await createWindow({ title: '销售报表演示', url: '@demo' });
@@ -367,7 +433,7 @@ async function start() {
   if (isSmoke) {
     const { smoke } = require('../test/desktop-smoke.cjs');
     host.showInactive();
-    await smoke({ host, windows, dispatch, createWindow, shellRequest, demoBase, gateway });
+    await smoke({ host, windows, dispatch, createWindow, shellRequest, demoBase, demoStats, gateway });
     app.quit();
   }
 }
@@ -376,8 +442,13 @@ app.on('before-quit', event => {
   event.preventDefault();
   quitting = true;
   clearInterval(previewTimer);
-  for (const entry of windows.values()) entry.agent?.abort();
-  Promise.allSettled([jobs?.close(), gateway?.close(), stateWrite]).finally(() => {
+  const feedStops = [];
+  for (const entry of windows.values()) {
+    entry.agent?.abort();
+    if (entry.feed) feedStops.push(entry.feed.stop());
+  }
+  Promise.allSettled([jobs?.close(), crawls?.close(), gateway?.close(), stateWrite, ...feedStops]).finally(() => {
+    crawlBrowser?.close();
     demo?.close();
     for (const entry of windows.values()) if (!entry.view.webContents.isDestroyed()) entry.view.webContents.close();
     app.quit();

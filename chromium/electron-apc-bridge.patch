@@ -1,0 +1,355 @@
+diff --git a/BUILD.gn b/BUILD.gn
+index 790481f..9d05a99 100644
+--- a/BUILD.gn
++++ b/BUILD.gn
+@@ -630,6 +630,7 @@ source_set("electron_lib") {
+     "//components/os_crypt/async/browser:key_provider_interface",
+     "//components/os_crypt/sync",
+     "//components/pref_registry",
++    "//components/optimization_guide/content/browser",
+     "//components/prefs",
+     "//components/security_state/content",
+     "//components/tracing:tracing_metrics",
+diff --git a/shell/browser/api/electron_api_web_contents.cc b/shell/browser/api/electron_api_web_contents.cc
+index 65b5e51..ea29bac 100644
+--- a/shell/browser/api/electron_api_web_contents.cc
++++ b/shell/browser/api/electron_api_web_contents.cc
+@@ -5,6 +5,7 @@
+ #include "shell/browser/api/electron_api_web_contents.h"
+ 
+ #include <algorithm>
++#include <deque>
+ #include <cmath>
+ #include <limits>
+ #include <list>
+@@ -36,6 +37,8 @@
+ #include "base/threading/scoped_blocking_call.h"
+ #include "base/timer/elapsed_timer.h"
+ #include "base/unguessable_token.h"
++#include "base/json/json_writer.h"
++#include "base/strings/string_util.h"
+ #include "base/values.h"
+ #include "chrome/browser/browser_process.h"
+ #include "chrome/browser/devtools/devtools_eye_dropper.h"
+@@ -73,6 +76,7 @@
+ #include "content/public/browser/navigation_entry.h"
+ #include "content/public/browser/navigation_entry_restore_context.h"
+ #include "content/public/browser/navigation_handle.h"
++#include "components/optimization_guide/content/browser/page_content_proto_provider.h"
+ #include "content/public/browser/render_frame_host.h"
+ #include "content/public/browser/render_process_host.h"
+ #include "content/public/browser/render_view_host.h"
+@@ -4626,6 +4630,293 @@ void WebContents::StartDrag(v8::Isolate* const isolate,
+   }
+ }
+ 
++namespace {
++
++namespace apc = optimization_guide::proto;
++
++std::string BoundedApcText(std::string_view value, size_t maximum) {
++  // Bound the input too, so long text nodes cannot turn the projection into
++  // an unbounded whitespace pass on the browser process.
++  return base::CollapseWhitespaceASCII(
++      base::TruncateUTF8ToByteSize(value, maximum), false);
++}
++
++base::DictValue ApcRect(const apc::BoundingRect& rect) {
++  base::DictValue bounds;
++  bounds.Set("x", rect.x());
++  bounds.Set("y", rect.y());
++  bounds.Set("width", rect.width());
++  bounds.Set("height", rect.height());
++  return bounds;
++}
++
++std::string ApcRole(const apc::ContentAttributes& attrs) {
++  if (attrs.has_aria_role() && attrs.aria_role() != apc::AX_ROLE_UNKNOWN) {
++    const std::string_view role = apc::AXRole_Name(attrs.aria_role());
++    if (role.starts_with("AX_ROLE_")) {
++      return base::ToLowerASCII(role.substr(8));
++    }
++  }
++  if (attrs.has_form_control_data()) {
++    switch (attrs.form_control_data().form_control_type()) {
++      case apc::FORM_CONTROL_TYPE_BUTTON_BUTTON:
++      case apc::FORM_CONTROL_TYPE_BUTTON_SUBMIT:
++      case apc::FORM_CONTROL_TYPE_BUTTON_RESET:
++      case apc::FORM_CONTROL_TYPE_BUTTON_POPOVER:
++      case apc::FORM_CONTROL_TYPE_INPUT_BUTTON:
++      case apc::FORM_CONTROL_TYPE_INPUT_RESET:
++      case apc::FORM_CONTROL_TYPE_INPUT_SUBMIT:
++        return "button";
++      case apc::FORM_CONTROL_TYPE_INPUT_CHECKBOX:
++        return "checkbox";
++      case apc::FORM_CONTROL_TYPE_INPUT_RADIO:
++        return "radio";
++      case apc::FORM_CONTROL_TYPE_INPUT_SEARCH:
++        return "searchbox";
++      case apc::FORM_CONTROL_TYPE_SELECT_ONE:
++        return "combobox";
++      case apc::FORM_CONTROL_TYPE_SELECT_MULTIPLE:
++        return "listbox";
++      case apc::FORM_CONTROL_TYPE_INPUT_HIDDEN:
++        return "hidden";
++      default:
++        return "textbox";
++    }
++  }
++  switch (attrs.attribute_type()) {
++    case apc::CONTENT_ATTRIBUTE_HEADING:
++      return "heading";
++    case apc::CONTENT_ATTRIBUTE_ANCHOR:
++      return "link";
++    case apc::CONTENT_ATTRIBUTE_TABLE_ROW:
++      return "row";
++    case apc::CONTENT_ATTRIBUTE_TEXT:
++      return "text";
++    default:
++      return "generic";
++  }
++}
++
++std::string ApcNodeName(const apc::ContentNode& node, size_t limit) {
++  const auto& attrs = node.content_attributes();
++  if (!attrs.label().empty()) {
++    return BoundedApcText(attrs.label(), limit);
++  }
++  if (attrs.has_text_data()) {
++    return BoundedApcText(attrs.text_data().text_content(), limit);
++  }
++  if (attrs.has_form_control_data() && ApcRole(attrs) != "button") {
++    return BoundedApcText(attrs.form_control_data().placeholder(), limit);
++  }
++
++  std::deque<const apc::ContentNode*> pending;
++  for (const auto& child : node.children_nodes()) {
++    if (pending.size() == 20u) {
++      break;
++    }
++    pending.push_back(&child);
++  }
++  std::string text;
++  for (size_t visited = 0;
++       !pending.empty() && visited < 20u && text.size() < limit; ++visited) {
++    const auto& child = *pending.front();
++    pending.pop_front();
++    const auto& child_attrs = child.content_attributes();
++    if (child_attrs.has_iframe_data() || child_attrs.has_form_control_data()) {
++      continue;
++    }
++    if (child_attrs.has_text_data()) {
++      if (!text.empty()) {
++        text.push_back(' ');
++      }
++      text += BoundedApcText(child_attrs.text_data().text_content(),
++                             limit - text.size());
++    }
++    for (const auto& grandchild : child.children_nodes()) {
++      if (pending.size() + visited >= 20u) {
++        break;
++      }
++      pending.push_back(&grandchild);
++    }
++  }
++  return text;
++}
++
++std::optional<std::string> ApcFrameId(
++    const optimization_guide::AIPageContentResult& result,
++    const std::string& document) {
++  const auto current = result.document_identifiers.find(document);
++  if (current == result.document_identifiers.end()) {
++    return std::nullopt;
++  }
++  auto* frame = current->second.AsRenderFrameHostIfValid();
++  if (!frame || !frame->IsActive() || frame->IsFencedFrameRoot() ||
++      frame->GetLastCommittedOrigin().opaque()) {
++    return std::nullopt;
++  }
++  return frame->GetDevToolsFrameToken().ToString();
++}
++
++void ResolveTaskmasterPageContent(
++    gin_helper::Promise<std::string> promise,
++    size_t limit,
++    bool visible_only,
++    bool include_text,
++    optimization_guide::AIPageContentResultOrError result) {
++  if (!result.has_value()) {
++    promise.RejectWithErrorMessage(result.error());
++    return;
++  }
++  const auto& proto = result->proto;
++  const std::string& main_document =
++      proto.main_frame_data().document_identifier().serialized_token();
++  auto main_frame_id = ApcFrameId(*result, main_document);
++  if (!main_frame_id || !proto.has_root_node()) {
++    promise.RejectWithErrorMessage("The APC document is no longer active");
++    return;
++  }
++
++  struct PendingNode {
++    const apc::ContentNode* node;
++    std::string_view document;
++    std::string frame;
++    std::string context;
++    bool within_form_control;
++  };
++  size_t visited = 0;
++  const size_t visit_limit = std::min<size_t>(20000u, std::max<size_t>(2000u, limit * 60u));
++  bool truncated = result->taskmaster_truncated;
++  base::ListValue elements;
++  std::deque<PendingNode> pending;
++  pending.push_back({&proto.root_node(), main_document, *main_frame_id, {}, false});
++
++  while (!pending.empty()) {
++    if (visited >= visit_limit || elements.size() >= limit) {
++      truncated = true;
++      break;
++    }
++    auto current = std::move(pending.front());
++    pending.pop_front();
++    ++visited;
++
++    const auto& attrs = current.node->content_attributes();
++    const auto& interaction = attrs.interaction_info();
++    const auto& rect = attrs.geometry().visible_bounding_box();
++    const bool visible = rect.width() > 0 && rect.height() > 0;
++    const bool candidate = (interaction.clickability_reasons_size() > 0 ||
++                            interaction.is_focusable() ||
++                            attrs.has_form_control_data() ||
++                            attrs.attribute_type() == apc::CONTENT_ATTRIBUTE_ANCHOR);
++    const bool disabled = interaction.is_disabled() ||
++                          interaction.interaction_disabled_reasons_size() > 0;
++    const bool text_node = attrs.has_text_data() ||
++                           attrs.attribute_type() == apc::CONTENT_ATTRIBUTE_HEADING;
++    const std::string role = ApcRole(attrs);
++    if ((candidate || (include_text && text_node &&
++                       !current.within_form_control)) &&
++        role != "hidden" && (!visible_only || visible) &&
++        attrs.common_ancestor_dom_node_id() > 0) {
++      base::DictValue item;
++      item.Set("backendDOMNodeId", attrs.common_ancestor_dom_node_id());
++      item.Set("frameId", current.frame);
++      item.Set("documentToken", current.document);
++      item.Set("role", role);
++      item.Set("name", ApcNodeName(*current.node, 160u));
++      item.Set("candidate", candidate);
++      item.Set("disabled", disabled);
++      item.Set("actionable", candidate && visible && !disabled);
++      item.Set("visible", visible);
++      if (visible) {
++        item.Set("bounds", ApcRect(rect));
++      }
++      if (interaction.has_document_scoped_z_order()) {
++        item.Set("zOrder", interaction.document_scoped_z_order());
++      }
++      if (!current.context.empty()) {
++        item.Set("context", current.context);
++      }
++      elements.Append(std::move(item));
++    }
++
++    if (attrs.has_iframe_data()) {
++      if (!attrs.iframe_data().has_frame_data()) {
++        continue;
++      }
++      const auto& document =
++          attrs.iframe_data().frame_data().document_identifier().serialized_token();
++      auto frame = ApcFrameId(*result, document);
++      if (!frame) {
++        truncated = true;
++        continue;
++      }
++      current.document = document;
++      current.frame = std::move(*frame);
++      current.context.clear();
++      current.within_form_control = false;
++    } else if (attrs.attribute_type() == apc::CONTENT_ATTRIBUTE_TABLE_ROW) {
++      current.context = ApcNodeName(*current.node, 140u);
++    }
++    for (const auto& child : current.node->children_nodes()) {
++      if (pending.size() >= visit_limit - visited) {
++        truncated = true;
++        break;
++      }
++      pending.push_back({&child, current.document, current.frame,
++                         current.context, current.within_form_control ||
++                                             attrs.has_form_control_data()});
++    }
++  }
++
++  base::DictValue answer;
++  answer.Set("source", "chromium-apc");
++  answer.Set("documentToken", main_document);
++  answer.Set("frameId", *main_frame_id);
++  answer.Set("coordinateSpace", "top-viewport-device-pixels");
++  answer.Set("viewport", ApcRect(proto.viewport_geometry()));
++  answer.Set("viewportCoordinateSpace", "top-viewport-dips");
++  answer.Set("truncated", truncated);
++  answer.Set("visited", static_cast<int>(visited));
++  answer.Set("elements", std::move(elements));
++  auto json = base::WriteJson(answer);
++  if (!json) {
++    promise.RejectWithErrorMessage("Could not serialize the APC projection");
++    return;
++  }
++  promise.Resolve(*json);
++}
++
++}  // namespace
++
++v8::Local<v8::Promise> WebContents::GetTaskmasterPageContent(
++    gin::Arguments* args) {
++  gin_helper::Promise<std::string> promise(args->isolate());
++  auto handle = promise.GetHandle();
++  int limit = 120;
++  bool visible_only = true;
++  bool include_text = false;
++  gin_helper::Dictionary arguments;
++  if (args->GetNext(&arguments)) {
++    arguments.Get("limit", &limit);
++    arguments.Get("visibleOnly", &visible_only);
++    arguments.Get("includeText", &include_text);
++  }
++  const auto* frame = web_contents()->GetPrimaryMainFrame();
++  if (!frame || !frame->IsRenderFrameLive()) {
++    promise.RejectWithErrorMessage("No live document for APC");
++    return handle;
++  }
++  limit = std::clamp(limit, 1, 360);
++  auto options = optimization_guide::ActionableAIPageContentOptions(
++      /*on_critical_path=*/true);
++  options->taskmaster_max_layout_objects =
++      static_cast<uint32_t>(std::clamp(limit * 120, 3000, 40000));
++  optimization_guide::GetAIPageContent(
++      web_contents(), std::move(options),
++      base::BindOnce(&ResolveTaskmasterPageContent, std::move(promise),
++                     static_cast<size_t>(limit), visible_only, include_text));
++  return handle;
++}
++
+ v8::Local<v8::Promise> WebContents::CapturePage(gin::Arguments* args) {
+   gin_helper::Promise<gfx::Image> promise(args->isolate());
+   v8::Local<v8::Promise> handle = promise.GetHandle();
+@@ -5916,6 +6207,7 @@ void WebContents::FillObjectTemplate(v8::Isolate* isolate,
+           "showDefinitionForSelection")
+       .SetMethod<&WebContents::CopyImageAt>("copyImageAt")
+       .SetMethod<&WebContents::CapturePage>("capturePage")
++      .SetMethod<&WebContents::GetTaskmasterPageContent>("getTaskmasterPageContent")
+       .SetMethod<&WebContents::SetEmbedder>("setEmbedder")
+       .SetMethod<&WebContents::SetDevToolsWebContents>("setDevToolsWebContents")
+       .SetMethod<&WebContents::IsBeingCaptured>("isBeingCaptured")
+diff --git a/shell/browser/api/electron_api_web_contents.h b/shell/browser/api/electron_api_web_contents.h
+index 37c5ec2..dda6187 100644
+--- a/shell/browser/api/electron_api_web_contents.h
++++ b/shell/browser/api/electron_api_web_contents.h
+@@ -345,6 +345,7 @@ class WebContents final : public ExclusiveAccessContext,
+   // Captures the page with |rect|, |callback| would be called when capturing is
+   // done.
+   v8::Local<v8::Promise> CapturePage(gin::Arguments* args);
++  v8::Local<v8::Promise> GetTaskmasterPageContent(gin::Arguments* args);
+ 
+   // Methods for creating <webview>.
+   [[nodiscard]] bool is_guest() const { return type_ == Type::kWebView; }

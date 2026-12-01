@@ -2,6 +2,9 @@
 
 const { createHash } = require('node:crypto');
 const { setTimeout: delay } = require('node:timers/promises');
+const { PageSignals } = require('./page-signals.cjs');
+const { FrameSessions, flattenFrames } = require('./frame-sessions.cjs');
+const { extractionOptions, readRows, checkSelector, selectorValue } = require('./dom-read.cjs');
 
 const ACTIONABLE = new Set([
   'button', 'link', 'textbox', 'searchbox', 'combobox', 'checkbox', 'radio', 'switch',
@@ -13,6 +16,7 @@ const FIELDS = new Set(['textbox', 'searchbox', 'combobox', 'spinbutton']);
 const CONTEXT = new Set(['row', 'listitem', 'group', 'menu', 'dialog', 'alertdialog', 'form']);
 const STATES = new Set(['disabled', 'readonly', 'checked', 'pressed', 'selected', 'expanded', 'required', 'focused']);
 const COMPACT_ROLES = [...new Set([...ACTIONABLE, ...READABLE, ...CONTEXT, 'statictext', 'cell', 'rowheader', 'columnheader'])];
+const segmenter = new Intl.Segmenter('zh', { granularity: 'word' });
 
 function compact(value, max = 120) {
   return typeof value === 'string' ? value.replace(/\s+/g, ' ').trim().slice(0, max) : '';
@@ -45,11 +49,15 @@ function originUrl(value) {
 }
 
 function documentKey(frame) {
-  return `${frame.id}:${frame.loaderId || ''}`;
+  return `${frame.sessionId || 'root'}:${frame.id}:${frame.loaderId || ''}`;
 }
 
-function flattenFrames(tree) {
-  return [tree.frame, ...(tree.childFrames || []).flatMap(flattenFrames)];
+function nodeLocationKey(sessionId, frameId, backendId) {
+  return `${sessionId || 'root'}:${frameId}:${backendId}`;
+}
+
+function viewportFor(metrics, sessionId) {
+  return sessionId ? metrics?.cssLayoutViewport : metrics?.cssVisualViewport || metrics?.cssLayoutViewport;
 }
 
 function fieldValue(node) {
@@ -57,7 +65,7 @@ function fieldValue(node) {
   return typeof raw === 'number' ? raw : compact(raw, 120) || undefined;
 }
 
-function layoutIndex(response, viewport) {
+function layoutIndex(response, viewport, sessionId) {
   const result = new Map();
   const strings = response?.strings || [];
   const root = response?.documents?.[0];
@@ -70,7 +78,7 @@ function layoutIndex(response, viewport) {
       const attributes = document.nodes.attributes?.[nodeIndex] || [];
       for (let index = 0; index + 1 < attributes.length; index += 2) {
         if (strings[attributes[index]] === 'type' && strings[attributes[index + 1]]?.toLowerCase() === 'password') {
-          result.set(`${frameId}:${backendId}`, { password: true });
+          result.set(nodeLocationKey(sessionId, frameId, backendId), { password: true });
         }
       }
     }
@@ -82,7 +90,7 @@ function layoutIndex(response, viewport) {
       const [x, y, width, height] = bounds;
       const left = x - (viewport?.pageX ?? document.scrollOffsetX ?? 0);
       const top = y - (viewport?.pageY ?? document.scrollOffsetY ?? 0);
-      const key = `${frameId}:${backendId}`;
+      const key = nodeLocationKey(sessionId, frameId, backendId);
       const inView = width > 0 && height > 0 && left + width > 0 && top + height > 0
         && left < (viewport?.clientWidth ?? Infinity) && top < (viewport?.clientHeight ?? Infinity);
       result.set(key, { ...result.get(key), inView });
@@ -112,6 +120,89 @@ function axContext(node, byId) {
   return { text, ancestors };
 }
 
+function searchable(text) {
+  return String(text || '').normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{N}]/gu, '');
+}
+
+function ranked(entries, query, role) {
+  const needle = searchable(query);
+  const words = [...new Set([...segmenter.segment(query)].filter(({ isWordLike }) => isWordLike)
+    .map(({ segment }) => searchable(segment)).filter(Boolean))];
+  return entries.map((entry, index) => {
+    const { name, context, role: actual, inView, state, value } = entry.data;
+    if (role && role !== actual) return null;
+    const title = searchable(name);
+    const surroundings = searchable(context);
+    const valueText = searchable(value);
+    if (!title && !surroundings && !valueText) return null;
+    const matched = words.filter(word => title.includes(word) || surroundings.includes(word) || valueText.includes(word));
+    const joined = title + surroundings;
+    const exact = joined.includes(needle) || (surroundings + title).includes(needle);
+    if (!exact && !matched.length) return null;
+    const score = (exact ? 28 : 0) + matched.length * 8 + matched.filter(word => title.includes(word)).length * 3
+      + (inView === true ? 2 : 0) + (ACTIONABLE.has(actual) ? 2 : 0) - (state?.disabled ? 8 : 0);
+    return { entry, index, score, matched };
+  }).filter(Boolean).sort((left, right) => right.score - left.score || left.index - right.index);
+}
+
+function forScope(current, region, frameId) {
+  const entries = frameId ? current.elements.filter(entry => entry.frameId === frameId) : current.elements;
+  if (region === 'visible') return entries.filter(entry => entry.data.inView !== false);
+  if (region === 'all') return entries;
+  const scopeEntry = entries.find(entry => entry.data.ref === region);
+  if (!scopeEntry) return [];
+  return entries.filter(entry => entry.document === scopeEntry.document
+    && (entry === scopeEntry || entry.ancestors.includes(scopeEntry.backendId)));
+}
+
+function frameMetadata(current) {
+  if (current.framesById.size < 2) return {};
+  return { frames: [...current.framesById.values()].map(frame => ({
+    frameId: frame.id, top: frame.id === current.frameId, crossProcess: Boolean(frame.sessionId),
+  })) };
+}
+
+function downloadObserver(contents, expected, notify) {
+  const expectedName = typeof expected === 'string' ? expected.trim() : '';
+  const watching = expected === true || Boolean(expectedName);
+  let result;
+  const completed = Promise.withResolvers();
+  const listener = (_event, item, source) => {
+    if (source !== contents || result) return;
+    const name = item.getFilename();
+    if (expectedName && name !== expectedName) return;
+    result = { name: name.slice(0, 256), state: 'started' };
+    item.once('done', (_event, state) => { result.state = state; notify(); completed.resolve(); });
+  };
+  return {
+    get current() { return result; },
+    get matched() { return !watching || result?.state === 'completed'; },
+    async wait(ms) {
+      if (!watching || result?.state === 'completed') return;
+      let timer;
+      try {
+        await Promise.race([completed.promise, new Promise(resolve => { timer = setTimeout(resolve, Math.max(0, ms)); })]);
+      } finally { clearTimeout(timer); }
+    },
+    attach: () => { if (watching) contents.session?.on('will-download', listener); },
+    close: () => { if (watching) contents.session?.off('will-download', listener); }
+  };
+}
+
+function parseCondition(input) {
+  const condition = typeof input === 'string' ? (input.toLowerCase() === 'download' ? { download: true } : { text: input }) : input || {};
+  const text = compact(condition.text, 240).toLowerCase();
+  const url = compact(condition.url, 2048);
+  const selector = condition.selector === undefined ? undefined : selectorValue(condition.selector);
+  const state = condition.state || 'visible';
+  if (selector && !['visible', 'hidden', 'attached', 'detached'].includes(state)) {
+    throw contextError('invalid_condition', 'Use visible, hidden, attached or detached as the selector state.');
+  }
+  const download = condition.download === true ? true : compact(condition.download, 256);
+  return { text, url, selector, state, download, frameId: condition.frameId,
+    explicit: Boolean(text || url || download || selector), timeoutMs: condition.timeoutMs };
+}
+
 // The declarations called on live page nodes are fixed. Command arguments remain inert data.
 function inspectClickTarget(activate = false) {
   if (!this.isConnected || this.matches(':disabled,[aria-disabled="true"]')) return false;
@@ -122,14 +213,16 @@ function inspectClickTarget(activate = false) {
   const bottom = Math.min(this.ownerDocument.defaultView.innerHeight, rect.bottom);
   if (right <= left || bottom <= top) return false;
   const root = this.getRootNode();
-  const hit = root.elementFromPoint((left + right) / 2, (top + bottom) / 2);
+  const x = Math.floor((left + right) / 2);
+  const y = Math.floor((top + bottom) / 2);
+  const hit = root.elementFromPoint(x, y);
   if (!hit || (hit !== this && !this.contains(hit))) return false;
   if (activate) {
     const { HTMLElement } = this.ownerDocument.defaultView;
     if (!(this instanceof HTMLElement)) return false;
     HTMLElement.prototype.click.call(this);
   }
-  return true;
+  return { x, y };
 }
 
 function prepareField() {
@@ -150,6 +243,18 @@ function prepareField() {
 
 function fieldEquals(expected) {
   return this.isConnected && (typeof this.value === 'string' ? this.value : this.innerText) === expected;
+}
+
+function scrollPage(deltaX, deltaY) {
+  window.scrollBy(deltaX, deltaY);
+}
+
+function readScroll() {
+  return { pageX: window.scrollX, pageY: window.scrollY };
+}
+
+function frameWindowSize() {
+  return { width: window.innerWidth, height: window.innerHeight };
 }
 
 function fillHiddenField(text) {
@@ -178,6 +283,12 @@ class BrowserEngine {
     this.pageKey = null;
     this.currentRevision = null;
     this.compactProtocol = process.env.TASKMASTER_AX_BACKEND === 'standard' ? false : null;
+    this.useNativeContent = process.env.TASKMASTER_AX_BACKEND !== 'standard' &&
+      typeof this.contents.getTaskmasterPageContent === 'function';
+    this.signals = new PageSignals(this.contents, (method, params, sessionId) => this.command(method, params, sessionId));
+    this.frameSessions = new FrameSessions(this.contents.debugger, (method, params, sessionId) => this.command(method, params, sessionId), this.signals);
+    this.actionReceipts = new Map();
+    this.nativeValidation = this.useNativeContent;
   }
 
   enqueue(run) {
@@ -186,18 +297,18 @@ class BrowserEngine {
     return task;
   }
 
-  command(method, params = {}) {
+  command(method, params = {}, sessionId) {
     const target = this.contents.debugger;
     if (!target.isAttached()) target.attach('1.3');
-    return target.sendCommand(method, params);
+    return target.sendCommand(method, params, sessionId || undefined);
   }
 
-  async axTree(params, measure) {
+  async axTree(params, measure, sessionId) {
     if (this.compactProtocol !== false) {
       try {
         const result = await this.command('Accessibility.getCompactAXTree', {
           ...params, roles: COMPACT_ROLES, maxNodes: 2048, maxVisited: 40000,
-        });
+        }, sessionId);
         const rawBytes = measure ? Buffer.byteLength(JSON.stringify(result)) : undefined;
         this.compactProtocol = true;
         // The compact response removes large child arrays. Rebuild parent/child
@@ -213,29 +324,37 @@ class BrowserEngine {
         this.compactProtocol = false;
       }
     }
-    const result = await this.command('Accessibility.getFullAXTree', params);
+    const result = await this.command('Accessibility.getFullAXTree', params, sessionId);
     return measure ? { ...result, rawBytes: Buffer.byteLength(JSON.stringify(result)) } : result;
   }
 
   async capture(measure = false) {
-    const oldTree = await this.command('Page.getFrameTree');
-    const frames = flattenFrames(oldTree.frameTree).slice(0, 15);
+    const topology = await this.frameSessions.read();
+    const frames = topology.frames.slice(0, 24);
     const main = frames[0];
     const key = documentKey(main);
+    const routes = [...new Set(frames.map(frame => frame.sessionId))];
     const axStarted = performance.now();
     let axReadMs;
-    const axRequest = Promise.all(frames.map((frame, index) => this.axTree(index ? { frameId: frame.id } : {}, measure)
-      .catch((error) => { if (index === 0) throw error; return { nodes: [] }; }))).then((trees) => {
+    const axRequest = Promise.all(frames.map((frame, index) => this.axTree(frame.id === frame.rootFrameId ? {} : { frameId: frame.id }, measure, frame.sessionId)
+      .catch((error) => { if (index === 0) throw error; return { nodes: [], incomplete: true }; }))).then((trees) => {
       axReadMs = Math.round(performance.now() - axStarted);
       return trees;
     });
-    const [trees, dom, metrics] = await Promise.all([
+    const readNative = this.useNativeContent
+      ? Promise.resolve().then(() => this.contents.getTaskmasterPageContent({ limit: 360, visibleOnly: false, includeText: false }))
+        .then(raw => typeof raw === 'string' ? JSON.parse(raw) : raw)
+        .then(result => result?.source === 'chromium-apc' && Array.isArray(result.elements) && (!result.frameId || result.frameId === main.id) ? result : null)
+        .catch(() => null)
+      : Promise.resolve(null);
+    const [trees, layouts, metrics, native] = await Promise.all([
       axRequest,
-      this.command('DOMSnapshot.captureSnapshot', { computedStyles: [] }).catch(() => null),
-      this.command('Page.getLayoutMetrics').catch(() => null),
+      readNative.then(result => result ? [] : Promise.all(routes.map(sessionId => this.command('DOMSnapshot.captureSnapshot', { computedStyles: [] }, sessionId).catch(() => null)))),
+      Promise.all(routes.map(sessionId => this.command('Page.getLayoutMetrics', {}, sessionId).catch(() => null))),
+      readNative,
     ]);
-    const check = await this.command('Page.getFrameTree');
-    const activeFrames = new Set(flattenFrames(check.frameTree).map(documentKey));
+    const check = await this.frameSessions.read();
+    const activeFrames = new Set(check.frames.map(documentKey));
     if (!activeFrames.has(key)) throw contextError('page_changed', 'The page navigated while its snapshot was being read.');
     if (this.pageKey !== key) {
       this.pageKey = key;
@@ -244,21 +363,43 @@ class BrowserEngine {
       this.currentRevision = null;
     }
 
-    const geometry = layoutIndex(dom, metrics?.cssVisualViewport || metrics?.cssLayoutViewport);
+    const geometry = new Map();
+    const viewports = new Map();
+    for (const [index, sessionId] of routes.entries()) {
+      const viewport = viewportFor(metrics[index], sessionId);
+      viewports.set(sessionId, viewport);
+      for (const item of layoutIndex(layouts[index], viewport, sessionId)) geometry.set(...item);
+    }
+    const framesById = new Map(frames.filter(frame => activeFrames.has(documentKey(frame))).map(frame => [frame.id, frame]));
+    if (native) {
+      for (const candidate of native.elements) {
+        const frame = framesById.get(candidate.frameId);
+        if (!frame || !Number.isInteger(candidate.backendDOMNodeId)) continue;
+        geometry.set(nodeLocationKey(frame.sessionId, frame.id, candidate.backendDOMNodeId), {
+          inView: candidate.visible, actionable: candidate.actionable, nativeContext: compact(candidate.context, 100),
+          password: candidate.password
+        });
+      }
+    }
     const elements = [];
     const bodyText = [];
+    const textByFrame = new Map();
     const activeKeys = new Set();
 
     for (const [index, frame] of frames.entries()) {
       const frameDocument = documentKey(frame);
       if (!activeFrames.has(frameDocument)) continue;
       const nodes = trees[index].nodes || [];
+      const frameText = [];
       const byId = new Map(nodes.map((node) => [node.nodeId, node]));
       for (const node of nodes) {
         if (node.ignored) continue;
         const role = node.role?.value || '';
         const name = compact(node.name?.value);
-        if (name && bodyText.length < 2500 && (role === 'StaticText' || READABLE.has(role))) bodyText.push(name);
+        if (name && (role === 'StaticText' || READABLE.has(role))) {
+          if (bodyText.length < 2500) bodyText.push(name);
+          if (frameText.length < 1200) frameText.push(name);
+        }
         const normalizedRole = role.toLowerCase();
         if ((!ACTIONABLE.has(normalizedRole) && !READABLE.has(normalizedRole)) || node.backendDOMNodeId === undefined) continue;
         const backendId = node.backendDOMNodeId;
@@ -273,18 +414,24 @@ class BrowserEngine {
         for (const property of node.properties || []) {
           if (STATES.has(property.name)) state[property.name] = property.value?.value;
         }
-        const position = geometry.get(`${frame.id}:${backendId}`);
+        const position = geometry.get(nodeLocationKey(frame.sessionId, frame.id, backendId));
         const data = { ref, role: normalizedRole, name };
         // Exclude masked credentials even when the accessible value itself changes.
         const protectedValue = (node.properties || []).some((property) => property.name === 'protected' && property.value?.value);
-        let value = FIELDS.has(normalizedRole) && !protectedValue && !position?.password ? fieldValue(node) : undefined;
+        let value = FIELDS.has(normalizedRole) && !protectedValue && !position?.password &&
+          (!native || position?.password === false) ? fieldValue(node) : undefined;
         if (typeof value === 'string' && /^[\u2022\u25cf\u25a0*]+$/u.test(value)) value = undefined;
         if (value !== undefined) data.value = value;
-        if (context.text && context.text !== name) data.context = context.text;
+        const labelContext = context.text || position?.nativeContext;
+        if (labelContext && labelContext !== name) data.context = labelContext;
         if (Object.keys(state).length) data.state = state;
         if (position?.inView !== undefined) data.inView = position.inView;
-        elements.push({ data, backendId, frameId: frame.id, document: frameDocument, ancestors: context.ancestors });
+        if (typeof position?.actionable === 'boolean') data.actionable = position.actionable;
+        if (frame.id !== main.id) data.frameId = frame.id;
+        elements.push({ data, backendId, frameId: frame.id, sessionId: frame.sessionId, rootFrameId: frame.rootFrameId,
+          document: frameDocument, ancestors: context.ancestors });
       }
+      textByFrame.set(frame.id, frameText.join('\n'));
     }
     for (const nodeKey of this.refs.keys()) if (!activeKeys.has(nodeKey)) this.refs.delete(nodeKey);
 
@@ -297,8 +444,10 @@ class BrowserEngine {
       return [data.ref, data.role, data.name, data.value, data.context, state];
     })]);
     this.currentRevision = revision;
-    return { key, revision, effect, url, title, elements, text, viewport: metrics?.cssVisualViewport || metrics?.cssLayoutViewport,
-      source: this.compactProtocol ? 'chromium-compact' : 'chromium-standard', truncated: trees.some((tree) => tree.truncated),
+    return { key, frameId: main.id, revision, effect, url, title, elements, text, textByFrame, framesById, viewports, viewport: viewports.get(undefined),
+      source: native ? 'chromium-apc' : this.compactProtocol ? 'chromium-compact' : 'chromium-standard',
+      truncated: topology.incomplete || check.incomplete || topology.frames.length > frames.length ||
+        activeFrames.size > framesById.size || Boolean(native?.truncated) || trees.some((tree) => tree.truncated || tree.incomplete),
       metrics: measure ? { axReadMs, rawAxBytes: trees.reduce((sum, tree) => sum + (tree.rawBytes || 0), 0),
         axNodes: trees.reduce((sum, tree) => sum + (tree.nodes?.length || 0), 0) } : undefined };
   }
@@ -312,23 +461,19 @@ class BrowserEngine {
     }
   }
 
-  snapshot(current, { limit, since, scope } = {}) {
+  snapshot(current, { limit, since, scope, frameId } = {}) {
     const size = boundedNumber(limit, 45, 1, 120);
     const region = typeof scope === 'string' && scope ? scope : 'visible';
-    const scopeEntry = current.elements.find((entry) => entry.data.ref === region);
-    let selected;
-    if (region === 'visible') selected = current.elements.filter((entry) => entry.data.inView !== false);
-    else if (region === 'all') selected = current.elements;
-    else if (scopeEntry) selected = current.elements.filter((entry) => entry.document === scopeEntry.document
-      && (entry === scopeEntry || entry.ancestors.includes(scopeEntry.backendId)));
-    else selected = [];
+    const selected = forScope(current, region, frameId);
 
     const elements = selected.slice(0, size).map((entry) => entry.data);
-    const cacheKey = digest([current.key, current.url, current.title, region, size, elements]);
-    const previous = this.cache.get(since) || [...this.cache.values()].find((item) => item.revision === since && item.region === region && item.size === size);
-    const comparable = previous && previous.key === current.key && previous.url === current.url && previous.region === region && previous.size === size;
+    const cacheKey = digest([current.key, current.url, current.title, region, frameId, size, elements]);
+    const previous = this.cache.get(since) || [...this.cache.values()].find((item) => item.revision === since
+      && item.region === region && item.frameId === frameId && item.size === size);
+    const comparable = previous && previous.key === current.key && previous.url === current.url && previous.region === region
+      && previous.frameId === frameId && previous.size === size;
     const currentRefs = new Set(elements.map((element) => element.ref));
-    const record = { key: current.key, url: current.url, revision: current.revision, region, size, elements };
+    const record = { key: current.key, url: current.url, revision: current.revision, region, frameId, size, elements };
     this.cache.set(cacheKey, record);
     while (this.cache.size > 12) this.cache.delete(this.cache.keys().next().value);
     let changed = elements;
@@ -340,10 +485,11 @@ class BrowserEngine {
     }
     const mode = comparable ? (changed.length || removed.length || previous.revision !== current.revision ? 'delta' : 'unchanged') : 'full';
     return { url: current.url, title: current.title, revision: current.revision, cacheKey, mode, elements: changed, removed,
-      truncated: current.truncated || selected.length > size, source: current.source };
+      truncated: current.truncated || selected.length > size, source: current.source, ...frameMetadata(current) };
   }
 
   async observe(options = {}) {
+    void this.signals.start();
     const start = performance.now();
     return this.enqueue(async () => {
       const current = await this.readCurrent(options.metrics === true);
@@ -351,6 +497,166 @@ class BrowserEngine {
       if (current.metrics) snapshot.metrics = { ...current.metrics, payloadBytes: Buffer.byteLength(JSON.stringify(snapshot)) };
       return snapshot;
     });
+  }
+
+  async find({ query, scope = 'all', role, limit, frameId } = {}) {
+    void this.signals.start();
+    const phrase = compact(query, 160);
+    if (!searchable(phrase)) throw contextError('invalid_query', 'A visible text query is required.');
+    return this.enqueue(async () => {
+      const started = performance.now();
+      const current = await this.readCurrent();
+      const candidates = ranked(forScope(current, scope, frameId), phrase, compact(role).toLowerCase());
+      const count = boundedNumber(limit, 7, 1, 30);
+      return {
+        url: current.url, title: current.title, revision: current.revision, mode: 'full', source: current.source,
+        elements: candidates.slice(0, count).map(({ entry }) => entry.data),
+        matching: candidates.length, truncated: current.truncated || candidates.length > count,
+        ...frameMetadata(current),
+        elapsedMs: Math.round(performance.now() - started)
+      };
+    });
+  }
+
+  async pageEval(frameId, operation, params, sessionId) {
+    const { executionContextId } = await this.command('Page.createIsolatedWorld', {
+      frameId, worldName: 'TaskMaster.read'
+    }, sessionId);
+    const evaluated = await this.command('Runtime.evaluate', {
+      contextId: executionContextId, expression: `(${operation.toString()})(...${JSON.stringify(params)})`,
+      returnByValue: true,
+    }, sessionId);
+    if (evaluated.exceptionDetails) {
+      const description = evaluated.exceptionDetails.exception?.description || '';
+      const invalid = description.includes('SyntaxError');
+      throw contextError(invalid ? 'invalid_selector' : 'page_changed',
+        invalid ? 'The CSS selector could not be parsed.' : 'The page changed while the browser was reading it.');
+    }
+    return evaluated.result?.value;
+  }
+
+  async extract(options = {}) {
+    const spec = extractionOptions(options);
+    return this.enqueue(async () => {
+      const started = performance.now();
+      const current = options.revision ? await this.readCurrent() : null;
+      if (current && options.revision !== current.revision) throw contextError('stale_ref', 'Read the new page before extracting.');
+      const before = options.frameId
+        ? (current ? current.framesById.get(options.frameId) : (await this.frameSessions.read()).frames.find(frame => frame.id === options.frameId))
+        : (await this.command('Page.getFrameTree')).frameTree.frame;
+      if (!before) throw contextError('frame_unavailable', 'The requested frame is no longer available.');
+      if (current && !options.frameId && current.key !== documentKey(before)) throw contextError('page_changed', 'The page changed while extracting.');
+      const result = await this.pageEval(before.id, readRows, [spec], before.sessionId);
+      await this.checkTargetDocument({ document: documentKey(before), sessionId: before.sessionId });
+      return { url: before.url, ...(options.frameId ? { frameId: before.id } : {}), ...(current ? { revision: current.revision } : {}), ...result,
+        elapsedMs: Math.round(performance.now() - started) };
+    });
+  }
+
+  async selectorMatches(page, condition, targetFrameId) {
+    if (!condition.selector) return true;
+    const frameId = condition.frameId || targetFrameId || page.frameId;
+    const route = page.framesById?.get(frameId) || (frameId === page.frameId ? { id: frameId, sessionId: page.sessionId } : null);
+    return Boolean(route && await this.pageEval(route.id, checkSelector, [condition.selector, condition.state], route.sessionId));
+  }
+
+  async wait({ condition: input, timeoutMs, limit, scope, since, frameId } = {}) {
+    const condition = parseCondition(input);
+    condition.frameId ||= frameId;
+    if (!condition.explicit) throw contextError('invalid_condition', 'Give a page observation condition.');
+    const started = performance.now();
+    const deadline = started + boundedNumber(timeoutMs ?? condition.timeoutMs, 5000, 50, 25000);
+    const downloads = downloadObserver(this.contents, condition.download, () => this.signals.changed());
+    downloads.attach();
+    try {
+      await this.signals.start();
+      if (condition.selector && !condition.text && !condition.url && !condition.download) {
+        let matched = false;
+        do {
+          const version = this.signals.version;
+          matched = await this.enqueue(async () => {
+            if (condition.frameId) {
+              const { frames } = await this.frameSessions.read();
+              const target = frames.find(frame => frame.id === condition.frameId);
+              return target ? this.selectorMatches({ frameId: target.id, sessionId: target.sessionId }, condition) : false;
+            }
+            const { frameTree } = await this.command('Page.getFrameTree');
+            return this.selectorMatches({ frameId: frameTree.frame.id }, condition);
+          });
+          if (matched || performance.now() >= deadline) break;
+          await this.signals.wait(version, Math.min(this.signals.ready ? 450 : 100, deadline - performance.now()));
+        } while (performance.now() <= deadline);
+        const snapshot = await this.observe({ limit, scope, since, frameId });
+        return { ok: true, verified: matched, snapshot, elapsedMs: Math.round(performance.now() - started) };
+      }
+      let current, matched = false;
+      do {
+        const version = this.signals.version;
+        ({ current, matched } = await this.enqueue(async () => {
+          const page = await this.readCurrent();
+          const route = condition.frameId ? page.framesById.get(condition.frameId) : null;
+          const text = condition.frameId ? page.textByFrame.get(condition.frameId) || '' : page.text;
+          const seen = (!condition.frameId || Boolean(route)) && downloads.matched &&
+            (!condition.url || (route?.url || page.url).includes(condition.url)) &&
+            (!condition.text || text.toLowerCase().includes(condition.text)) && await this.selectorMatches(page, condition);
+          return { current: page, matched: seen };
+        }));
+        if (matched || performance.now() >= deadline) break;
+        await this.signals.wait(version, Math.min(this.signals.ready ? 450 : 100, deadline - performance.now()));
+      } while (performance.now() <= deadline);
+      return { ok: true, verified: matched, ...(downloads.current ? { download: downloads.current } : {}),
+        snapshot: this.snapshot(current, { limit, scope, since, frameId }), elapsedMs: Math.round(performance.now() - started) };
+    } finally { downloads.close(); }
+  }
+
+  async resolveCaptureRegion(options) {
+    const current = await this.readCurrent();
+    if (!options.revision || options.revision !== current.revision) {
+      throw contextError('stale_ref', 'Read the current page before taking a regional screenshot.');
+    }
+    if (options.frameId && options.frameId !== current.frameId) {
+      throw contextError('visual_frame_unavailable', 'Regional screenshots use the top viewport. Use a top-page rectangle covering the frame.');
+    }
+    const { viewport } = current;
+    if (!viewport?.clientWidth || !viewport?.clientHeight) throw contextError('unavailable', 'The viewport is unavailable.');
+    const bounds = { x: 0, y: 0, width: viewport.clientWidth, height: viewport.clientHeight };
+    const scroll = { x: viewport.pageX || 0, y: viewport.pageY || 0 };
+    let target, quad;
+    let rect = options.rect || bounds;
+    if (options.ref) {
+      target = current.elements.find(entry => entry.data.ref === options.ref);
+      if (!target) throw contextError('stale_ref', 'The screenshot reference is no longer attached.');
+      if (target.sessionId) {
+        throw contextError('visual_frame_unavailable', 'This reference is inside a separate renderer. Use a top-page rectangle covering the frame.');
+      }
+      const result = await this.command('DOM.getContentQuads', { backendNodeId: target.backendId });
+      quad = result.quads.find(points => points.length === 8);
+      if (!quad) throw contextError('unavailable', 'The element has no visible geometry.');
+      const x = Math.floor(Math.min(quad[0], quad[2], quad[4], quad[6])) - 12;
+      const y = Math.floor(Math.min(quad[1], quad[3], quad[5], quad[7])) - 12;
+      rect = { x, y, width: Math.ceil(Math.max(quad[0], quad[2], quad[4], quad[6])) - x + 12,
+        height: Math.ceil(Math.max(quad[1], quad[3], quad[5], quad[7])) - y + 12 };
+    }
+    const x = Math.max(0, rect.x), y = Math.max(0, rect.y);
+    rect = { x, y, width: Math.min(bounds.width, rect.x + rect.width) - x,
+      height: Math.min(bounds.height, rect.y + rect.height) - y };
+    if (!(rect.width > 0 && rect.height > 0)) throw contextError('unavailable', 'The requested region is outside the viewport.');
+    return { title: current.title, url: current.url, revision: current.revision, rect, viewport: bounds, scroll,
+      verify: async () => {
+        await this.checkTargetDocument({ document: current.key });
+        const metrics = await this.command('Page.getLayoutMetrics');
+        const refreshed = metrics.cssVisualViewport || metrics.cssLayoutViewport;
+        if (refreshed.pageX !== viewport.pageX || refreshed.pageY !== viewport.pageY ||
+            refreshed.clientWidth !== viewport.clientWidth || refreshed.clientHeight !== viewport.clientHeight) {
+          throw contextError('stale_ref', 'The viewport changed during capture.');
+        }
+        if (target) {
+          const result = await this.command('DOM.getContentQuads', { backendNodeId: target.backendId });
+          if (!result.quads.some(points => points.length === 8 && points.every((value, index) => Math.abs(value - quad[index]) < 1))) {
+            throw contextError('stale_ref', 'The target moved during capture.');
+          }
+        }
+      } };
   }
 
   async preview() {
@@ -372,148 +678,259 @@ class BrowserEngine {
   }
 
   async withNode(target, run) {
-    const resolved = await this.command('DOM.resolveNode', { backendNodeId: target.backendId });
+    const { sessionId } = target;
+    const resolved = await this.command('DOM.resolveNode', { backendNodeId: target.backendId }, sessionId);
     const objectId = resolved.object?.objectId;
     if (!objectId) throw contextError('stale_ref', 'The referenced element is no longer attached.');
     const call = async (fn, values = [], userGesture = false) => {
       const result = await this.command('Runtime.callFunctionOn', {
         objectId, functionDeclaration: fn.toString(), arguments: values.map((value) => ({ value })), returnByValue: true, userGesture,
-      });
+      }, sessionId);
       if (result.exceptionDetails) throw contextError('stale_ref', 'The browser could not inspect the element safely.');
       return result.result?.value;
     };
     try {
       return await run(call);
     } finally {
-      await this.command('Runtime.releaseObject', { objectId }).catch(() => {});
+      await this.command('Runtime.releaseObject', { objectId }, sessionId).catch(() => {});
     }
   }
 
   async checkTargetDocument(target) {
-    const value = await this.command('Page.getFrameTree');
-    if (!flattenFrames(value.frameTree).some((frame) => documentKey(frame) === target.document)) {
+    const { sessionId } = target;
+    if (sessionId && !this.frameSessions.sessions.has(sessionId)) {
+      throw contextError('stale_ref', 'The frame disconnected. Read the page again.');
+    }
+    const value = await this.command('Page.getFrameTree', {}, sessionId).catch(error => {
+      if (!sessionId) throw error;
+      throw contextError('stale_ref', 'The frame disconnected. Read the page again.');
+    });
+    if (!flattenFrames(value.frameTree, sessionId).some((frame) => documentKey(frame) === target.document)) {
       throw contextError('stale_ref', 'The element’s document changed. Read the page again.');
     }
   }
 
-  async click(target) {
+  async routedPoint(target, point) {
+    if (target.frameId === target.rootFrameId && Number.isInteger(point.x) && Number.isInteger(point.y)) return point;
+    const [{ quads }, metrics] = await Promise.all([
+      this.command('DOM.getContentQuads', { backendNodeId: target.backendId }, target.sessionId),
+      this.command('Page.getLayoutMetrics', {}, target.sessionId),
+    ]);
+    const quad = quads.find((corners) => corners.length === 8);
+    if (!quad) throw contextError('not_actionable', 'The browser could not locate the control.');
+    const viewport = viewportFor(metrics, target.sessionId);
+    const left = Math.max(0, Math.min(quad[0], quad[2], quad[4], quad[6]));
+    const top = Math.max(0, Math.min(quad[1], quad[3], quad[5], quad[7]));
+    const right = Math.min(viewport.clientWidth, Math.max(quad[0], quad[2], quad[4], quad[6]));
+    const bottom = Math.min(viewport.clientHeight, Math.max(quad[1], quad[3], quad[5], quad[7]));
+    if (right <= left || bottom <= top) throw contextError('not_actionable', 'The control is outside the visible page.');
+    return { x: Math.floor((left + right) / 2), y: Math.floor((top + bottom) / 2) };
+  }
+
+  async checkFrameEmbedding(childSessionId, initialPoint) {
+    let point = initialPoint;
+    const visited = new Set();
+    for (let sessionId = childSessionId; sessionId;) {
+      const route = this.frameSessions.sessions.get(sessionId);
+      if (!route?.rootFrameId || visited.has(sessionId)) throw contextError('stale_ref', 'The frame route changed. Read the page again.');
+      visited.add(sessionId);
+      const parent = route.parentSessionId;
+      const [child, owner, parentDimensions] = await Promise.all([
+        this.pageEval(route.rootFrameId, frameWindowSize, [], sessionId),
+        this.command('DOM.getFrameOwner', { frameId: route.rootFrameId }, parent),
+        this.command('Page.getLayoutMetrics', {}, parent),
+      ]);
+      const parentViewport = viewportFor(parentDimensions, parent);
+      const { model } = await this.command('DOM.getBoxModel', { backendNodeId: owner.backendNodeId }, parent);
+      const [x0, y0, x1, y1, x2, y2, x3, y3] = model.content;
+      if (![x0, y0, x1, y1, x2, y2, x3, y3].every(Number.isFinite) || !child?.width || !child?.height ||
+          !parentViewport?.clientWidth || !parentViewport?.clientHeight || x1 <= x0 || y3 <= y0 ||
+          Math.abs(y1 - y0) > 1 || Math.abs(x3 - x0) > 1 || Math.abs(x2 - x1) > 1 || Math.abs(y2 - y3) > 1) {
+        throw contextError('frame_geometry_unavailable', 'Could not verify the frame embedding geometry.');
+      }
+      if (point.x < 0 || point.y < 0 || point.x >= child.width || point.y >= child.height) {
+        throw contextError('not_actionable', 'The control lies outside the frame viewport.');
+      }
+      point = { x: Math.floor(x0 + point.x * (x1 - x0) / child.width),
+        y: Math.floor(y0 + point.y * (y3 - y0) / child.height) };
+      if (point.x < 0 || point.y < 0 || point.x >= parentViewport.clientWidth || point.y >= parentViewport.clientHeight) {
+        throw contextError('not_actionable', 'The frame is clipped by its parent viewport.');
+      }
+      const hit = await this.command('DOM.getNodeForLocation', {
+        x: Math.floor(point.x + (parentViewport.pageX || 0)),
+        y: Math.floor(point.y + (parentViewport.pageY || 0)),
+      }, parent);
+      if (hit.backendNodeId !== owner.backendNodeId) throw contextError('not_actionable', 'Another element covers the frame.');
+      sessionId = parent;
+    }
+  }
+
+  async click(target, nativeInput) {
     return this.withNode(target, async (call) => {
-      await this.command('DOM.scrollIntoViewIfNeeded', { backendNodeId: target.backendId });
-      // Hidden WebContentsViews drop native pointer events. Activate the verified DOM
-      // node directly in that case, before any pointer event has been sent.
-      if (this.presented === false || this.view.getVisible?.() === false) {
+      const { sessionId } = target;
+      await this.command('DOM.scrollIntoViewIfNeeded', { backendNodeId: target.backendId }, sessionId);
+      const point = await call(inspectClickTarget);
+      if (!point) throw contextError('not_actionable', 'The control is disabled, obscured, or outside the viewport.');
+      const { x, y } = await this.routedPoint(target, point);
+      if (sessionId) await this.checkFrameEmbedding(sessionId, { x, y });
+      if (!nativeInput) {
         await this.checkTargetDocument(target);
         if (!(await call(inspectClickTarget, [true], true))) {
           throw contextError('not_actionable', 'The control is disabled, obscured, or outside the viewport.');
         }
         return false;
       }
-      if (!(await call(inspectClickTarget))) throw contextError('not_actionable', 'The control is disabled, obscured, or outside the viewport.');
-      const { quads } = await this.command('DOM.getContentQuads', { backendNodeId: target.backendId });
-      const quad = quads.find((corners) => corners.length === 8);
-      if (!quad) throw contextError('not_actionable', 'The browser could not locate the control.');
-      const { cssVisualViewport, cssLayoutViewport } = await this.command('Page.getLayoutMetrics');
-      const viewport = cssVisualViewport || cssLayoutViewport;
-      const left = Math.max(0, Math.min(quad[0], quad[2], quad[4], quad[6]));
-      const top = Math.max(0, Math.min(quad[1], quad[3], quad[5], quad[7]));
-      const right = Math.min(viewport.clientWidth, Math.max(quad[0], quad[2], quad[4], quad[6]));
-      const bottom = Math.min(viewport.clientHeight, Math.max(quad[1], quad[3], quad[5], quad[7]));
-      if (right <= left || bottom <= top) throw contextError('not_actionable', 'The control is outside the visible page.');
-      const x = Math.floor((left + right) / 2);
-      const y = Math.floor((top + bottom) / 2);
-      const hit = await this.command('DOM.getNodeForLocation', { x, y });
+      const metrics = await this.command('Page.getLayoutMetrics', {}, sessionId);
+      const viewport = viewportFor(metrics, sessionId);
+      const hitPoint = { x: Math.floor(x + (viewport?.pageX || 0)), y: Math.floor(y + (viewport?.pageY || 0)) };
+      let nativeProof;
+      if (this.nativeValidation && target.frameId === target.rootFrameId) {
+        try {
+          nativeProof = await this.command('DOM.validateTaskmasterTarget', {
+            backendDOMNodeId: target.backendId, frameId: target.frameId, ...hitPoint
+          }, sessionId);
+        } catch (error) {
+          if (!/method not found|wasn.t found|unknown method/i.test(error.message)) throw error;
+          this.nativeValidation = false;
+        }
+        if (nativeProof && !nativeProof.ready) throw contextError(
+          nativeProof.reason === 'stale_ref' ? 'stale_ref' : 'not_actionable',
+          'Native browser rejected the target: ' + nativeProof.reason);
+      }
+      const hit = nativeProof?.ready ? { frameId: target.frameId, backendNodeId: target.backendId } :
+        await this.command('DOM.getNodeForLocation', hitPoint, sessionId);
       if (hit.frameId !== target.frameId) throw contextError('not_actionable', 'A different frame covers the control.');
       if (hit.backendNodeId !== target.backendId) {
-        const { object } = await this.command('DOM.resolveNode', { backendNodeId: hit.backendNodeId });
+        const { object } = await this.command('DOM.resolveNode', { backendNodeId: hit.backendNodeId }, sessionId);
         if (!object?.objectId) throw contextError('not_actionable', 'The click target could not be confirmed.');
         try {
-          const expected = await this.command('DOM.resolveNode', { backendNodeId: target.backendId });
+          const expected = await this.command('DOM.resolveNode', { backendNodeId: target.backendId }, sessionId);
           if (!expected.object?.objectId) throw contextError('stale_ref', 'The referenced element is no longer attached.');
           try {
             const checked = await this.command('Runtime.callFunctionOn', {
               objectId: expected.object.objectId,
               functionDeclaration: 'function (hit) { return this.isConnected && this.contains(hit); }',
               arguments: [{ objectId: object.objectId }], returnByValue: true,
-            });
+            }, sessionId);
             if (checked.result?.value !== true) throw contextError('not_actionable', 'Another element covers the control.');
           } finally {
-            await this.command('Runtime.releaseObject', { objectId: expected.object.objectId }).catch(() => {});
+            await this.command('Runtime.releaseObject', { objectId: expected.object.objectId }, sessionId).catch(() => {});
           }
         } finally {
-          await this.command('Runtime.releaseObject', { objectId: object.objectId }).catch(() => {});
+          await this.command('Runtime.releaseObject', { objectId: object.objectId }, sessionId).catch(() => {});
         }
       }
       await this.checkTargetDocument(target);
-      await this.command('Input.dispatchMouseEvent', { type: 'mousePressed', x, y, button: 'left', buttons: 1, clickCount: 1 });
-      await this.command('Input.dispatchMouseEvent', { type: 'mouseReleased', x, y, button: 'left', buttons: 0, clickCount: 1 });
+      await this.command('Input.dispatchMouseEvent', { type: 'mousePressed', x, y, button: 'left', buttons: 1, clickCount: 1 }, sessionId);
+      await this.command('Input.dispatchMouseEvent', { type: 'mouseReleased', x, y, button: 'left', buttons: 0, clickCount: 1 }, sessionId);
       return false;
     });
   }
 
-  async fill(target, text) {
+  async fill(target, text, nativeInput) {
     if (typeof text !== 'string' || text.length > 20000) throw contextError('invalid_text', 'Fill requires text of up to 20,000 characters.');
     return this.withNode(target, async (call) => {
-      if (this.presented === false || this.view.getVisible?.() === false) {
+      const { sessionId } = target;
+      if (sessionId) {
+        await this.command('DOM.scrollIntoViewIfNeeded', { backendNodeId: target.backendId }, sessionId);
+        const point = await call(inspectClickTarget);
+        if (!point) throw contextError('not_actionable', 'The field is disabled, obscured, or outside the viewport.');
+        await this.checkFrameEmbedding(sessionId, await this.routedPoint(target, point));
+      }
+      if (!nativeInput) {
         await this.checkTargetDocument(target);
         return Boolean(await call(fillHiddenField, [text], true));
       }
       if (!(await call(prepareField))) throw contextError('not_actionable', 'This control cannot edit text.');
       await this.checkTargetDocument(target);
       if (text) {
-        await this.command('Input.insertText', { text });
+        await this.command('Input.insertText', { text }, sessionId);
       } else {
         const key = { key: 'Delete', code: 'Delete', windowsVirtualKeyCode: 46 };
-        await this.command('Input.dispatchKeyEvent', { ...key, type: 'keyDown' });
-        await this.command('Input.dispatchKeyEvent', { ...key, type: 'keyUp' });
+        await this.command('Input.dispatchKeyEvent', { ...key, type: 'keyDown' }, sessionId);
+        await this.command('Input.dispatchKeyEvent', { ...key, type: 'keyUp' }, sessionId);
       }
       return Boolean(await call(fieldEquals, [text]));
     });
   }
 
   async act(options = {}) {
+    const { operationId } = options;
+    if (operationId !== undefined) {
+      if (typeof operationId !== 'string' || !/^[a-z\d_-]{4,120}$/i.test(operationId)) {
+        return { ok: false, verified: false, code: 'invalid_operation_id', error: 'Use a stable 4–120 character action ID.' };
+      }
+      const fingerprint = digest([options.type, options.ref, options.url, options.text, options.revision, options.direction,
+        options.amount, options.frameId, options.waitFor, options.scope, options.limit, options.since, options.fullAfter]);
+      const existing = this.actionReceipts.get(operationId);
+      if (existing) {
+        if (existing.fingerprint !== fingerprint) return { ok: false, verified: false, code: 'operation_id_conflict',
+          error: 'This action ID is already bound to another request.' };
+        return { ...await existing.promise, replayed: true };
+      }
+      if (this.actionReceipts.size >= 256) {
+        const finished = [...this.actionReceipts].find(([, receipt]) => receipt.finished);
+        if (!finished) return { ok: false, verified: false, code: 'actions_busy', error: 'The action queue is full.' };
+        this.actionReceipts.delete(finished[0]);
+      }
+      const receipt = { fingerprint };
+      receipt.promise = this.runAction(options).finally(() => { receipt.finished = true; });
+      this.actionReceipts.set(operationId, receipt);
+      return receipt.promise;
+    }
+    return this.runAction(options);
+  }
+
+  async runAction(options) {
     const start = performance.now();
     return this.enqueue(async () => {
       const { type, ref, text, url, revision, waitFor, direction, amount } = options;
-      const wait = typeof waitFor === 'string' ? (waitFor.toLowerCase() === 'download' ? { download: true } : { text: waitFor }) : waitFor;
-      const expectedText = compact(wait?.text, 240).toLowerCase();
-      const expectedUrl = compact(wait?.url, 2048);
-      const expectedDownloadName = typeof wait?.download === 'string' ? wait.download.trim() : '';
-      const expectedDownload = wait?.download === true || Boolean(expectedDownloadName);
-      const explicit = Boolean(expectedText || expectedUrl || expectedDownload);
-      const timeout = boundedNumber(wait?.timeoutMs, explicit ? 2500 : 550, 100, 6000);
       const finish = (result) => ({ ...result, type, elapsedMs: Math.round(performance.now() - start) });
       let attempted = false;
-      let download = null;
-      const onDownload = (_event, item, contents) => {
-        if (contents !== this.contents || download) return;
-        const name = item.getFilename();
-        if (expectedDownloadName && name !== expectedDownloadName) return;
-        download = { name: name.slice(0, 256), state: 'started' };
-        item.once('done', (_event, state) => { download.state = state; });
-      };
-      const matches = (page) => (!expectedText || page.text.toLowerCase().includes(expectedText))
-        && (!expectedUrl || page.url.includes(expectedUrl)) && (!expectedDownload || download?.state === 'completed');
+      let downloads;
+      let releaseSurface;
+      let target;
       try {
         if (!['click', 'fill', 'navigate', 'back', 'reload', 'scroll'].includes(type)) {
           throw contextError('invalid_action', 'Use click, fill, navigate, back, reload, or scroll.');
         }
+        const condition = parseCondition(waitFor);
+        const { explicit } = condition;
+        const timeout = boundedNumber(condition.timeoutMs, explicit ? 2500 : 550, 50, 6000);
+        downloads = downloadObserver(this.contents, condition.download, () => this.signals.changed());
+        const matches = async (page) => {
+          const refFrame = condition.frameId || target?.frameId;
+          const route = condition.frameId ? page.framesById.get(condition.frameId) : null;
+          const content = refFrame && refFrame !== page.frameId ? page.textByFrame.get(refFrame) || '' : page.text;
+          return (!condition.frameId || Boolean(route)) && downloads.matched
+            && (!condition.text || content.toLowerCase().includes(condition.text))
+            && (!condition.url || (route?.url || page.url).includes(condition.url))
+            && await this.selectorMatches(page, condition, refFrame);
+        };
+        await this.signals.start();
         const last = this.currentRevision;
         const before = await this.readCurrent();
         if (['click', 'fill'].includes(type) && (revision ?? last) !== before.revision) {
           return finish({ ok: false, verified: false, code: 'stale_ref', error: 'The page changed. Read the new snapshot before acting.', snapshot: this.snapshot(before) });
         }
-        const baseline = this.snapshot(before);
-        const alreadyMatched = explicit && matches(before);
-        if (expectedDownload) this.contents.session.on('will-download', onDownload);
-        let verified = false;
-        if (type === 'click' || type === 'fill') {
-          const target = before.elements.find((element) => element.data.ref === ref);
+        const snapshotOptions = { scope: options.scope, limit: options.limit, frameId: options.frameId };
+        const baseline = this.snapshot(before, snapshotOptions);
+        if (['click', 'fill'].includes(type)) {
+          target = before.elements.find((element) => element.data.ref === ref);
           if (!target) throw contextError('stale_ref', 'The element reference is missing from the current page.');
           if (!ACTIONABLE.has(target.data.role) || target.data.state?.disabled === true) {
             throw contextError('not_actionable', 'This element is not an enabled control.');
           }
+        }
+        const alreadyMatched = explicit && await matches(before);
+        downloads.attach();
+        releaseSurface = ['click', 'fill', 'scroll'].includes(type) ? this.nativeSurface?.() : null;
+        const nativeInput = Boolean(releaseSurface) || (this.presented !== false && this.view.getVisible?.() !== false);
+        let initialScroll, scrollFrame;
+        let verified = false;
+        if (target) {
           attempted = true;
-          verified = type === 'click' ? await this.click(target) : await this.fill(target, text);
+          verified = type === 'click' ? await this.click(target, nativeInput) : await this.fill(target, text, nativeInput);
         } else if (type === 'navigate') {
           const destination = originUrl(url);
           attempted = true;
@@ -527,45 +944,69 @@ class BrowserEngine {
           attempted = true;
           this.contents.reload();
         } else {
-          const viewport = before.viewport;
+          scrollFrame = before.framesById.get(options.frameId || before.frameId);
+          if (!scrollFrame) throw contextError('frame_unavailable', 'The requested scroll frame is no longer available.');
+          const { sessionId } = scrollFrame;
+          const viewport = before.viewports.get(sessionId);
           if (!viewport) throw contextError('unavailable', 'The viewport is unavailable.');
           attempted = true;
-          const offset = boundedNumber(amount, 580, 1, 4000) * ((direction ?? text) === 'up' ? -1 : 1);
-          if (this.presented === false || this.view.getVisible?.() === false) {
-            await this.command('Runtime.evaluate', { expression: `window.scrollBy(0, ${offset})` });
+          const axis = direction ?? text;
+          const offset = boundedNumber(amount, 580, 1, 4000) * (['up', 'left'].includes(axis) ? -1 : 1);
+          const horizontal = ['left', 'right'].includes(axis);
+          const deltaX = horizontal ? offset : 0, deltaY = horizontal ? 0 : offset;
+          const x = Math.floor(viewport.clientWidth / 2), y = Math.floor(viewport.clientHeight / 2);
+          if (sessionId) await this.checkFrameEmbedding(sessionId, { x, y });
+          await this.checkTargetDocument({ document: documentKey(scrollFrame), sessionId });
+          const nested = scrollFrame.id !== scrollFrame.rootFrameId;
+          initialScroll = nested ? await this.pageEval(scrollFrame.id, readScroll, [], sessionId) : viewport;
+          if (!nativeInput || nested) {
+            await this.pageEval(scrollFrame.id, scrollPage, [deltaX, deltaY], sessionId);
           } else {
             await this.command('Input.dispatchMouseEvent', {
-              type: 'mouseWheel', x: Math.round(viewport.clientWidth / 2), y: Math.round(viewport.clientHeight / 2), deltaY: offset, deltaX: 0,
-            });
+              type: 'mouseWheel', x, y, deltaY, deltaX,
+            }, sessionId);
           }
         }
 
         const deadline = performance.now() + timeout;
+        const downloadOnly = Boolean(condition.download && !condition.text && !condition.url && !condition.selector);
+        if (downloadOnly) await downloads.wait(timeout);
+        let version = this.signals.version;
         let after = await this.readCurrent();
         const newDocument = () => after.key !== before.key || after.url !== before.url;
-        const scrolled = () => after.viewport?.pageY !== before.viewport?.pageY;
+        const scrolled = async () => {
+          const route = after.framesById.get(scrollFrame.id);
+          if (!route || documentKey(route) !== documentKey(scrollFrame)) return false;
+          const state = route.id !== route.rootFrameId ? await this.pageEval(route.id, readScroll, [], route.sessionId)
+            : after.viewports.get(route.sessionId);
+          return Boolean(state && (state.pageX !== initialScroll.pageX || state.pageY !== initialScroll.pageY));
+        };
         const changed = () => type === 'scroll' ? scrolled() : after.effect !== before.effect;
-        const confirmed = () => matches(after) && (!alreadyMatched || (type === 'fill' && verified)
+        const confirmed = async () => await matches(after) && (!alreadyMatched || (type === 'fill' && verified)
           || (['navigate', 'back', 'reload'].includes(type) && newDocument()));
-        while (performance.now() < deadline && (explicit ? !confirmed() : !verified && !changed())) {
-          await delay(100);
+        while (!downloadOnly && performance.now() < deadline && (explicit ? !(await confirmed()) : !verified && !(await changed()))) {
+          await this.signals.wait(version, Math.min(this.signals.ready ? 450 : 100, deadline - performance.now()));
+          version = this.signals.version;
           after = await this.readCurrent();
         }
-        if (explicit) verified = confirmed();
+        if (explicit) verified = await confirmed();
         else if (type === 'back' || type === 'reload') verified = newDocument();
-        else if (type === 'scroll') verified = scrolled();
-        else if (type === 'click') verified = changed();
+        else if (type === 'scroll') verified = await scrolled();
+        else if (type === 'click') verified = await changed();
         let feedback = verified ? (explicit ? 'The expected page state was verified.' : 'The browser reported the resulting state.')
           : 'The action ran, but its effect could not be verified.';
         if (!verified && alreadyMatched) feedback = 'The expected condition was already present before the action.';
         else if (!verified && explicit) feedback = 'The action ran, but the expected condition did not appear.';
-        return finish({ ok: true, verified, feedback, ...(download ? { download } : {}), snapshot: this.snapshot(after, { since: baseline.cacheKey }) });
+        const download = downloads.current;
+        return finish({ ok: true, verified, feedback, ...(download ? { download } : {}),
+          snapshot: this.snapshot(after, { ...snapshotOptions, since: options.fullAfter ? undefined : options.since || baseline.cacheKey }) });
       } catch (error) {
         const known = typeof error.code === 'string' && /^[a-z_]+$/u.test(error.code);
         return finish({ ok: false, verified: false, code: known ? error.code : (attempted ? 'outcome_unknown' : 'browser_error'),
           error: known ? error.message : (attempted ? 'The browser could not confirm the outcome. Observe before retrying.' : 'The browser could not complete this operation.') });
       } finally {
-        if (expectedDownload) this.contents.session?.off('will-download', onDownload);
+        releaseSurface?.();
+        downloads?.close();
       }
     });
   }
