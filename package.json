@@ -1,6 +1,6 @@
 {
   "name": "taskmaster-desktop",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "private": true,
   "description": "Task Master desktop browser for interactive agents",
   "main": "src/main.cjs",

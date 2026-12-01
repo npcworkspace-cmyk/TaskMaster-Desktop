@@ -9,7 +9,8 @@ const instruction = [
   'Use inspect query for a small candidate list or a known ref for a region. Use image:true only if textual evidence is insufficient.',
   'Use extract with typed text, number, link, attribute or boolean fields for rows already on the page.',
   'For an explicitly requested multi-page crawl, provide exact project.seeds, maxPages, and render:http or browser; it requires per-window batch mode.',
-  'Use an exact element reference from the current snapshot and latest revision. Read row context to distinguish repeated controls.',
+  'Use an exact element reference from the current snapshot and latest revision. Read row context and frame IDs to distinguish repeated controls. You can supply frameId to inspect or extract.',
+  'If the browser reports a blocker or visible dialog, inspect its named controls. Dismiss it only if doing so is relevant to the user task and the close control is explicit. Hand off unexpected consent, login or permission decisions.',
   'If the outcome is unclear, inspect and seek the result, without repeating the same click.',
   'Use handoff for human login or missing information. Suggest batch only for a durable job that merits custom recovery logic.',
   'Use concise user-facing Chinese. No JavaScript. Stop after the requested outcome is verified.'
@@ -18,8 +19,8 @@ const browserActions = new Set(['click', 'fill', 'navigate', 'back', 'reload', '
 
 function compact(snapshot) {
   if (!snapshot) return undefined;
-  const { url, title, revision, cacheKey, mode, elements, removed, truncated, status } = snapshot;
-  return { url, title, revision, cacheKey, mode, elements, removed, truncated, status };
+  const { url, title, revision, cacheKey, mode, elements, removed, truncated, status, frames, dialogs } = snapshot;
+  return { url, title, revision, cacheKey, mode, elements, removed, truncated, status, frames, dialogs };
 }
 function materialize(previous, next) {
   if (!next || !previous || next.mode === 'full') return next;
@@ -115,8 +116,8 @@ async function runAgent({ task, signal, demo, settings, dispatch, update }) {
     history = history.slice(-4);
     if (decision.action === 'inspect') {
       snapshot = await timed('observeMs', () => decision.query
-        ? dispatch('find', { scope: decision.scope || 'all', query: decision.query, limit: 10 })
-        : dispatch('observe', { scope: decision.scope || 'visible', limit: 24 }));
+        ? dispatch('find', { scope: decision.scope || 'all', query: decision.query, frameId: decision.frameId, limit: 10 })
+        : dispatch('observe', { scope: decision.scope || 'visible', frameId: decision.frameId, limit: 24 }));
       viewForModel = snapshot;
       feedback = undefined;
       if (decision.image === true) {
@@ -131,7 +132,7 @@ async function runAgent({ task, signal, demo, settings, dispatch, update }) {
     }
     if (decision.action === 'extract') {
       const data = await timed('observeMs', () => dispatch('extract', {
-        revision: snapshot.revision, selector: decision.selector, fields: decision.fields, limit: 10
+        revision: snapshot.revision, frameId: decision.frameId, selector: decision.selector, fields: decision.fields, limit: 10
       }));
       feedback = { url: data.url, rows: data.rows, count: data.count, next: data.next };
       viewForModel = undefined;
@@ -166,7 +167,8 @@ async function runAgent({ task, signal, demo, settings, dispatch, update }) {
       metricUpdate({ status: 'done', task: message });
       return { ok: true, message, performance: metrics };
     }
-    feedback = { ok: previous.ok, verified: previous.verified, result: previous.feedback || previous.error };
+    feedback = { ok: previous.ok, verified: previous.verified, code: previous.code,
+      result: previous.feedback || previous.error, blocker: previous.blocker };
     snapshot = previous.snapshot ? materialize(snapshot, previous.snapshot) : await timed('observeMs', fullRead);
     viewForModel = previous.snapshot || snapshot;
   }

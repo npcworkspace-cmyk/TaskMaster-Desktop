@@ -84,7 +84,7 @@ index de15588..358a2aa 100644
 +  const int visit_limit = std::clamp(max_visited.value_or(12000), 1, 100000);
 +  HashSet<String> retained_roles;
 +  for (const auto& role : *roles) {
-+    retained_roles.insert(role.LowerASCII());
++    retained_roles.insert(role.ToAsciiLower());
 +  }
 +
 +  *nodes = std::make_unique<protocol::Array<AXNode>>();
@@ -115,7 +115,7 @@ index de15588..358a2aa 100644
 +    if (id == root_id ||
 +        (!object->IsIgnored() &&
 +         retained_roles.Contains(AXObject::RoleName(object->RoleValue())
-+                                     .LowerASCII()))) {
++                                     .ToAsciiLower()))) {
 +      auto node = BuildProtocolAXNodeForAXObject(*object);
 +      if (id != root_id) {
 +        node->setParentId(String::Number(retained_parent));

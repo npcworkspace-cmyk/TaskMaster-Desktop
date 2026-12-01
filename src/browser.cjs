@@ -5,6 +5,7 @@ const { setTimeout: delay } = require('node:timers/promises');
 const { PageSignals } = require('./page-signals.cjs');
 const { FrameSessions, flattenFrames } = require('./frame-sessions.cjs');
 const { extractionOptions, readRows, checkSelector, selectorValue } = require('./dom-read.cjs');
+const { classifyPageResource, RESOURCE_EVIDENCE_ATTRIBUTES } = require('./page-resources.cjs');
 
 const ACTIONABLE = new Set([
   'button', 'link', 'textbox', 'searchbox', 'combobox', 'checkbox', 'radio', 'switch',
@@ -14,7 +15,7 @@ const ACTIONABLE = new Set([
 const READABLE = new Set(['heading', 'status', 'alert', 'dialog', 'alertdialog']);
 const FIELDS = new Set(['textbox', 'searchbox', 'combobox', 'spinbutton']);
 const CONTEXT = new Set(['row', 'listitem', 'group', 'menu', 'dialog', 'alertdialog', 'form']);
-const STATES = new Set(['disabled', 'readonly', 'checked', 'pressed', 'selected', 'expanded', 'required', 'focused']);
+const STATES = new Set(['disabled', 'readonly', 'checked', 'pressed', 'selected', 'expanded', 'required', 'focused', 'modal']);
 const COMPACT_ROLES = [...new Set([...ACTIONABLE, ...READABLE, ...CONTEXT, 'statictext', 'cell', 'rowheader', 'columnheader'])];
 const segmenter = new Intl.Segmenter('zh', { granularity: 'word' });
 
@@ -30,8 +31,13 @@ function boundedNumber(value, fallback, min, max) {
   return typeof value === 'number' && Number.isFinite(value) ? Math.min(max, Math.max(min, Math.floor(value))) : fallback;
 }
 
-function contextError(code, message) {
-  return Object.assign(new Error(message), { code });
+function contextError(code, message, hit) {
+  return Object.assign(new Error(message), { code, hit });
+}
+
+function coveringElement(hit, sessionId, message) {
+  return contextError('not_actionable', message,
+    { ...hit, sessionId });
 }
 
 function originUrl(value) {
@@ -157,9 +163,35 @@ function forScope(current, region, frameId) {
 
 function frameMetadata(current) {
   if (current.framesById.size < 2) return {};
-  return { frames: [...current.framesById.values()].map(frame => ({
-    frameId: frame.id, top: frame.id === current.frameId, crossProcess: Boolean(frame.sessionId),
-  })) };
+  return { frames: [...current.framesById.values()].map(frame => {
+    const top = frame.id === current.frameId;
+    const name = top ? '' : compact(frame.name, 60);
+    const origin = /^https?:\/\//i.test(frame.url) ? new URL(frame.url).origin : undefined;
+    const resource = top ? null : classifyPageResource({ tag: 'iframe', name: frame.name,
+      url: frame.url, adFrameStatus: frame.adFrameStatus });
+    return { frameId: frame.id, top, crossProcess: Boolean(frame.sessionId),
+      ...(!top && origin ? { origin } : {}), ...(name ? { name } : {}),
+      ...(frame.parentId ? { parentFrameId: frame.parentId } : {}), ...(resource ? { resource } : {}) };
+  }) };
+}
+
+function dialogActions(current, dialog) {
+  return current.elements.filter(entry => entry.document === dialog.document &&
+    entry.ancestors.includes(dialog.backendId) && ACTIONABLE.has(entry.data.role) &&
+    entry.data.inView !== false && entry.data.state?.disabled !== true)
+    .sort((a, b) => Number(/close|dismiss|cancel|not now|关闭|取消|稍后/i.test(b.data.name)) -
+      Number(/close|dismiss|cancel|not now|关闭|取消|稍后/i.test(a.data.name)))
+    .slice(0, 4).map(({ data: { ref, role, name } }) => ({ ref, role, name }));
+}
+
+function isVisibleDialog({ data }) {
+  return ['dialog', 'alertdialog'].includes(data.role) && data.inView !== false;
+}
+
+function dialogMetadata(current) {
+  const dialogs = current.elements.filter(isVisibleDialog)
+    .slice(0, 3).map(entry => ({ ...entry.data, actions: dialogActions(current, entry) }));
+  return dialogs.length ? { dialogs } : {};
 }
 
 function downloadObserver(contents, expected, notify) {
@@ -216,7 +248,7 @@ function inspectClickTarget(activate = false) {
   const x = Math.floor((left + right) / 2);
   const y = Math.floor((top + bottom) / 2);
   const hit = root.elementFromPoint(x, y);
-  if (!hit || (hit !== this && !this.contains(hit))) return false;
+  if (!hit || (hit !== this && !this.contains(hit))) return activate ? false : { x, y, covered: true };
   if (activate) {
     const { HTMLElement } = this.ownerDocument.defaultView;
     if (!(this instanceof HTMLElement)) return false;
@@ -366,9 +398,12 @@ class BrowserEngine {
     const geometry = new Map();
     const viewports = new Map();
     for (const [index, sessionId] of routes.entries()) {
-      const viewport = viewportFor(metrics[index], sessionId);
+      const layout = metrics[index];
+      const viewport = viewportFor(layout, sessionId);
       viewports.set(sessionId, viewport);
-      for (const item of layoutIndex(layouts[index], viewport, sessionId)) geometry.set(...item);
+      // DOMSnapshot bounds are in device coordinates, while action coordinates use CSS pixels.
+      const snapshotViewport = sessionId ? layout?.layoutViewport : layout?.visualViewport || layout?.layoutViewport;
+      for (const item of layoutIndex(layouts[index], snapshotViewport || viewport, sessionId)) geometry.set(...item);
     }
     const framesById = new Map(frames.filter(frame => activeFrames.has(documentKey(frame))).map(frame => [frame.id, frame]));
     if (native) {
@@ -485,7 +520,8 @@ class BrowserEngine {
     }
     const mode = comparable ? (changed.length || removed.length || previous.revision !== current.revision ? 'delta' : 'unchanged') : 'full';
     return { url: current.url, title: current.title, revision: current.revision, cacheKey, mode, elements: changed, removed,
-      truncated: current.truncated || selected.length > size, source: current.source, ...frameMetadata(current) };
+      truncated: current.truncated || selected.length > size, source: current.source, ...frameMetadata(current),
+      ...dialogMetadata(current) };
   }
 
   async observe(options = {}) {
@@ -512,7 +548,7 @@ class BrowserEngine {
         url: current.url, title: current.title, revision: current.revision, mode: 'full', source: current.source,
         elements: candidates.slice(0, count).map(({ entry }) => entry.data),
         matching: candidates.length, truncated: current.truncated || candidates.length > count,
-        ...frameMetadata(current),
+        ...frameMetadata(current), ...dialogMetadata(current),
         elapsedMs: Math.round(performance.now() - started)
       };
     });
@@ -760,7 +796,7 @@ class BrowserEngine {
         x: Math.floor(point.x + (parentViewport.pageX || 0)),
         y: Math.floor(point.y + (parentViewport.pageY || 0)),
       }, parent);
-      if (hit.backendNodeId !== owner.backendNodeId) throw contextError('not_actionable', 'Another element covers the frame.');
+      if (hit.backendNodeId !== owner.backendNodeId) throw coveringElement(hit, parent, 'Another element covers the frame.');
       sessionId = parent;
     }
   }
@@ -773,7 +809,7 @@ class BrowserEngine {
       if (!point) throw contextError('not_actionable', 'The control is disabled, obscured, or outside the viewport.');
       const { x, y } = await this.routedPoint(target, point);
       if (sessionId) await this.checkFrameEmbedding(sessionId, { x, y });
-      if (!nativeInput) {
+      if (!nativeInput && !point.covered) {
         await this.checkTargetDocument(target);
         if (!(await call(inspectClickTarget, [true], true))) {
           throw contextError('not_actionable', 'The control is disabled, obscured, or outside the viewport.');
@@ -793,13 +829,25 @@ class BrowserEngine {
           if (!/method not found|wasn.t found|unknown method/i.test(error.message)) throw error;
           this.nativeValidation = false;
         }
-        if (nativeProof && !nativeProof.ready) throw contextError(
-          nativeProof.reason === 'stale_ref' ? 'stale_ref' : 'not_actionable',
-          'Native browser rejected the target: ' + nativeProof.reason);
+        if (nativeProof && !nativeProof.ready) {
+          if (nativeProof.reason !== 'stale_ref' && nativeProof.hitBackendDOMNodeId && nativeProof.hitBackendDOMNodeId !== target.backendId) {
+            throw coveringElement({ backendNodeId: nativeProof.hitBackendDOMNodeId, frameId: nativeProof.hitFrameId,
+              kind: nativeProof.blockerKind, tag: nativeProof.blockerTag, topLayer: nativeProof.blockerTopLayer,
+              adRelated: nativeProof.blockerAdRelated }, sessionId, 'Native browser rejected the target: ' + nativeProof.reason);
+          }
+          throw contextError(nativeProof.reason === 'stale_ref' ? 'stale_ref' : 'not_actionable',
+            'Native browser rejected the target: ' + nativeProof.reason);
+        }
       }
       const hit = nativeProof?.ready ? { frameId: target.frameId, backendNodeId: target.backendId } :
         await this.command('DOM.getNodeForLocation', hitPoint, sessionId);
-      if (hit.frameId !== target.frameId) throw contextError('not_actionable', 'A different frame covers the control.');
+      if (point.covered) {
+        if (!hit.backendNodeId || (hit.backendNodeId === target.backendId && hit.frameId === target.frameId)) {
+          throw contextError('not_actionable', 'The control changed during the hit check. Read the page again.');
+        }
+        throw coveringElement(hit, sessionId, 'Another element covers the control.');
+      }
+      if (hit.frameId !== target.frameId) throw coveringElement(hit, sessionId, 'A different frame covers the control.');
       if (hit.backendNodeId !== target.backendId) {
         const { object } = await this.command('DOM.resolveNode', { backendNodeId: hit.backendNodeId }, sessionId);
         if (!object?.objectId) throw contextError('not_actionable', 'The click target could not be confirmed.');
@@ -812,7 +860,7 @@ class BrowserEngine {
               functionDeclaration: 'function (hit) { return this.isConnected && this.contains(hit); }',
               arguments: [{ objectId: object.objectId }], returnByValue: true,
             }, sessionId);
-            if (checked.result?.value !== true) throw contextError('not_actionable', 'Another element covers the control.');
+            if (checked.result?.value !== true) throw coveringElement(hit, sessionId, 'Another element covers the control.');
           } finally {
             await this.command('Runtime.releaseObject', { objectId: expected.object.objectId }, sessionId).catch(() => {});
           }
@@ -825,6 +873,43 @@ class BrowserEngine {
       await this.command('Input.dispatchMouseEvent', { type: 'mouseReleased', x, y, button: 'left', buttons: 0, clickCount: 1 }, sessionId);
       return false;
     });
+  }
+
+  async describeBlocker(hit, current) {
+    if (!hit?.backendNodeId || !hit.frameId) return undefined;
+    const { backendNodeId, sessionId, frameId } = hit;
+    if (current && (!current.framesById.has(frameId) || current.framesById.get(frameId).sessionId !== sessionId)) return undefined;
+    const [{ nodes = [] }, { node }] = await Promise.all([
+      this.command('Accessibility.getPartialAXTree', { backendNodeId, fetchRelatives: true }, sessionId).catch(() => ({})),
+      this.command('DOM.describeNode', { backendNodeId, depth: 0 }, sessionId).catch(() => ({})),
+    ]);
+    const found = nodes.find(node => node.backendDOMNodeId === backendNodeId);
+    const byId = new Map(nodes.map(node => [node.nodeId, node]));
+    let dialog = found;
+    for (let depth = 0; dialog && depth < 12; depth += 1) {
+      if (['dialog', 'alertdialog'].includes(dialog.role?.value)) break;
+      dialog = byId.get(dialog.parentId);
+    }
+    const isDialog = ['dialog', 'alertdialog'].includes(dialog?.role?.value);
+    const example = isDialog ? dialog : found;
+    const entry = isDialog && current?.elements.find(item => item.frameId === frameId && item.sessionId === sessionId &&
+      item.backendId === dialog.backendDOMNodeId);
+    const name = compact(example?.name?.value);
+    const role = compact(example?.role?.value, 36).toLowerCase();
+    const tag = compact(hit.tag || node?.localName, 24);
+    const attributes = {};
+    const rawAttributes = node?.attributes || [];
+    for (let index = 0; index + 1 < rawAttributes.length; index += 2) {
+      if (RESOURCE_EVIDENCE_ATTRIBUTES.includes(rawAttributes[index])) attributes[rawAttributes[index]] = rawAttributes[index + 1];
+    }
+    const frame = current?.framesById.get(frameId);
+    const resource = hit.adRelated === true ? { kind: 'ad-like', confidence: 'high', evidence: ['chromium_ad_hit'] }
+      : classifyPageResource({ tag, role, name, attributes, adFrameStatus: frame?.parentId ? frame.adFrameStatus : undefined });
+    return { kind: isDialog || hit.kind === 'dialog' ? 'dialog' : 'element', frameId,
+      ...(role ? { role } : {}), ...(name ? { name } : {}), ...(tag ? { tag } : {}),
+      ...(hit.topLayer === true ? { topLayer: true } : {}), ...(resource ? { resource } : {}),
+      ...(entry ? { ref: entry.data.ref, revision: current.revision } : {}),
+      actions: entry ? dialogActions(current, entry) : [] };
   }
 
   async fill(target, text, nativeInput) {
@@ -890,6 +975,10 @@ class BrowserEngine {
       let downloads;
       let releaseSurface;
       let target;
+      let before;
+      let beforeSignals;
+      let snapshotOptions;
+      let baseline;
       try {
         if (!['click', 'fill', 'navigate', 'back', 'reload', 'scroll'].includes(type)) {
           throw contextError('invalid_action', 'Use click, fill, navigate, back, reload, or scroll.');
@@ -909,12 +998,13 @@ class BrowserEngine {
         };
         await this.signals.start();
         const last = this.currentRevision;
-        const before = await this.readCurrent();
+        beforeSignals = this.signals.version;
+        before = await this.readCurrent();
         if (['click', 'fill'].includes(type) && (revision ?? last) !== before.revision) {
           return finish({ ok: false, verified: false, code: 'stale_ref', error: 'The page changed. Read the new snapshot before acting.', snapshot: this.snapshot(before) });
         }
-        const snapshotOptions = { scope: options.scope, limit: options.limit, frameId: options.frameId };
-        const baseline = this.snapshot(before, snapshotOptions);
+        snapshotOptions = { scope: options.scope, limit: options.limit, frameId: options.frameId };
+        baseline = this.snapshot(before, snapshotOptions);
         if (['click', 'fill'].includes(type)) {
           target = before.elements.find((element) => element.data.ref === ref);
           if (!target) throw contextError('stale_ref', 'The element reference is missing from the current page.');
@@ -984,25 +1074,44 @@ class BrowserEngine {
         const changed = () => type === 'scroll' ? scrolled() : after.effect !== before.effect;
         const confirmed = async () => await matches(after) && (!alreadyMatched || (type === 'fill' && verified)
           || (['navigate', 'back', 'reload'].includes(type) && newDocument()));
+        const priorModals = new Set(before.elements.filter(entry => isVisibleDialog(entry) && entry.data.state?.modal === true)
+          .map(entry => entry.data.ref));
+        const newModal = () => after.elements.find(entry => isVisibleDialog(entry) && entry.data.state?.modal === true && !priorModals.has(entry.data.ref));
+        let modal = newModal();
         while (!downloadOnly && performance.now() < deadline && (explicit ? !(await confirmed()) : !verified && !(await changed()))) {
+          if (modal) break;
           await this.signals.wait(version, Math.min(this.signals.ready ? 450 : 100, deadline - performance.now()));
           version = this.signals.version;
           after = await this.readCurrent();
+          modal = newModal();
         }
         if (explicit) verified = await confirmed();
         else if (type === 'back' || type === 'reload') verified = newDocument();
         else if (type === 'scroll') verified = await scrolled();
-        else if (type === 'click') verified = await changed();
+        else if (type === 'click') verified = !modal && await changed();
         let feedback = verified ? (explicit ? 'The expected page state was verified.' : 'The browser reported the resulting state.')
           : 'The action ran, but its effect could not be verified.';
+        const blocker = !verified && modal ? { kind: 'dialog', ...modal.data, frameId: modal.frameId,
+          revision: after.revision, actions: dialogActions(after, modal) } : undefined;
         if (!verified && alreadyMatched) feedback = 'The expected condition was already present before the action.';
         else if (!verified && explicit) feedback = 'The action ran, but the expected condition did not appear.';
+        if (blocker) feedback = 'A new modal opened before the expected page state could be verified.';
         const download = downloads.current;
-        return finish({ ok: true, verified, feedback, ...(download ? { download } : {}),
+        return finish({ ok: true, verified, feedback, ...(download ? { download } : {}), ...(blocker ? { blocker } : {}),
           snapshot: this.snapshot(after, { ...snapshotOptions, since: options.fullAfter ? undefined : options.since || baseline.cacheKey }) });
       } catch (error) {
         const known = typeof error.code === 'string' && /^[a-z_]+$/u.test(error.code);
+        let blocker;
+        let snapshot;
+        if (error.hit?.backendNodeId) {
+          const current = beforeSignals === this.signals.version ? before : await this.readCurrent().catch(() => undefined);
+          blocker = await this.describeBlocker(error.hit, current).catch(() => undefined);
+          if (current && blocker) snapshot = this.snapshot(current, {
+            ...snapshotOptions, since: options.fullAfter ? undefined : options.since || baseline?.cacheKey,
+          });
+        }
         return finish({ ok: false, verified: false, code: known ? error.code : (attempted ? 'outcome_unknown' : 'browser_error'),
+          ...(blocker ? { blocker } : {}), ...(snapshot ? { snapshot } : {}),
           error: known ? error.message : (attempted ? 'The browser could not confirm the outcome. Observe before retrying.' : 'The browser could not complete this operation.') });
       } finally {
         releaseSurface?.();

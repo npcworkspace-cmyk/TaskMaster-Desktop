@@ -161,7 +161,10 @@ test('new commands share dispatch and MCP crops are images, not JSON-encoded pix
   assert.match(invalidFeed.stderr, /requires --prefix/);
   const strayFrame = await runCli(endpoint, ['click', 'w1', 'r2', '--frame', 'child-frame']);
   assert.equal(strayFrame.code, 1);
-  assert.match(strayFrame.stderr, /only available for capture, extract and wait/);
+  assert.match(strayFrame.stderr, /--frame is only available/);
+  const scoped = await runCli(endpoint, ['find', 'w1', 'Download', '--frame', 'child-frame']);
+  assert.equal(scoped.code, 0, scoped.stderr);
+  assert.deepEqual(JSON.parse(scoped.stdout), { action: 'find', args: { id: 'w1', query: 'Download', frameId: 'child-frame' } });
 });
 
 test('MCP toolsets advertise and accept only their own tools, with a full default', async t => {
@@ -190,7 +193,7 @@ test('MCP toolsets advertise and accept only their own tools, with a full defaul
   assert.deepEqual(crawl.names, prefix('list feed status crawl crawl_rows jobs resume_job stop_job'));
   assert.deepEqual(full.names, prefix('list observe find wait capture extract feed act batch status crawl crawl_rows jobs submit_job resume_job stop_job'));
   const byName = new Map(JSON.parse(interactive.line).result.tools.map(entry => [entry.name, entry.inputSchema.properties]));
-  for (const name of ['browser_wait', 'browser_capture', 'browser_extract']) {
+  for (const name of ['browser_observe', 'browser_find', 'browser_wait', 'browser_capture', 'browser_extract']) {
     assert.equal(byName.get(name).frameId.type, 'string');
   }
   assert.equal(byName.get('browser_wait').condition.anyOf[1].properties.frameId.type, 'string');

@@ -51,6 +51,19 @@ async function acceptance() {
     const args = { backendDOMNodeId: target.backendDOMNodeId, frameId: target.frameId, x: 30, y: 25 };
     const hit = await cdp.sendCommand('DOM.validateTaskmasterTarget', args);
     assert.equal(hit.ready, true, JSON.stringify(hit));
+    await page.executeJavaScript(`(() => {
+      const dialog = document.createElement('dialog');
+      dialog.id = 'native-smoke-modal';
+      dialog.style.cssText = 'position:fixed;inset:0 auto auto 0;margin:0;width:120px;height:100px';
+      document.body.append(dialog);
+      dialog.showModal();
+    })()`);
+    const covered = await cdp.sendCommand('DOM.validateTaskmasterTarget', args);
+    assert.equal(covered.ready, false, JSON.stringify(covered));
+    assert.equal(covered.blockerKind, 'dialog', JSON.stringify(covered));
+    assert.equal(covered.blockerTopLayer, true, JSON.stringify(covered));
+    assert.ok(covered.blockerTag);
+    await page.executeJavaScript(`document.querySelector('#native-smoke-modal').close()`);
     await page.executeJavaScript(`document.querySelector('#choose').disabled=true`);
     const blocked = await cdp.sendCommand('DOM.validateTaskmasterTarget', args);
     assert.equal(blocked.reason, 'disabled_or_inert', JSON.stringify(blocked));
@@ -60,7 +73,7 @@ async function acceptance() {
     assert.equal(projected.nodes.length, 1);
     assert.equal(projected.truncated, true);
     console.log(JSON.stringify({ source: content.source, crossSite: true, guardedInput: true,
-      nativeAx: true, emitted: content.elements.length, visited: content.visited }));
+      nativeAx: true, nativeTopLayer: true, emitted: content.elements.length, visited: content.visited }));
   } finally {
     browser.destroy();
     server.close();

@@ -11,7 +11,7 @@ function ax(id, role, name, parent, options = {}) {
   return node;
 }
 
-function fixture({ compact = false } = {}) {
+function fixture({ compact = false, scale = 1 } = {}) {
   const state = { loaderId: 'doc-a', calls: [], nodes: [
     ax(1, 'RootWebArea', 'Fixture'),
     ax(2, 'row', '', 1, { childIds: ['3', '4'] }),
@@ -33,9 +33,13 @@ function fixture({ compact = false } = {}) {
         case 'DOMSnapshot.captureSnapshot': return { strings: ['frame-a', 'type', 'password'], documents: [{
           frameId: 0,
           nodes: { backendNodeId: [4, 5, 6], attributes: [[], [1, 2], []] },
-          layout: { nodeIndex: [0, 1, 2], bounds: [[0, 0, 50, 20], [80, 0, 50, 20], [0, 2000, 50, 20]] },
+          layout: { nodeIndex: [0, 1, 2], bounds: [[0, 0, 50, 20], [80, 0, 50, 20], [0, 2000, 50, 20]]
+            .map(rect => rect.map(value => value * scale)) },
         }] };
-        case 'Page.getLayoutMetrics': return { cssVisualViewport: { pageX: 0, pageY: 0, clientWidth: 160, clientHeight: 90 } };
+        case 'Page.getLayoutMetrics': return {
+          cssVisualViewport: { pageX: 0, pageY: 0, clientWidth: 160, clientHeight: 90 },
+          visualViewport: { pageX: 0, pageY: 0, clientWidth: 160 * scale, clientHeight: 90 * scale },
+        };
         default: throw new Error(`Unexpected browser action ${method}`);
       }
     },
@@ -81,6 +85,13 @@ test('a fresh document prevents a prior ref from dispatching any action', async 
   assert.equal(stale.snapshot.mode, 'full');
   assert.notEqual(stale.snapshot.elements[0].ref, before.elements[0].ref);
   assert.ok(!state.calls.some((name) => name.startsWith('Input.')));
+});
+
+test('visible snapshots keep controls on a high-DPI viewport', async () => {
+  const { browser } = fixture({ scale: 2 });
+  const snapshot = await browser.observe();
+  assert.equal(snapshot.elements.find(element => element.name === 'Password')?.inView, true);
+  assert.ok(!snapshot.elements.some(element => element.name === 'Below the fold'));
 });
 
 test('patched protocol retains row context and communicates a traversal limit', async () => {

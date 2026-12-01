@@ -67,11 +67,11 @@ function tool(name, action, description, properties, required = [], readOnly = f
 
 const tools = [
   tool('browser_list', 'list', 'List browser windows and their states.', {}, [], true),
-  tool('browser_observe', 'observe', 'Read actionable page semantics. Supply the last revision to get changes.', {
-    id, since: string, scope: string, limit: integer(1, 200),
+  tool('browser_observe', 'observe', 'Read page semantics and visible dialogs. Supply the last revision to get changes.', {
+    id, since: string, scope: string, frameId, limit: integer(1, 200),
   }, ['id'], true),
   tool('browser_find', 'find', 'Find controls or text by name and context.', {
-    id, query: string, role: string, scope: string, limit: integer(1, 120),
+    id, query: string, role: string, scope: string, frameId, limit: integer(1, 120),
   }, ['id', 'query'], true),
   tool('browser_wait', 'wait', 'Wait for visible text, a URL, selector state, or a download.', {
     id, condition: waitCondition, frameId, timeoutMs: integer(1, 30000), since: string, scope: string, limit: integer(1, 120),
@@ -89,7 +89,7 @@ const tools = [
     prefix: { type: 'string', description: 'Required on start. Same-origin path such as /api/items.' },
     after: integer(0, Number.MAX_SAFE_INTEGER), limit: integer(1, 20), maxBytes: integer(512, 65536),
   }, ['id', 'mode'], true),
-  tool('browser_act', 'act', 'Act on a window and return the result and relevant changes.', {
+  tool('browser_act', 'act', 'Act on a window. Read the blocker and updated snapshot if a click is obstructed.', {
     id, ...actionProperties,
   }, ['id', 'type']),
   tool('browser_batch', 'batch', 'Run a short, already-known sequence of browser actions.', {
@@ -273,8 +273,8 @@ async function serveMcp(client, input = process.stdin, output = process.stdout, 
 const usage = `TaskMaster Desktop browser commands
 
   list
-  observe <id> [--since <revision>] [--scope <text>] [--limit <count>]
-  find <id> <query> [--role <role>] [--scope <text>] [--limit <count>]
+  observe <id> [--since <revision>] [--scope <text>] [--frame <frame-id>] [--limit <count>]
+  find <id> <query> [--role <role>] [--scope <text>] [--frame <frame-id>] [--limit <count>]
   wait <id> <text-or-json> [--frame <frame-id>] [--timeout <milliseconds>] [--since <revision>] [--scope <text>] [--limit <count>]
   capture <id> [<ref> | --rect '<json>'] --revision <revision> [--frame <top-frame-id>] [--output <file>]
     [--quality <number>] [--max-width <pixels>] [--max-height <pixels>] [--max-bytes <bytes>]
@@ -349,10 +349,10 @@ function getCommand(command, positionals, values) {
   const args = { id: window };
   if (command === 'observe') {
     const { since, scope } = values;
-    return [command, { ...args, since, scope, limit: optionInteger(values.limit, '--limit', 1, 200) }];
+    return [command, { ...args, since, scope, frameId: values.frame, limit: optionInteger(values.limit, '--limit', 1, 200) }];
   }
   if (command === 'find') return [command, { ...args, query: arg, scope: values.scope, role: values.role,
-    limit: optionInteger(values.limit, '--limit', 1, 120) }];
+    frameId: values.frame, limit: optionInteger(values.limit, '--limit', 1, 120) }];
   if (command === 'wait') return [command, { ...args, condition: conditionValue(arg, 'wait condition'), frameId: values.frame,
     timeoutMs: optionInteger(values.timeout, '--timeout', 1, 30000), since: values.since, scope: values.scope,
     limit: optionInteger(values.limit, '--limit', 1, 120) }];
@@ -416,7 +416,7 @@ async function runCli(argv = process.argv.slice(2)) {
     if (values.output && command !== 'capture') throw Error('--output is only available for capture');
     if (values.toolset !== undefined && command !== 'mcp') throw Error('--toolset is only available for mcp');
     if (values.frame !== undefined) {
-      if (!['capture', 'extract', 'wait'].includes(command)) throw Error('--frame is only available for capture, extract and wait');
+      if (!['capture', 'extract', 'find', 'observe', 'wait'].includes(command)) throw Error('--frame is only available for capture, extract, find, observe and wait');
       if (!values.frame.trim()) throw Error('--frame requires a frame ID');
     }
     client = makeClient(values.endpoint || defaultEndpointFile());

@@ -33,10 +33,10 @@ index 47bcacf..5e5b6dd 100644
    // Callers should use this to map the frame identifiers in the proto to the
    // right frame host.
 diff --git a/third_party/blink/public/devtools_protocol/domains/DOM.pdl b/third_party/blink/public/devtools_protocol/domains/DOM.pdl
-index 5862a6b..34dab0f 100644
+index 5862a6b..e48476a 100644
 --- a/third_party/blink/public/devtools_protocol/domains/DOM.pdl
 +++ b/third_party/blink/public/devtools_protocol/domains/DOM.pdl
-@@ -446,6 +446,20 @@ domain DOM
+@@ -446,6 +446,28 @@ domain DOM
        # Id of the node at given coordinates, only when enabled and requested document.
        optional NodeId nodeId
  
@@ -53,6 +53,14 @@ index 5862a6b..34dab0f 100644
 +      string reason
 +      BackendNodeId hitBackendDOMNodeId
 +      Page.FrameId hitFrameId
++      # "dialog" when a containing native or ARIA dialog is identified.
++      optional string blockerKind
++      # Local name of the hit element.
++      optional string blockerTag
++      # Set when the hit or a containing element is in Blink's top layer.
++      optional boolean blockerTopLayer
++      # Set when Chromium has tagged a hit element, ancestor, or frame as ad-related.
++      optional boolean blockerAdRelated
 +
    # Returns node's HTML markup.
    command getOuterHTML
@@ -83,10 +91,10 @@ index 604a10a..b0b89c1 100644
  
  // Result containing extracted image bytes and associated metadata. Supports
 diff --git a/third_party/blink/renderer/core/inspector/inspector_dom_agent.cc b/third_party/blink/renderer/core/inspector/inspector_dom_agent.cc
-index 5d8fc88..29228b7 100644
+index 5d8fc88..cd7ebab 100644
 --- a/third_party/blink/renderer/core/inspector/inspector_dom_agent.cc
 +++ b/third_party/blink/renderer/core/inspector/inspector_dom_agent.cc
-@@ -1909,6 +1909,62 @@ protocol::Response InspectorDOMAgent::getNodeForLocation(
+@@ -1909,6 +1909,95 @@ protocol::Response InspectorDOMAgent::getNodeForLocation(
    return protocol::Response::Success();
  }
  
@@ -98,7 +106,11 @@ index 5d8fc88..29228b7 100644
 +    bool* ready,
 +    String* reason,
 +    int* hit_backend_node_id,
-+    String* hit_frame_id) {
++    String* hit_frame_id,
++    std::optional<String>* blocker_kind,
++    std::optional<String>* blocker_tag,
++    std::optional<bool>* blocker_top_layer,
++    std::optional<bool>* blocker_ad_related) {
 +  *ready = false;
 +  *hit_backend_node_id = 0;
 +  *hit_frame_id = "";
@@ -143,6 +155,35 @@ index 5d8fc88..29228b7 100644
 +  *ready = *hit_frame_id == frame_id && hit_node &&
 +           FlatTreeTraversal::IsInclusiveDescendantOf(*hit_node, *expected);
 +  *reason = *ready ? "ready" : "occluded";
++  if (!*ready && hit_node) {
++    const auto* hit_element = DynamicTo<Element>(hit_node);
++    if (!hit_element) {
++      hit_element = hit_node->ParentOrShadowHostElement();
++    }
++    if (hit_element) {
++      *blocker_kind = String("element");
++      *blocker_tag = hit_element->localName().GetString();
++    }
++    for (int depth = 0; hit_element && depth < 32; ++depth) {
++      const auto& role = hit_element->FastGetAttribute(html_names::kRoleAttr);
++      if (hit_element->HasTagName(html_names::kDialogTag) ||
++          EqualIgnoringAsciiCase(role, "dialog") ||
++          EqualIgnoringAsciiCase(role, "alertdialog")) {
++        *blocker_kind = String("dialog");
++      }
++      if (hit_element->IsInTopLayer()) {
++        *blocker_top_layer = true;
++      }
++      if (hit_element->IsAdRelated()) {
++        *blocker_ad_related = true;
++      }
++      hit_element = hit_element->ParentOrShadowHostElement();
++    }
++    const auto* hit_frame = hit_node->GetDocument().GetFrame();
++    if (hit_frame && hit_frame->IsAdFrame()) {
++      *blocker_ad_related = true;
++    }
++  }
 +  return protocol::Response::Success();
 +}
 +
@@ -150,10 +191,10 @@ index 5d8fc88..29228b7 100644
      std::optional<int> node_id,
      std::optional<int> backend_node_id,
 diff --git a/third_party/blink/renderer/core/inspector/inspector_dom_agent.h b/third_party/blink/renderer/core/inspector/inspector_dom_agent.h
-index 2b272db..2f0c2a7 100644
+index 2b272db..cd10fcd 100644
 --- a/third_party/blink/renderer/core/inspector/inspector_dom_agent.h
 +++ b/third_party/blink/renderer/core/inspector/inspector_dom_agent.h
-@@ -227,6 +227,15 @@ class CORE_EXPORT InspectorDOMAgent final
+@@ -227,6 +227,19 @@ class CORE_EXPORT InspectorDOMAgent final
        int* backend_node_id,
        String* frame_id,
        std::optional<int>* node_id) override;
@@ -165,7 +206,11 @@ index 2b272db..2f0c2a7 100644
 +      bool* ready,
 +      String* reason,
 +      int* hit_backend_node_id,
-+      String* hit_frame_id) override;
++      String* hit_frame_id,
++      std::optional<String>* blocker_kind,
++      std::optional<String>* blocker_tag,
++      std::optional<bool>* blocker_top_layer,
++      std::optional<bool>* blocker_ad_related) override;
    protocol::Response getRelayoutBoundary(int node_id,
                                           int* out_node_id) override;
    protocol::Response describeNode(
