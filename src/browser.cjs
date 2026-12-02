@@ -815,15 +815,13 @@ class BrowserEngine {
   async preview() {
     return this.enqueue(async () => {
       try {
-        const image = await this.contents.capturePage();
-        if (image.isEmpty()) {
-          const screenshot = await Promise.race([
-            this.command('Page.captureScreenshot', { format: 'jpeg', quality: 70, fromSurface: false }),
-            delay(500).then(() => null)
-          ]);
-          return screenshot?.data ? `data:image/jpeg;base64,${screenshot.data}` : '';
-        }
-        return `data:image/jpeg;base64,${image.toJPEG(72).toString('base64')}`;
+        const image = await this.contents.capturePage().catch(() => null);
+        if (image && !image.isEmpty()) return `data:image/jpeg;base64,${image.toJPEG(72).toString('base64')}`;
+        const screenshot = await Promise.race([
+          this.command('Page.captureScreenshot', { format: 'jpeg', quality: 70, fromSurface: true }),
+          delay(500).then(() => null)
+        ]);
+        return screenshot?.data ? `data:image/jpeg;base64,${screenshot.data}` : '';
       } catch {
         return '';
       }

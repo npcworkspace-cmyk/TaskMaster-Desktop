@@ -14,6 +14,8 @@
 
 ## 在 Windows 构建
 
+先运行 `./chromium/preflight.ps1`，用标准 Chromium 验证自动测试、定向查找、页面语义、跨站 iframe 和桌面应用。每组测试使用独立 Profile。传入 `-ChromiumSrc` 和 `-ElectronSrc` 时，脚本会同时对传入的干净源码执行补丁预检。这一步不需要生成安装包。
+
 按 Electron 官方文档准备 Visual Studio、Windows SDK 和 Electron build-tools。在源码根目录选择 Electron `v45.5.0`，同步组件后再应用补丁。 [Electron 构建](https://www.electronjs.org/docs/latest/development/build-instructions-gn) · [Windows 构建](https://www.electronjs.org/docs/latest/development/build-instructions-windows)
 
 ```powershell
@@ -30,21 +32,47 @@ $electronSrc = Join-Path $chromiumSrc 'electron'
 ./chromium/apply.ps1 -ChromiumSrc $chromiumSrc -ElectronSrc $electronSrc
 
 # 以下示例使用 x64 Release 构建。保留构建产物中的 Electron 和 Chromium 许可证。
-Set-Location $chromiumSrc
-gn gen out/Release --args='import("//electron/build/args/release.gn") target_cpu="x64"'
-ninja -C out/Release electron:electron_dist_zip
+Push-Location $chromiumSrc
+try {
+    gn gen out/Release --args='import("//electron/build/args/release.gn") target_cpu="x64"'
+    if ($LASTEXITCODE -ne 0) { throw 'GN generation failed' }
+} finally {
+    Pop-Location
+}
 ```
 
-回到任务大师仓库，用补丁二进制执行独立测试，确认原生 APC 跨站 iframe、命中检查、精简 AX 和预算截断。测试页由本机临时 HTTP 服务提供。替换安装包运行时要使用完整的 Electron ZIP，或解包后的完整发行目录。
+先从任务大师仓库运行 `./chromium/check-native-objects.ps1 -BuildDirectory C:/src/taskmaster-electron/src/out/Release`，从 GN 生成的 Ninja 图定位五个直接修改的对象目标，及早检查 C++ 类型、头文件和接口签名。随后在 Chromium 源码目录构建 `electron` 目标，直接用生成的 Windows 可执行文件在本机跑原生协议和桌面烟测。通过后在同一个 `out/Release` 目录生成分发 ZIP，再用完整的 ZIP 或解包发行目录制作安装包。安装包生成后运行对应的解包程序，确认实际启用了原生后端。测试页由本机临时 HTTP 服务提供。
 
 在同一补丁二进制上对照时，设置 `TASKMASTER_AX_BACKEND=standard` 可以强制使用原始 AX 协议。开发期 `observe({metrics:true})` 返回 AX 读取耗时、原始 AX 字节数和精简载荷字节数。
 
 ```powershell
-$nativeElectron = 'C:/build/electron-taskmaster/electron.exe'
-$env:TASKMASTER_DATA_DIR = 'C:/build/native-smoke-state'
-& $nativeElectron ./chromium/native-smoke.cjs
+# 从任务大师仓库执行，复用上一步的 $chromiumSrc。
+$taskmasterRepo = (Get-Location).Path
+$output = Join-Path $chromiumSrc 'out/Release'
+./chromium/check-native-objects.ps1 -BuildDirectory $output
+autoninja -C $output --offline electron
+if ($LASTEXITCODE -ne 0) { throw 'Native Electron build failed' }
+$nativeElectron = Join-Path $output 'electron.exe'
+$nativeSmoke = Join-Path $taskmasterRepo 'chromium/native-smoke.cjs'
+$oldProfile = $env:TASKMASTER_DATA_DIR
+$oldBackend = $env:TASKMASTER_AX_BACKEND
+try {
+    $env:TASKMASTER_DATA_DIR = Join-Path ([IO.Path]::GetTempPath()) ('taskmaster-native-' + [guid]::NewGuid())
+    $env:TASKMASTER_AX_BACKEND = $null
+    $protocol = Start-Process -FilePath $nativeElectron -ArgumentList ('"' + $nativeSmoke + '"') -WindowStyle Hidden -Wait -PassThru
+    if ($protocol.ExitCode -ne 0) { throw 'Native protocol smoke failed' }
+    $env:TASKMASTER_DATA_DIR += '-desktop'
+    $desktop = Start-Process -FilePath $nativeElectron -ArgumentList @(('"' + $taskmasterRepo + '"'), '--smoke') -WindowStyle Hidden -Wait -PassThru
+    if ($desktop.ExitCode -ne 0) { throw 'Native desktop smoke failed' }
+} finally {
+    $env:TASKMASTER_DATA_DIR = $oldProfile
+    $env:TASKMASTER_AX_BACKEND = $oldBackend
+}
 
-$customDist = 'C:/build/electron-45.5.0-taskmaster-win32-x64.zip'
+# 生成分发 ZIP 和安装包。
+autoninja -C $output --offline electron:electron_dist_zip
+if ($LASTEXITCODE -ne 0) { throw 'Electron distribution build failed' }
+$customDist = Join-Path $output 'dist.zip'
 npm run dist -- "--config.electronDist=$customDist"
 ```
 

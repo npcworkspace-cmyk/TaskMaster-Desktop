@@ -2,12 +2,28 @@
 
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
+const { BrowserEngine } = require('../src/browser.cjs');
 const { captureRegion, jpegDimensions } = require('../src/visual.cjs');
 
 function header(width, height) {
   return Buffer.from([0xff, 0xd8, 0xff, 0xc0, 0, 11, 8, height >> 8, height & 255,
     width >> 8, width & 255, 1, 1, 0x11, 0, 0xff, 0xd9]);
 }
+
+test('window preview uses the browser surface when native capture rejects', async () => {
+  const data = header(50, 10).toString('base64');
+  const calls = [];
+  const engine = {
+    enqueue: callback => callback(),
+    contents: { async capturePage() { throw Error('No copyable surface'); } },
+    async command(method, params) {
+      calls.push({ method, params });
+      return { data };
+    }
+  };
+  assert.equal(await BrowserEngine.prototype.preview.call(engine), `data:image/jpeg;base64,${data}`);
+  assert.deepEqual(calls, [{ method: 'Page.captureScreenshot', params: { format: 'jpeg', quality: 70, fromSurface: true } }]);
+});
 
 test('capture clips and scales within the document viewport and checks staleness around CDP', async () => {
   const calls = [];
