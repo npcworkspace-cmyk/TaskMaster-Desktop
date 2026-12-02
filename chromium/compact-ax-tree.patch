@@ -1,5 +1,5 @@
 diff --git a/third_party/blink/public/devtools_protocol/domains/Accessibility.pdl b/third_party/blink/public/devtools_protocol/domains/Accessibility.pdl
-index 9efdcbd..501597e 100644
+index 9efdcbd..b48f496 100644
 --- a/third_party/blink/public/devtools_protocol/domains/Accessibility.pdl
 +++ b/third_party/blink/public/devtools_protocol/domains/Accessibility.pdl
 @@ -175,6 +175,23 @@ experimental domain Accessibility
@@ -35,7 +35,7 @@ index 9efdcbd..501597e 100644
 
    # Disables the accessibility domain.
    command disable
-@@ -240,6 +259,28 @@ experimental domain Accessibility
+@@ -240,6 +259,58 @@ experimental domain Accessibility
      returns
        array of AXNode nodes
 
@@ -61,22 +61,56 @@ index 9efdcbd..501597e 100644
 +      # Whether additional eligible nodes exceeded the sample budget.
 +      optional boolean visualEvidenceTruncated
 +
++  # Observes a retained accessibility, layout, and hit scene in the local root.
++  experimental command getTaskmasterScene
++    parameters
++      array of string roles
++      optional integer maxNodes
++      optional integer maxVisited
++      optional Page.FrameId frameId
++      optional string sinceRevision
++    returns
++      string revision
++      enum mode
++        full
++        delta
++        unchanged
++      array of AXNode nodes
++      optional array of AXNodeId removedNodeIds
++      optional array of AXNodeId nodeOrder
++      boolean truncated
++      integer visited
++      optional boolean visualEvidenceAvailable
++      optional boolean visualEvidenceTruncated
++      # True while an invalidated scene awaits its coalesced refresh.
++      optional boolean refreshPending
++
++  # A background refresh published a new revision of a retained local scene.
++  experimental event taskmasterSceneChanged
++    parameters
++      string revision
++      Page.FrameId frameId
++
    # Fetches the root node.
    # Requires `enable()` to have been called previously.
    experimental command getRootAXNode
 diff --git a/third_party/blink/renderer/modules/accessibility/inspector_accessibility_agent.cc b/third_party/blink/renderer/modules/accessibility/inspector_accessibility_agent.cc
-index de15588..050f11f 100644
+index de15588..2d03c94 100644
 --- a/third_party/blink/renderer/modules/accessibility/inspector_accessibility_agent.cc
 +++ b/third_party/blink/renderer/modules/accessibility/inspector_accessibility_agent.cc
-@@ -4,6 +4,7 @@
+@@ -4,29 +4,42 @@
 
  #include "third_party/blink/renderer/modules/accessibility/inspector_accessibility_agent.h"
 
 +#include <algorithm>
  #include <memory>
 
++#include "base/auto_reset.h"
  #include "base/containers/adapters.h"
-@@ -13,20 +14,29 @@
++#include "base/unguessable_token.h"
+ #include "third_party/blink/renderer/core/accessibility/ax_object_cache.h"
+ #include "third_party/blink/renderer/core/dom/dom_node_ids.h"
+ #include "third_party/blink/renderer/core/dom/element.h"
  #include "third_party/blink/renderer/core/dom/flat_tree_traversal.h"
  #include "third_party/blink/renderer/core/dom/node.h"
  #include "third_party/blink/renderer/core/frame/local_frame.h"
@@ -98,6 +132,7 @@ index de15588..050f11f 100644
  #include "third_party/blink/renderer/platform/heap/disallow_new_wrapper.h"
  #include "third_party/blink/renderer/platform/wtf/deque.h"
 +#include "third_party/blink/renderer/platform/wtf/hash_set.h"
++#include "third_party/blink/renderer/platform/wtf/text/strcat.h"
  #include "third_party/blink/renderer/platform/wtf/text/string_to_number.h"
  #include "ui/accessibility/ax_enums.mojom-blink.h"
  #include "ui/accessibility/ax_mode.h"
@@ -106,7 +141,7 @@ index de15588..050f11f 100644
 
  namespace blink {
 
-@@ -39,6 +49,95 @@ static const base::TimeDelta kNodeSyncThrottlePeriod = base::Milliseconds(250);
+@@ -39,6 +52,95 @@ static const base::TimeDelta kNodeSyncThrottlePeriod = base::Milliseconds(250);
  static const base::TimeDelta kVisualUpdateCheckInterval =
      kNodeSyncThrottlePeriod + base::Milliseconds(10);
 
@@ -202,7 +237,33 @@ index de15588..050f11f 100644
  void AddChildren(AXObject& ax_object,
                   bool follow_ignored,
                   std::unique_ptr<protocol::Array<AXNode>>& nodes,
-@@ -248,6 +347,133 @@ protocol::Response InspectorAccessibilityAgent::getFullAXTree(
+@@ -143,6 +245,25 @@ EnabledAgentsMultimap& EnabledAgents() {
+   return holder->Value();
+ }
+
++class InspectorAccessibilityAgent::TaskmasterSceneObserver final
++    : public GarbageCollected<TaskmasterSceneObserver>,
++      public LocalFrameView::LifecycleNotificationObserver {
++ public:
++  explicit TaskmasterSceneObserver(InspectorAccessibilityAgent* agent)
++      : agent_(agent) {}
++
++  void DidFinishLifecycleUpdate(const LocalFrameView& view) override {
++    if (agent_) {
++      agent_->InvalidateTaskmasterScene(view.GetFrame().GetDocument());
++    }
++  }
++
++  void Trace(Visitor* visitor) const override { visitor->Trace(agent_); }
++
++ private:
++  WeakMember<InspectorAccessibilityAgent> agent_;
++};
++
+ InspectorAccessibilityAgent::InspectorAccessibilityAgent(
+     InspectedFrames* inspected_frames,
+     InspectorDOMAgent* dom_agent)
+@@ -248,6 +369,401 @@ protocol::Response InspectorAccessibilityAgent::getFullAXTree(
    return protocol::Response::Success();
  }
 
@@ -333,14 +394,356 @@ index de15588..050f11f 100644
 +  return protocol::Response::Success();
 +}
 +
++void InspectorAccessibilityAgent::WatchTaskmasterScene(Document* document) {
++  auto* view = document ? document->View() : nullptr;
++  const bool document_changed = taskmaster_scene_document_.Get() != document;
++  if (document && !document_changed && taskmaster_scene_view_.Get() == view) {
++    return;
++  }
++  if (taskmaster_scene_view_) {
++    taskmaster_scene_view_->UnregisterFromLifecycleNotifications(
++        taskmaster_scene_observer_.Get());
++  }
++  if ((document_changed || !document) && taskmaster_scene_timer_) {
++    taskmaster_scene_timer_->Value().Stop();
++    taskmaster_scene_timer_ = nullptr;
++  }
++  if (auto* old_document = taskmaster_scene_document_.Get();
++      old_document && old_document != document && !enabled_.Get()) {
++    if (auto* cache = old_document->ExistingAXObjectCache()) {
++      To<AXObjectCacheImpl>(*cache).RemoveInspectorAgent(this);
++    }
++    document_to_context_map_.erase(old_document);
++  }
++  taskmaster_scene_current_.reset();
++  taskmaster_scene_previous_.reset();
++  taskmaster_scene_document_ = document;
++  taskmaster_scene_view_ = view;
++  if (!document) {
++    return;
++  }
++  if (!taskmaster_scene_timer_) {
++    taskmaster_scene_timer_ =
++        MakeGarbageCollected<DisallowNewWrapper<DocumentTimer>>(
++            document, this,
++            &InspectorAccessibilityAgent::RefreshTaskmasterSceneAfterDelay);
++  }
++  if (view) {
++    if (!taskmaster_scene_observer_) {
++      taskmaster_scene_observer_ =
++          MakeGarbageCollected<TaskmasterSceneObserver>(this);
++    }
++    view->RegisterForLifecycleNotifications(taskmaster_scene_observer_.Get());
++  }
++}
++
++void InspectorAccessibilityAgent::DidCommitLoadForLocalFrame(LocalFrame* frame) {
++  if (!taskmaster_scene_roles_.empty() && frame == inspected_frames_->Root()) {
++    WatchTaskmasterScene(frame->GetDocument());
++    InvalidateTaskmasterScene(frame->GetDocument());
++  }
++}
++
++void InspectorAccessibilityAgent::InvalidateTaskmasterScene(Document* document) {
++  if (document != taskmaster_scene_document_.Get() ||
++      taskmaster_scene_refreshing_ || !taskmaster_scene_timer_ ||
++      taskmaster_scene_timer_->Value().IsActive()) {
++    return;
++  }
++  taskmaster_scene_timer_->Value().StartOneShot(base::Milliseconds(125),
++                                              FROM_HERE);
++}
++
++void InspectorAccessibilityAgent::RefreshTaskmasterSceneAfterDelay(
++    TimerBase*,
++    Document* document) {
++  if (document != taskmaster_scene_document_.Get() ||
++      taskmaster_scene_roles_.empty()) {
++    return;
++  }
++  WatchTaskmasterScene(document);
++  const String previous_revision = taskmaster_scene_current_
++                                       ? taskmaster_scene_current_->revision
++                                       : String();
++  if (RefreshTaskmasterScene().IsSuccess() && taskmaster_scene_current_ &&
++      taskmaster_scene_current_->revision != previous_revision) {
++    GetFrontend()->taskmasterSceneChanged(
++        taskmaster_scene_current_->revision,
++        IdentifiersFactory::FrameId(inspected_frames_->Root()));
++  }
++}
++
++protocol::Response InspectorAccessibilityAgent::RefreshTaskmasterScene() {
++  Document* document = taskmaster_scene_document_.Get();
++  auto* root = inspected_frames_->Root();
++  if (!document || !root || root->GetDocument() != document ||
++      !document->IsActive() || !document->View()) {
++    return protocol::Response::ServerError("The scene document is not active.");
++  }
++  base::AutoReset<bool> refreshing(&taskmaster_scene_refreshing_, true);
++  auto roles = std::make_unique<protocol::Array<String>>();
++  for (const auto& role : taskmaster_scene_roles_) {
++    roles->push_back(role);
++  }
++  TaskmasterScene next;
++  std::unique_ptr<protocol::Array<AXNode>> nodes;
++  auto response = getCompactAXTree(
++      std::move(roles), taskmaster_scene_max_nodes_, taskmaster_scene_max_visited_,
++      std::nullopt, true, &nodes, &next.truncated, &next.visited,
++      &next.visual_evidence_available, &next.visual_evidence_truncated);
++  if (!response.IsSuccess()) {
++    return response;
++  }
++  if (taskmaster_scene_document_.Get() != document ||
++      root->GetDocument() != document) {
++    return protocol::Response::ServerError("The scene document changed.");
++  }
++
++  // Retain at most two bounded generations. The protocol bytes also give exact
++  // comparisons including geometry and hit evidence.
++  constexpr size_t kMaxSceneBytes = 2 * 1024 * 1024;
++  size_t bytes = 0;
++  for (const auto& node : *nodes) {
++    auto serialized = node->Serialize();
++    if (serialized.size() > kMaxSceneBytes - bytes) {
++      next.truncated = true;
++      break;
++    }
++    bytes += serialized.size();
++    next.nodes.push_back({node->getNodeId(), std::move(serialized)});
++  }
++  if (taskmaster_scene_current_ &&
++      taskmaster_scene_current_->nodes == next.nodes &&
++      taskmaster_scene_current_->truncated == next.truncated &&
++      taskmaster_scene_current_->visual_evidence_available ==
++          next.visual_evidence_available &&
++      taskmaster_scene_current_->visual_evidence_truncated ==
++          next.visual_evidence_truncated) {
++    taskmaster_scene_current_->visited = next.visited;
++    return protocol::Response::Success();
++  }
++  if (taskmaster_scene_session_token_.empty()) {
++    taskmaster_scene_session_token_ =
++        String::FromUtf8(base::UnguessableToken::Create().ToString());
++  }
++  next.revision = StrCat({taskmaster_scene_session_token_, ":",
++                          String::Number(++taskmaster_scene_generation_)});
++  taskmaster_scene_previous_ = std::move(taskmaster_scene_current_);
++  taskmaster_scene_current_ = std::move(next);
++  return protocol::Response::Success();
++}
++
++protocol::Response InspectorAccessibilityAgent::getTaskmasterScene(
++    std::unique_ptr<protocol::Array<String>> roles,
++    std::optional<int> max_nodes,
++    std::optional<int> max_visited,
++    std::optional<String> frame_id,
++    std::optional<String> since_revision,
++    String* revision,
++    String* mode,
++    std::unique_ptr<protocol::Array<AXNode>>* nodes,
++    std::unique_ptr<protocol::Array<AXNodeId>>* removed_node_ids,
++    std::unique_ptr<protocol::Array<AXNodeId>>* node_order,
++    bool* truncated,
++    int* visited,
++    std::optional<bool>* visual_evidence_available,
++    std::optional<bool>* visual_evidence_truncated,
++    std::optional<bool>* refresh_pending) {
++  if (!roles || roles->empty() || roles->size() > 64) {
++    return protocol::Response::InvalidParams(
++        "Specify between one and 64 accessibility roles.");
++  }
++  HashSet<String> normalized_roles;
++  for (const auto& role : *roles) {
++    if (role.empty() || role.length() > 64) {
++      return protocol::Response::InvalidParams("Invalid accessibility role.");
++    }
++    normalized_roles.insert(role.ToAsciiLower());
++  }
++  auto* root = inspected_frames_->Root();
++  if (!root || (frame_id && *frame_id != IdentifiersFactory::FrameId(root))) {
++    return protocol::Response::InvalidParams(
++        "The scene requires this renderer's root frame.");
++  }
++  Document* document = root->GetDocument();
++  LocalFrameView* view = document ? document->View() : nullptr;
++  if (!view || !document->IsActive()) {
++    return protocol::Response::ServerError("The scene document is not active.");
++  }
++  WatchTaskmasterScene(document);
++  const int node_limit = std::clamp(max_nodes.value_or(512), 1, 1024);
++  const int visit_limit = std::clamp(max_visited.value_or(12000), 1, 100000);
++  if (!(taskmaster_scene_roles_ == normalized_roles) ||
++      taskmaster_scene_max_nodes_ != node_limit ||
++      taskmaster_scene_max_visited_ != visit_limit) {
++    taskmaster_scene_roles_ = std::move(normalized_roles);
++    taskmaster_scene_max_nodes_ = node_limit;
++    taskmaster_scene_max_visited_ = visit_limit;
++    taskmaster_scene_current_.reset();
++    taskmaster_scene_previous_.reset();
++    if (taskmaster_scene_timer_) {
++      taskmaster_scene_timer_->Value().Stop();
++    }
++  }
++  bool lifecycle_pending = false;
++  if (taskmaster_scene_current_) {
++    // A synchronous read can arrive before Blink reports the invalidation.
++    // Only require pre-paint if the retained scene contains visual evidence.
++    lifecycle_pending =
++        view->NeedsLayout() || document->NeedsLayoutTreeUpdate() ||
++        (taskmaster_scene_current_->visual_evidence_available.value_or(false) &&
++         document->Lifecycle().GetState() < DocumentLifecycle::kPrePaintClean);
++    if (lifecycle_pending && view->LifecycleUpdatesActive() &&
++        !view->ShouldThrottleRendering()) {
++      InvalidateTaskmasterScene(document);
++    }
++  } else if (auto response = RefreshTaskmasterScene(); !response.IsSuccess()) {
++    return response;
++  }
++
++  const TaskmasterScene& current = *taskmaster_scene_current_;
++  *revision = current.revision;
++  *truncated = current.truncated;
++  *visited = current.visited;
++  *visual_evidence_available = current.visual_evidence_available;
++  *visual_evidence_truncated = current.visual_evidence_truncated;
++  *refresh_pending =
++      lifecycle_pending ||
++      (taskmaster_scene_timer_ && taskmaster_scene_timer_->Value().IsActive());
++  *nodes = std::make_unique<protocol::Array<AXNode>>();
++  if (since_revision && *since_revision == current.revision) {
++    *mode = "unchanged";
++    return protocol::Response::Success();
++  }
++
++  if (!since_revision || !taskmaster_scene_previous_ ||
++      *since_revision != taskmaster_scene_previous_->revision) {
++    *mode = "full";
++    for (const auto& node : current.nodes) {
++      (*nodes)->push_back(AXNode::FromBinary(node.bytes.data(), node.bytes.size()));
++    }
++    return protocol::Response::Success();
++  }
++
++  *mode = "delta";
++  const auto& previous_nodes = taskmaster_scene_previous_->nodes;
++  HashMap<AXNodeId, const TaskmasterSceneNode*> previous_by_id;
++  for (const auto& node : previous_nodes) {
++    previous_by_id.insert(node.id, &node);
++  }
++  bool order_changed = current.nodes.size() != previous_nodes.size();
++  for (size_t i = 0; i < current.nodes.size(); ++i) {
++    const auto& node = current.nodes[i];
++    const auto old = previous_by_id.find(node.id);
++    if (old == previous_by_id.end() || old->value->bytes != node.bytes) {
++      (*nodes)->push_back(AXNode::FromBinary(node.bytes.data(), node.bytes.size()));
++    }
++    if (old != previous_by_id.end()) {
++      previous_by_id.erase(old);
++    }
++    if (!order_changed && node.id != previous_nodes[i].id) {
++      order_changed = true;
++    }
++  }
++  if (!previous_by_id.empty()) {
++    *removed_node_ids = std::make_unique<protocol::Array<AXNodeId>>();
++    for (const auto& node : previous_nodes) {
++      if (previous_by_id.Contains(node.id)) {
++        (*removed_node_ids)->push_back(node.id);
++      }
++    }
++  }
++  if (order_changed) {
++    *node_order = std::make_unique<protocol::Array<AXNodeId>>();
++    for (const auto& node : current.nodes) {
++      (*node_order)->push_back(node.id);
++    }
++  }
++  return protocol::Response::Success();
++}
++
  protocol::Response InspectorAccessibilityAgent::getRootAXNode(
      std::optional<String> frame_id,
      std::unique_ptr<AXNode>* node) {
+@@ -565,6 +1081,9 @@ void InspectorAccessibilityAgent::ScheduleAXChangeNotification(
+
+ void InspectorAccessibilityAgent::AXEventFired(AXObject* ax_object,
+                                                ax::mojom::blink::Event event) {
++  if (taskmaster_scene_timer_) {
++    InvalidateTaskmasterScene(ax_object->GetDocument());
++  }
+   if (!enabled_.Get())
+     return;
+   DCHECK(ax_object->IsIncludedInTree());
+@@ -598,6 +1117,9 @@ bool InspectorAccessibilityAgent::MarkAXObjectDirty(AXObject* ax_object) {
+
+ void InspectorAccessibilityAgent::AXObjectModified(AXObject* ax_object,
+                                                    bool subtree) {
++  if (taskmaster_scene_timer_) {
++    InvalidateTaskmasterScene(ax_object->GetDocument());
++  }
+   if (!enabled_.Get())
+     return;
+   DCHECK(ax_object->IsIncludedInTree());
+@@ -642,6 +1164,8 @@ protocol::Response InspectorAccessibilityAgent::enable() {
+ }
+
+ protocol::Response InspectorAccessibilityAgent::disable() {
++  WatchTaskmasterScene(nullptr);
++  taskmaster_scene_roles_.clear();
+   if (!enabled_.Get())
+     return protocol::Response::Success();
+   enabled_.Set(false);
+@@ -706,6 +1230,10 @@ void InspectorAccessibilityAgent::Trace(Visitor* visitor) const {
+   visitor->Trace(timers_);
+   visitor->Trace(last_sync_times_);
+   visitor->Trace(load_complete_needs_processing_);
++  visitor->Trace(taskmaster_scene_document_);
++  visitor->Trace(taskmaster_scene_view_);
++  visitor->Trace(taskmaster_scene_observer_);
++  visitor->Trace(taskmaster_scene_timer_);
+   InspectorBaseAgent::Trace(visitor);
+ }
+
 diff --git a/third_party/blink/renderer/modules/accessibility/inspector_accessibility_agent.h b/third_party/blink/renderer/modules/accessibility/inspector_accessibility_agent.h
-index f97e080..11bf7a9 100644
+index f97e080..f7c4cab 100644
 --- a/third_party/blink/renderer/modules/accessibility/inspector_accessibility_agent.h
 +++ b/third_party/blink/renderer/modules/accessibility/inspector_accessibility_agent.h
-@@ -58,6 +58,17 @@ class MODULES_EXPORT InspectorAccessibilityAgent
+@@ -5,6 +5,9 @@
+ #ifndef THIRD_PARTY_BLINK_RENDERER_MODULES_ACCESSIBILITY_INSPECTOR_ACCESSIBILITY_AGENT_H_
+ #define THIRD_PARTY_BLINK_RENDERER_MODULES_ACCESSIBILITY_INSPECTOR_ACCESSIBILITY_AGENT_H_
+
++#include <cstdint>
++#include <vector>
++
+ #include "third_party/blink/renderer/core/accessibility/ax_context.h"
+ #include "third_party/blink/renderer/core/inspector/inspector_base_agent.h"
+ #include "third_party/blink/renderer/core/inspector/protocol/accessibility.h"
+@@ -12,6 +15,7 @@
+ #include "third_party/blink/renderer/platform/heap/collection_support/heap_hash_map.h"
+ #include "third_party/blink/renderer/platform/heap/collection_support/heap_hash_set.h"
+ #include "third_party/blink/renderer/platform/heap/disallow_new_wrapper.h"
++#include "third_party/blink/renderer/platform/wtf/hash_set.h"
+ #include "ui/accessibility/ax_enums.mojom-blink.h"
+
+ namespace blink {
+@@ -21,6 +25,7 @@ class AXObjectCacheImpl;
+ class InspectorDOMAgent;
+ class InspectedFrames;
+ class LocalFrame;
++class LocalFrameView;
+
+ using protocol::Accessibility::AXNode;
+ using protocol::Accessibility::AXNodeId;
+@@ -42,6 +47,7 @@ class MODULES_EXPORT InspectorAccessibilityAgent
+   // Base agent methods.
+   void Trace(Visitor*) const override;
+   void Restore() override;
++  void DidCommitLoadForLocalFrame(LocalFrame*) override;
+
+   // Protocol methods.
+   protocol::Response enable() override;
+@@ -58,6 +64,33 @@ class MODULES_EXPORT InspectorAccessibilityAgent
        std::optional<String> frame_id,
        std::unique_ptr<protocol::Array<protocol::Accessibility::AXNode>>*)
        override;
@@ -355,6 +758,70 @@ index f97e080..11bf7a9 100644
 +      int* visited,
 +      std::optional<bool>* visual_evidence_available,
 +      std::optional<bool>* visual_evidence_truncated) override;
++  protocol::Response getTaskmasterScene(
++      std::unique_ptr<protocol::Array<String>> roles,
++      std::optional<int> max_nodes,
++      std::optional<int> max_visited,
++      std::optional<String> frame_id,
++      std::optional<String> since_revision,
++      String* revision,
++      String* mode,
++      std::unique_ptr<protocol::Array<AXNode>>* nodes,
++      std::unique_ptr<protocol::Array<AXNodeId>>* removed_node_ids,
++      std::unique_ptr<protocol::Array<AXNodeId>>* node_order,
++      bool* truncated,
++      int* visited,
++      std::optional<bool>* visual_evidence_available,
++      std::optional<bool>* visual_evidence_truncated,
++      std::optional<bool>* refresh_pending) override;
    protocol::Response getRootAXNode(
        std::optional<String> frame_id,
        std::unique_ptr<protocol::Accessibility::AXNode>* node) override;
+@@ -146,6 +179,27 @@ class MODULES_EXPORT InspectorAccessibilityAgent
+     TimerFiredFunction function_;
+   };
+
++  class TaskmasterSceneObserver;
++  struct TaskmasterSceneNode {
++    AXNodeId id;
++    std::vector<uint8_t> bytes;
++
++    bool operator==(const TaskmasterSceneNode&) const = default;
++  };
++  struct TaskmasterScene {
++    String revision;
++    std::vector<TaskmasterSceneNode> nodes;
++    bool truncated = false;
++    int visited = 0;
++    std::optional<bool> visual_evidence_available;
++    std::optional<bool> visual_evidence_truncated;
++  };
++
++  void WatchTaskmasterScene(Document*);
++  void InvalidateTaskmasterScene(Document*);
++  void RefreshTaskmasterSceneAfterDelay(TimerBase*, Document*);
++  protocol::Response RefreshTaskmasterScene();
++
+   void CompleteQuery(Node* root_dom_node,
+                      std::optional<String> accessible_name,
+                      std::optional<String> role,
+@@ -179,6 +233,19 @@ class MODULES_EXPORT InspectorAccessibilityAgent
+       timers_;
+
+   HeapHashSet<WeakMember<Document>> load_complete_needs_processing_;
++
++  WeakMember<Document> taskmaster_scene_document_;
++  WeakMember<LocalFrameView> taskmaster_scene_view_;
++  Member<TaskmasterSceneObserver> taskmaster_scene_observer_;
++  Member<DisallowNewWrapper<DocumentTimer>> taskmaster_scene_timer_;
++  HashSet<String> taskmaster_scene_roles_;
++  int taskmaster_scene_max_nodes_ = 512;
++  int taskmaster_scene_max_visited_ = 12000;
++  bool taskmaster_scene_refreshing_ = false;
++  String taskmaster_scene_session_token_;
++  uint64_t taskmaster_scene_generation_ = 0;
++  std::optional<TaskmasterScene> taskmaster_scene_current_;
++  std::optional<TaskmasterScene> taskmaster_scene_previous_;
+ };
+
+ }  // namespace blink

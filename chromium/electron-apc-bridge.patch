@@ -11,7 +11,7 @@ index 790481f..9d05a99 100644
      "//components/security_state/content",
      "//components/tracing:tracing_metrics",
 diff --git a/shell/browser/api/electron_api_web_contents.cc b/shell/browser/api/electron_api_web_contents.cc
-index 65b5e51..ea29bac 100644
+index 65b5e51..2d1b942 100644
 --- a/shell/browser/api/electron_api_web_contents.cc
 +++ b/shell/browser/api/electron_api_web_contents.cc
 @@ -5,6 +5,7 @@
@@ -39,7 +39,7 @@ index 65b5e51..ea29bac 100644
  #include "content/public/browser/render_frame_host.h"
  #include "content/public/browser/render_process_host.h"
  #include "content/public/browser/render_view_host.h"
-@@ -4626,6 +4630,293 @@ void WebContents::StartDrag(v8::Isolate* const isolate,
+@@ -4626,6 +4630,335 @@ void WebContents::StartDrag(v8::Isolate* const isolate,
    }
  }
  
@@ -300,6 +300,48 @@ index 65b5e51..ea29bac 100644
 +
 +}  // namespace
 +
++std::string WebContents::GetTaskmasterFrameTopology() const {
++  using Visit = content::RenderFrameHost::FrameIterationAction;
++  auto* main = web_contents()->GetPrimaryMainFrame();
++  base::ListValue frames;
++  bool complete = main && main->IsActive() && main->IsRenderFrameLive();
++  if (complete) {
++    size_t visited = 0;
++    main->ForEachRenderFrameHostWithAction([&](content::RenderFrameHost* frame) {
++      if (++visited > 128u) {
++        complete = false;
++        return Visit::kStop;
++      }
++      if (!frame->IsActive() || !frame->IsRenderFrameLive() ||
++          frame->IsNestedWithinFencedFrame() ||
++          frame->GetLastCommittedOrigin().opaque() ||
++          content::WebContents::FromRenderFrameHost(frame) != web_contents()) {
++        complete = false;
++        return Visit::kSkipChildren;
++      }
++      const auto& frame_token = frame->GetDevToolsFrameToken();
++      const auto& navigation =
++          content::RenderFrameHostImpl::From(frame)->GetDevToolsNavigationToken();
++      if (frame_token.is_empty() || !navigation || navigation->is_empty()) {
++        complete = false;
++        return Visit::kSkipChildren;
++      }
++      base::DictValue item;
++      item.Set("frameId", frame_token.ToString());
++      item.Set("loaderId", navigation->ToString());
++      if (auto* parent = frame->GetParent()) {
++        item.Set("parentFrameId", parent->GetDevToolsFrameToken().ToString());
++      }
++      frames.Append(std::move(item));
++      return Visit::kContinue;
++    });
++  }
++  base::DictValue topology;
++  topology.Set("complete", complete);
++  topology.Set("frames", std::move(frames));
++  return base::WriteJson(topology).value_or(std::string());
++}
++
 +v8::Local<v8::Promise> WebContents::GetTaskmasterPageContent(
 +    gin::Arguments* args) {
 +  gin_helper::Promise<std::string> promise(args->isolate());
@@ -333,22 +375,24 @@ index 65b5e51..ea29bac 100644
  v8::Local<v8::Promise> WebContents::CapturePage(gin::Arguments* args) {
    gin_helper::Promise<gfx::Image> promise(args->isolate());
    v8::Local<v8::Promise> handle = promise.GetHandle();
-@@ -5916,6 +6207,7 @@ void WebContents::FillObjectTemplate(v8::Isolate* isolate,
+@@ -5916,6 +6249,8 @@ void WebContents::FillObjectTemplate(v8::Isolate* isolate,
            "showDefinitionForSelection")
        .SetMethod<&WebContents::CopyImageAt>("copyImageAt")
        .SetMethod<&WebContents::CapturePage>("capturePage")
++      .SetMethod<&WebContents::GetTaskmasterFrameTopology>("getTaskmasterFrameTopology")
 +      .SetMethod<&WebContents::GetTaskmasterPageContent>("getTaskmasterPageContent")
        .SetMethod<&WebContents::SetEmbedder>("setEmbedder")
        .SetMethod<&WebContents::SetDevToolsWebContents>("setDevToolsWebContents")
        .SetMethod<&WebContents::IsBeingCaptured>("isBeingCaptured")
 diff --git a/shell/browser/api/electron_api_web_contents.h b/shell/browser/api/electron_api_web_contents.h
-index 37c5ec2..dda6187 100644
+index 37c5ec2..7557bd8 100644
 --- a/shell/browser/api/electron_api_web_contents.h
 +++ b/shell/browser/api/electron_api_web_contents.h
-@@ -345,6 +345,7 @@ class WebContents final : public ExclusiveAccessContext,
+@@ -345,6 +345,8 @@ class WebContents final : public ExclusiveAccessContext,
    // Captures the page with |rect|, |callback| would be called when capturing is
    // done.
    v8::Local<v8::Promise> CapturePage(gin::Arguments* args);
++  std::string GetTaskmasterFrameTopology() const;
 +  v8::Local<v8::Promise> GetTaskmasterPageContent(gin::Arguments* args);
  
    // Methods for creating <webview>.

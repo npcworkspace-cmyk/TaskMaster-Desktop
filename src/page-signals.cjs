@@ -47,6 +47,7 @@ class PageSignals {
     }
     contents.debugger.on('message', (_event, method, params) => {
       if (method === 'Runtime.bindingCalled' && params?.name === binding) this.changed();
+      if (method === 'Accessibility.taskmasterSceneChanged' && typeof params?.revision === 'string') this.changed();
     });
     contents.debugger.on('detach', () => {
       this.ready = false;

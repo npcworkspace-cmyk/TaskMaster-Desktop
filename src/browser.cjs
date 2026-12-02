@@ -61,6 +61,71 @@ function documentKey(frame) {
   return `${frame.sessionId || 'root'}:${frame.id}:${frame.loaderId || ''}`;
 }
 
+function topologyMatchesCDP(ledger, frames) {
+  return frames[0]?.id === ledger.keys().next().value && frames.every(({ id, loaderId, parentId }) => {
+    const frame = ledger.get(id);
+    return frame && (!loaderId || frame.loaderId === loaderId) && (!parentId || frame.parentId === parentId);
+  });
+}
+
+function sameFrameTopology(before, after) {
+  if (before.size !== after.size) return false;
+  const next = after.values();
+  for (const frame of before.values()) {
+    const current = next.next().value;
+    if (frame.id !== current.id || frame.loaderId !== current.loaderId || frame.parentId !== current.parentId) return false;
+  }
+  return true;
+}
+
+function topologyHasDocument(ledger, target) {
+  const { sessionId } = target;
+  if (target.frameId) {
+    const frame = ledger.get(target.frameId);
+    return frame && documentKey({ ...frame, sessionId }) === target.document;
+  }
+  for (const frame of ledger.values()) {
+    if (documentKey({ ...frame, sessionId }) === target.document) return true;
+  }
+  return false;
+}
+
+function linkCompactNodes(nodes) {
+  const byId = new Map(nodes.map(node => [node.nodeId, node]));
+  for (const node of nodes) {
+    const parent = byId.get(node.parentId);
+    if (parent) (parent.childIds ||= []).push(node.nodeId);
+  }
+  return nodes;
+}
+
+function materializeNativeScene(reply, baseline) {
+  if (typeof reply?.revision !== 'string' || !reply.revision || !Array.isArray(reply.nodes) ||
+      typeof reply.truncated !== 'boolean' || !reply.nodes.every(node => typeof node?.nodeId === 'string' && node.nodeId)) return null;
+  const changes = new Map(reply.nodes.map(node => [node.nodeId, node]));
+  if (changes.size !== reply.nodes.length) return null;
+  if (reply.mode === 'full') return reply.nodes;
+  if (!baseline) return null;
+
+  const { removedNodeIds = [], nodeOrder } = reply;
+  if (!Array.isArray(removedNodeIds)) return null;
+  if (reply.mode === 'unchanged') {
+    return baseline.revision === reply.revision && !changes.size && !removedNodeIds.length && !nodeOrder
+      ? baseline.nodes : null;
+  }
+  if (reply.mode !== 'delta' || baseline.revision === reply.revision) return null;
+  const byId = new Map(baseline.nodes.map(node => [node.nodeId, node]));
+  for (const nodeId of removedNodeIds) if (changes.has(nodeId) || !byId.delete(nodeId)) return null;
+  for (const [nodeId, node] of changes) {
+    if (!byId.has(nodeId) && !nodeOrder) return null;
+    byId.set(nodeId, node);
+  }
+  if (nodeOrder === undefined) return [...byId.values()];
+  if (!Array.isArray(nodeOrder) || nodeOrder.length !== byId.size || new Set(nodeOrder).size !== byId.size ||
+      !nodeOrder.every(nodeId => byId.has(nodeId))) return null;
+  return nodeOrder.map(nodeId => byId.get(nodeId));
+}
+
 function nodeLocationKey(sessionId, frameId, backendId) {
   return `${sessionId || 'root'}:${frameId}:${backendId}`;
 }
@@ -350,6 +415,10 @@ class BrowserEngine {
     this.compactProtocol = process.env.TASKMASTER_AX_BACKEND === 'standard' ? false : null;
     this.useNativeContent = process.env.TASKMASTER_AX_BACKEND !== 'standard' &&
       typeof this.contents.getTaskmasterPageContent === 'function';
+    this.useNativeFrameTopology = typeof this.contents.getTaskmasterFrameTopology === 'function';
+    this.nativeSceneProtocol = this.useNativeContent;
+    this.nativeScenes = new Map();
+    this.contents.debugger.on?.('detach', () => this.nativeScenes.clear());
     this.signals = new PageSignals(this.contents, (method, params, sessionId) => this.command(method, params, sessionId));
     this.frameSessions = new FrameSessions(this.contents.debugger, (method, params, sessionId) => this.command(method, params, sessionId), this.signals);
     this.actionReceipts = new Map();
@@ -368,6 +437,69 @@ class BrowserEngine {
     return target.sendCommand(method, params, sessionId || undefined);
   }
 
+  readNativeFrameTopology() {
+    if (!this.useNativeFrameTopology) return null;
+    try {
+      const value = JSON.parse(this.contents.getTaskmasterFrameTopology());
+      if (value?.complete !== true || !Array.isArray(value.frames) || !value.frames.length) return null;
+      const ledger = new Map();
+      for (const frame of value.frames) {
+        const { frameId: id, loaderId, parentFrameId: parentId } = frame || {};
+        if (typeof id !== 'string' || !id || typeof loaderId !== 'string' || !loaderId || ledger.has(id) ||
+            (ledger.size ? !ledger.has(parentId) : parentId !== undefined)) return null;
+        ledger.set(id, { id, loaderId, parentId });
+      }
+      return ledger;
+    } catch {
+      return null;
+    }
+  }
+
+  async readNativeScene(frame, measure) {
+    const key = documentKey(frame);
+    const baseline = this.nativeScenes.get(key);
+    const params = { roles: COMPACT_ROLES, maxNodes: 2048, maxVisited: 40000 };
+    const read = (since) => this.command('Accessibility.getTaskmasterScene', {
+      ...params, ...(since ? { sinceRevision: since.revision } : {}),
+    }, frame.sessionId);
+    try {
+      let reply = await read(baseline);
+      let rawBytes = measure ? Buffer.byteLength(JSON.stringify(reply ?? null)) : undefined;
+      let nodes = materializeNativeScene(reply, baseline);
+      if (!nodes && baseline) {
+        this.nativeScenes.delete(key);
+        reply = await read();
+        if (measure) rawBytes += Buffer.byteLength(JSON.stringify(reply ?? null));
+        nodes = materializeNativeScene(reply);
+      }
+      if (!nodes) return { rawBytes };
+      const scene = nodes === baseline?.nodes ? baseline : { revision: reply.revision, nodes };
+      this.nativeScenes.set(key, scene);
+      // A pending or capped scene may differ from the fresh action projection.
+      if (reply.refreshPending || reply.truncated) return { rawBytes };
+      scene.linkedNodes ??= linkCompactNodes(nodes.map(node => ({ ...node, childIds: [] })));
+      return { rawBytes, tree: { ...reply, nodes: scene.linkedNodes, rawBytes, nativeScene: true } };
+    } catch (error) {
+      this.nativeScenes.delete(key);
+      if (!frame.sessionId && /method not found|wasn.t found|unknown method/i.test(error.message)) {
+        this.nativeSceneProtocol = false;
+        this.nativeScenes.clear();
+      }
+      return {};
+    }
+  }
+
+  async readFrameAX(frame, measure, preferNativeScene) {
+    let nativeBytes;
+    if (preferNativeScene && this.nativeSceneProtocol && frame.id === frame.rootFrameId && frame.loaderId) {
+      const native = await this.readNativeScene(frame, measure);
+      if (native.tree) return native.tree;
+      nativeBytes = native.rawBytes;
+    }
+    const tree = await this.axTree(frame.id === frame.rootFrameId ? {} : { frameId: frame.id }, measure, frame.sessionId);
+    return nativeBytes ? { ...tree, rawBytes: nativeBytes + (tree.rawBytes || 0) } : tree;
+  }
+
   async axTree(params, measure, sessionId) {
     if (this.compactProtocol !== false) {
       try {
@@ -379,12 +511,7 @@ class BrowserEngine {
         this.compactProtocol = true;
         // The compact response removes large child arrays. Rebuild parent/child
         // links among emitted nodes for lightweight table and list context.
-        const nodes = new Map(result.nodes.map((node) => [node.nodeId, node]));
-        for (const node of result.nodes) {
-          const parent = nodes.get(node.parentId);
-          if (parent) (parent.childIds ||= []).push(node.nodeId);
-        }
-        return { ...result, rawBytes };
+        return { ...result, nodes: linkCompactNodes(result.nodes), rawBytes };
       } catch (error) {
         if (this.compactProtocol || !/method not found|wasn.t found|unknown method/i.test(error.message)) throw error;
         this.compactProtocol = false;
@@ -394,15 +521,19 @@ class BrowserEngine {
     return measure ? { ...result, rawBytes: Buffer.byteLength(JSON.stringify(result)) } : result;
   }
 
-  async capture(measure = false, semanticsOnly = false) {
+  async capture(measure = false, semanticsOnly = false, preferNativeScene = false) {
+    const nativeBefore = this.readNativeFrameTopology();
     const topology = await this.frameSessions.read();
+    if (nativeBefore && !topologyMatchesCDP(nativeBefore, topology.frames)) {
+      throw contextError('page_changed', 'The browser frame topology changed before reading the page.');
+    }
     const frames = topology.frames.slice(0, 24);
     const main = frames[0];
     const key = documentKey(main);
     const routes = [...new Set(frames.map(frame => frame.sessionId))];
     const axStarted = performance.now();
     let axReadMs;
-    const axRequest = Promise.all(frames.map((frame, index) => this.axTree(frame.id === frame.rootFrameId ? {} : { frameId: frame.id }, measure, frame.sessionId)
+    const axRequest = Promise.all(frames.map((frame, index) => this.readFrameAX(frame, measure, preferNativeScene)
       .catch((error) => { if (index === 0) throw error; return { nodes: [], incomplete: true }; }))).then((trees) => {
       axReadMs = Math.round(performance.now() - axStarted);
       return trees;
@@ -426,7 +557,17 @@ class BrowserEngine {
       Promise.all(routes.map(sessionId => this.command('Page.getLayoutMetrics', {}, sessionId).catch(() => null))),
     ]);
     const check = await this.frameSessions.read();
+    const nativeAfter = this.readNativeFrameTopology();
+    const nativeLedger = nativeAfter || nativeBefore;
+    if ((nativeBefore && nativeAfter && !sameFrameTopology(nativeBefore, nativeAfter)) ||
+        (nativeLedger && (!topologyMatchesCDP(nativeLedger, topology.frames) || !topologyMatchesCDP(nativeLedger, check.frames)))) {
+      throw contextError('page_changed', 'The browser frame topology changed while reading the page.');
+    }
     const activeFrames = new Set(check.frames.map(documentKey));
+    const capturedFrames = new Set(frames.map(documentKey));
+    for (const key of this.nativeScenes.keys()) {
+      if (!activeFrames.has(key) || !capturedFrames.has(key)) this.nativeScenes.delete(key);
+    }
     if (!activeFrames.has(key)) throw contextError('page_changed', 'The page navigated while its snapshot was being read.');
     if (this.pageKey !== key) {
       this.pageKey = key;
@@ -528,7 +669,7 @@ class BrowserEngine {
           }
         }
         if (frame.id !== main.id) data.frameId = frame.id;
-        elements.push({ data, backendId, frameId: frame.id, sessionId: frame.sessionId, rootFrameId: frame.rootFrameId,
+        elements.push({ data, backendId, frameId: frame.id, loaderId: frame.loaderId, sessionId: frame.sessionId, rootFrameId: frame.rootFrameId,
           document: frameDocument, ancestors: context.ancestors });
       }
       textByFrame.set(frame.id, frameText.join('\n'));
@@ -546,20 +687,22 @@ class BrowserEngine {
     if (!semanticsOnly) this.currentRevision = revision;
     return { key, frameId: main.id, revision, effect, url, title, elements, text, textByFrame, framesById, viewports, viewport: viewports.get(undefined),
       visualSpace: elements.some(({ data }) => data.visual) ? 'renderer-css-viewport' : undefined,
-      source: scene ? 'chromium-scene' : native ? 'chromium-apc' : this.compactProtocol ? 'chromium-compact' : 'chromium-standard',
+      source: scene ? 'chromium-scene' : native ? 'chromium-apc' : this.compactProtocol || trees.some(tree => tree.nativeScene)
+        ? 'chromium-compact' : 'chromium-standard',
       truncated: topology.incomplete || check.incomplete || topology.frames.length > frames.length ||
-        activeFrames.size > framesById.size || Boolean(native?.truncated) || trees.some((tree) => tree.truncated || tree.incomplete),
+        activeFrames.size > framesById.size || (nativeLedger?.size || 0) > framesById.size ||
+        Boolean(native?.truncated) || trees.some((tree) => tree.truncated || tree.incomplete),
       metrics: measure ? { axReadMs, geometryMs, geometryNodes: geometry.size,
         rawAxBytes: trees.reduce((sum, tree) => sum + (tree.rawBytes || 0), 0),
         axNodes: trees.reduce((sum, tree) => sum + (tree.nodes?.length || 0), 0) } : undefined };
   }
 
-  async readCurrent(measure, semanticsOnly) {
+  async readCurrent(measure, semanticsOnly, preferNativeScene) {
     try {
-      return await this.capture(measure, semanticsOnly);
+      return await this.capture(measure, semanticsOnly, preferNativeScene);
     } catch (error) {
       if (error.code !== 'page_changed') throw error;
-      return this.capture(measure, semanticsOnly);
+      return this.capture(measure, semanticsOnly, preferNativeScene);
     }
   }
 
@@ -572,7 +715,7 @@ class BrowserEngine {
     const cacheKey = digest([current.key, current.url, current.title, region, frameId, size, elements]);
     const previous = this.cache.get(since) || [...this.cache.values()].find((item) => item.revision === since
       && item.region === region && item.frameId === frameId && item.size === size);
-    const comparable = previous && previous.key === current.key && previous.url === current.url && previous.region === region
+    let comparable = previous && previous.key === current.key && previous.url === current.url && previous.region === region
       && previous.frameId === frameId && previous.size === size;
     const currentRefs = new Set(elements.map((element) => element.ref));
     const record = { key: current.key, url: current.url, revision: current.revision, region, frameId, size, elements };
@@ -582,8 +725,14 @@ class BrowserEngine {
     let removed = [];
     if (comparable) {
       const prior = new Map(previous.elements.map((element) => [element.ref, JSON.stringify(element)]));
-      changed = elements.filter((element) => prior.get(element.ref) !== JSON.stringify(element));
-      removed = previous.elements.filter((element) => !currentRefs.has(element.ref)).map((element) => element.ref);
+      // Clients keep surviving refs in place and append new ones when applying a delta.
+      const patchedOrder = [...prior.keys()].filter(ref => currentRefs.has(ref));
+      for (const { ref } of elements) if (!prior.has(ref)) patchedOrder.push(ref);
+      comparable = elements.every(({ ref }, index) => ref === patchedOrder[index]);
+      if (comparable) {
+        changed = elements.filter((element) => prior.get(element.ref) !== JSON.stringify(element));
+        removed = previous.elements.filter((element) => !currentRefs.has(element.ref)).map((element) => element.ref);
+      }
     }
     const mode = comparable ? (changed.length || removed.length || previous.revision !== current.revision ? 'delta' : 'unchanged') : 'full';
     return { url: current.url, title: current.title, revision: current.revision, cacheKey, mode, elements: changed, removed,
@@ -595,7 +744,7 @@ class BrowserEngine {
     void this.signals.start();
     const start = performance.now();
     return this.enqueue(async () => {
-      const current = await this.readCurrent(options.metrics === true);
+      const current = await this.readCurrent(options.metrics === true, false, true);
       const snapshot = { ...this.snapshot(current, options), elapsedMs: Math.round(performance.now() - start) };
       if (current.metrics) snapshot.metrics = { ...current.metrics, payloadBytes: Buffer.byteLength(JSON.stringify(snapshot)) };
       return snapshot;
@@ -637,7 +786,7 @@ class BrowserEngine {
       const count = boundedNumber(limit, 7, 1, 30);
       const projected = focused === true && !this.useNativeContent && scope === 'all' && !frameId && ['button', 'link'].includes(filterRole)
         ? await this.readFocusedFind(phrase, filterRole, count).catch(() => null) : null;
-      const current = projected?.current || await this.readCurrent();
+      const current = projected?.current || await this.readCurrent(false, false, true);
       const candidates = projected?.candidates || ranked(forScope(current, scope, frameId), phrase, filterRole, current.framesById);
       const ambiguous = candidates.length > 1 && candidates[0].score === candidates[1].score;
       return {
@@ -705,7 +854,7 @@ class BrowserEngine {
     let snapshot;
     do {
       const version = this.signals.version;
-      snapshot = await this.enqueue(async () => this.snapshot(await this.readCurrent(), options));
+      snapshot = await this.enqueue(async () => this.snapshot(await this.readCurrent(false, false, true), options));
       if (snapshot.cacheKey !== since || performance.now() >= deadline) break;
       await this.signals.wait(version, Math.min(this.signals.ready ? 450 : 100, deadline - performance.now()));
     } while (performance.now() <= deadline);
@@ -849,14 +998,27 @@ class BrowserEngine {
 
   async checkTargetDocument(target) {
     const { sessionId } = target;
-    if (sessionId && !this.frameSessions.sessions.has(sessionId)) {
+    const sessions = this.frameSessions.sessions;
+    if (sessionId && !sessions.has(sessionId)) {
       throw contextError('stale_ref', 'The frame disconnected. Read the page again.');
     }
+    const nativeBefore = this.readNativeFrameTopology();
+    if (nativeBefore && !topologyHasDocument(nativeBefore, target)) {
+      throw contextError('stale_ref', 'The element’s document changed. Read the page again.');
+    }
+    if (!sessionId && nativeBefore && documentKey(nativeBefore.values().next().value) === target.document) return;
+
+    // Only CDP can establish which renderer session currently owns a subframe.
     const value = await this.command('Page.getFrameTree', {}, sessionId).catch(error => {
       if (!sessionId) throw error;
       throw contextError('stale_ref', 'The frame disconnected. Read the page again.');
     });
-    if (!flattenFrames(value.frameTree, sessionId).some((frame) => documentKey(frame) === target.document)) {
+    if (sessionId && !sessions.has(sessionId)) {
+      throw contextError('stale_ref', 'The frame disconnected. Read the page again.');
+    }
+    const nativeAfter = this.readNativeFrameTopology();
+    if ((nativeAfter && !topologyHasDocument(nativeAfter, target)) ||
+        !flattenFrames(value.frameTree, sessionId).some(frame => documentKey(frame) === target.document)) {
       throw contextError('stale_ref', 'The element’s document changed. Read the page again.');
     }
   }
@@ -938,7 +1100,8 @@ class BrowserEngine {
       if (this.nativeValidation && target.frameId === target.rootFrameId) {
         try {
           nativeProof = await this.command('DOM.validateTaskmasterTarget', {
-            backendDOMNodeId: target.backendId, frameId: target.frameId, ...hitPoint
+            backendDOMNodeId: target.backendId, frameId: target.frameId, ...hitPoint,
+            ...(this.useNativeFrameTopology && target.loaderId ? { loaderId: target.loaderId } : {}),
           }, sessionId);
         } catch (error) {
           if (!/method not found|wasn.t found|unknown method/i.test(error.message)) throw error;

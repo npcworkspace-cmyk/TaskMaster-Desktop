@@ -81,10 +81,101 @@ async function verifyVisualEvidence(page, cdp, expected) {
     initialBounds: clear.viewportBounds, movedBounds: moved.viewportBounds, preservedSemantics: true };
 }
 
+function waitForSceneChange(cdp, previous) {
+  return new Promise((resolve, reject) => {
+    const finish = (error, revision) => {
+      clearTimeout(timeout);
+      cdp.off('message', onMessage);
+      if (error) reject(error);
+      else resolve(revision);
+    };
+    const onMessage = (_event, method, params) => {
+      if (method === 'Accessibility.taskmasterSceneChanged' && params.revision !== previous) {
+        finish(null, params.revision);
+      }
+    };
+    const timeout = setTimeout(() => finish(Error('Blink did not publish a scene change without polling')), 6000);
+    cdp.on('message', onMessage);
+  });
+}
+
+async function verifyRetainedScene(page, cdp, expected) {
+  const options = { frameId: expected.frameId, roles: ['button', 'textbox'], maxNodes: 24, maxVisited: 512 };
+  const read = (sinceRevision) => cdp.sendCommand('Accessibility.getTaskmasterScene', {
+    ...options, ...(sinceRevision ? { sinceRevision } : {}),
+  });
+  await page.executeJavaScript(`(() => {
+    const cover = document.createElement('div');
+    cover.id = 'retained-scene-cover';
+    cover.setAttribute('aria-hidden', 'true');
+    cover.style.cssText = 'position:fixed;z-index:500;top:8px;left:4px;width:166px;height:42px;background:purple;transform:translateX(110vw)';
+    document.body.append(cover);
+  })()`);
+  const initial = await read();
+  assert.equal(initial.mode, 'full', JSON.stringify(initial));
+  assert.ok(initial.revision);
+  assert.equal(initial.visualEvidenceAvailable, true, JSON.stringify(initial));
+  const target = initial.nodes.find(({ backendDOMNodeId }) => backendDOMNodeId === expected.backendDOMNodeId);
+  assert.equal(target?.name?.value, 'Primary target');
+  assert.equal(target.visualEvidence?.hit, 'target');
+  assert.doesNotMatch(JSON.stringify(initial), /native-smoke-password-proof/);
+  const unchanged = await read(initial.revision);
+  assert.equal(unchanged.mode, 'unchanged');
+  assert.deepEqual(unchanged.nodes, []);
+
+  const [paintRevision] = await Promise.all([waitForSceneChange(cdp, initial.revision),
+    page.executeJavaScript("document.querySelector('#retained-scene-cover').style.transform = 'translateX(0)'")]);
+  const paintDelta = await read(initial.revision);
+  assert.equal(paintDelta.mode, 'delta', JSON.stringify(paintDelta));
+  assert.equal(paintDelta.revision, paintRevision);
+  const covered = paintDelta.nodes.find(({ nodeId }) => nodeId === target.nodeId);
+  assert.equal(covered?.name?.value, target.name.value);
+  assert.equal(covered.visualEvidence?.hit, 'occluded');
+  assert.deepEqual(covered.visualEvidence.viewportBounds, target.visualEvidence.viewportBounds);
+
+  const [advanced] = await Promise.all([waitForSceneChange(cdp, paintDelta.revision), page.executeJavaScript(`(() => {
+    const target = document.querySelector('#choose');
+    target.setAttribute('aria-label', 'Renamed retained target');
+    target.style.transform = 'translateX(200px)';
+    const added = document.createElement('button');
+    added.id = 'retained-scene-added';
+    added.textContent = 'New retained control';
+    target.before(added);
+  })()`)]);
+  const delta = await read(paintDelta.revision);
+  assert.equal(delta.mode, 'delta', JSON.stringify(delta));
+  assert.equal(delta.revision, advanced);
+  const changed = delta.nodes.find(({ nodeId }) => nodeId === target.nodeId);
+  assert.equal(changed?.name?.value, 'Renamed retained target');
+  assert.ok(Math.abs(changed.visualEvidence.viewportBounds.x - target.visualEvidence.viewportBounds.x - 200) <= 1);
+  const added = delta.nodes.find(({ name }) => name?.value === 'New retained control');
+  assert.ok(added && delta.nodeOrder?.includes(added.nodeId), JSON.stringify(delta));
+  assert.ok(delta.nodes.length < initial.nodes.length + 1);
+
+  const [removedRevision] = await Promise.all([waitForSceneChange(cdp, delta.revision), page.executeJavaScript(`(() => {
+    document.querySelector('#retained-scene-added').remove();
+    document.querySelector('#retained-scene-cover').remove();
+    const target = document.querySelector('#choose');
+    target.setAttribute('aria-label', 'Primary target');
+    target.style.transform = '';
+  })()`)]);
+  const removal = await read(delta.revision);
+  assert.equal(removal.mode, 'delta', JSON.stringify(removal));
+  assert.equal(removal.revision, removedRevision);
+  assert.ok(removal.removedNodeIds?.includes(added.nodeId), JSON.stringify(removal));
+  assert.ok(!removal.nodeOrder?.includes(added.nodeId), JSON.stringify(removal));
+  const resync = await read(initial.revision);
+  assert.equal(resync.mode, 'full');
+  assert.ok(!resync.nodes.some(({ nodeId }) => nodeId === added.nodeId));
+  assert.doesNotMatch(JSON.stringify(resync), /native-smoke-password-proof/);
+  return { options, revision: resync.revision, eventWithoutPolling: true, paintOnlyChange: true,
+    unchanged: true, delta: true, removal: true, staleBaselineResync: true };
+}
+
 async function acceptance() {
   const server = createServer((request, response) => {
     response.setHeader('content-type', 'text/html; charset=utf-8');
-    if (request.url === '/child') {
+    if (request.url.split('?')[0] === '/child') {
       response.end('<button aria-label="Cross-site target" onclick="this.disabled=true">Go</button>');
       return;
     }
@@ -111,6 +202,7 @@ async function acceptance() {
     const page = browser.webContents;
     assert.equal(process.versions.chrome, '156.0.8078.109');
     assert.equal(typeof page.getTaskmasterPageContent, 'function', 'A patched Electron executable is required.');
+    assert.equal(typeof page.getTaskmasterFrameTopology, 'function');
     await page.loadURL(`http://localhost:${server.address().port}/`);
     const read = async (options) => JSON.parse(await page.getTaskmasterPageContent(options));
     const content = await read({ limit: 24, visibleOnly: false, includeText: true });
@@ -129,10 +221,25 @@ async function acceptance() {
     cdp.attach('1.3');
     const { frameTree } = await cdp.sendCommand('Page.getFrameTree');
     assert.equal(target.frameId, frameTree.frame.id);
-    const args = { backendDOMNodeId: target.backendDOMNodeId, frameId: target.frameId, x: 30, y: 25 };
+    const frameTopology = () => JSON.parse(page.getTaskmasterFrameTopology());
+    const frameAt = (topology, frameId) => topology.frames.find(frame => frame.frameId === frameId);
+    const beforeFrameNavigation = frameTopology();
+    const mainFrame = frameAt(beforeFrameNavigation, target.frameId);
+    const childFrame = frameAt(beforeFrameNavigation, child.frameId);
+    assert.equal(beforeFrameNavigation.complete, true, JSON.stringify(beforeFrameNavigation));
+    assert.equal(mainFrame.loaderId, frameTree.frame.loaderId);
+    assert.equal(childFrame.parentFrameId, target.frameId);
+    assert.ok(childFrame.loaderId && childFrame.loaderId !== mainFrame.loaderId);
+
+    const args = { backendDOMNodeId: target.backendDOMNodeId, frameId: target.frameId,
+      loaderId: mainFrame.loaderId, x: 30, y: 25 };
+    const wrongDocument = await cdp.sendCommand('DOM.validateTaskmasterTarget', { ...args, loaderId: childFrame.loaderId });
+    assert.equal(wrongDocument.ready, false, JSON.stringify(wrongDocument));
+    assert.equal(wrongDocument.reason, 'stale_ref');
     const hit = await cdp.sendCommand('DOM.validateTaskmasterTarget', args);
     assert.equal(hit.ready, true, JSON.stringify(hit));
     const axLayoutPaint = await verifyVisualEvidence(page, cdp, target);
+    const { options: sceneOptions, revision: sceneRevision, ...retainedScene } = await verifyRetainedScene(page, cdp, target);
     await page.executeJavaScript(`(() => {
       const dialog = document.createElement('dialog');
       dialog.id = 'native-smoke-modal';
@@ -154,8 +261,29 @@ async function acceptance() {
     });
     assert.equal(projected.nodes.length, 1);
     assert.equal(projected.truncated, true);
+
+    const childDestination = `http://127.0.0.1:${server.address().port}/child?frame-only-navigation`;
+    await page.executeJavaScript(`new Promise((resolve, reject) => {
+      const frame = document.querySelector('iframe');
+      const timeout = setTimeout(() => reject(Error('Child frame did not load')), 6000);
+      frame.addEventListener('load', () => { clearTimeout(timeout); resolve(true); }, { once: true });
+      frame.src = ${JSON.stringify(childDestination)};
+    })`);
+    const afterFrameNavigation = frameTopology();
+    assert.equal(afterFrameNavigation.complete, true, JSON.stringify(afterFrameNavigation));
+    assert.deepEqual(frameAt(afterFrameNavigation, target.frameId), mainFrame);
+    const reloadedChild = frameAt(afterFrameNavigation, child.frameId);
+    assert.equal(reloadedChild.parentFrameId, target.frameId);
+    assert.notEqual(reloadedChild.loaderId, childFrame.loaderId);
+
+    await page.loadURL(`http://localhost:${server.address().port}/?retained-scene-navigation`);
+    const afterNavigation = await cdp.sendCommand('Accessibility.getTaskmasterScene', { ...sceneOptions, sinceRevision: sceneRevision });
+    assert.equal(afterNavigation.mode, 'full', JSON.stringify(afterNavigation));
+    assert.notEqual(afterNavigation.revision, sceneRevision);
+    retainedScene.navigationReset = true;
     console.log(JSON.stringify({ source: content.source, crossSite: true, guardedInput: true,
-      nativeAx: true, nativeTopLayer: true, axLayoutPaint, emitted: content.elements.length, visited: content.visited }));
+      nativeAx: true, nativeTopLayer: true, axLayoutPaint, retainedScene, frameDocumentGuard: true,
+      emitted: content.elements.length, visited: content.visited }));
   } finally {
     browser.destroy();
     server.close();

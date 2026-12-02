@@ -5,7 +5,7 @@ index 3b7dec2..2cb2a07 100644
 @@ -463,6 +463,17 @@ void OnGotAIPageContentOrTimedOutForAllFrames(
      return;
    }
- 
+
 +  if (main_frame_options->taskmaster_max_layout_objects) {
 +    for (const auto& entry : *timeout_helper->raw_page_content_map()) {
 +      const auto* content =
@@ -25,7 +25,7 @@ index 47bcacf..5e5b6dd 100644
 --- a/components/optimization_guide/content/browser/page_content_proto_provider.h
 +++ b/components/optimization_guide/content/browser/page_content_proto_provider.h
 @@ -112,6 +112,7 @@ struct AIPageContentResult {
- 
+
    optimization_guide::proto::AnnotatedPageContent proto;
    blink::mojom::PageMetadataPtr metadata;
 +  bool taskmaster_truncated = false;
@@ -33,13 +33,13 @@ index 47bcacf..5e5b6dd 100644
    // Callers should use this to map the frame identifiers in the proto to the
    // right frame host.
 diff --git a/third_party/blink/public/devtools_protocol/domains/DOM.pdl b/third_party/blink/public/devtools_protocol/domains/DOM.pdl
-index 5862a6b..e48476a 100644
+index 5862a6b..09ee8be 100644
 --- a/third_party/blink/public/devtools_protocol/domains/DOM.pdl
 +++ b/third_party/blink/public/devtools_protocol/domains/DOM.pdl
-@@ -446,6 +446,28 @@ domain DOM
+@@ -446,6 +446,30 @@ domain DOM
        # Id of the node at given coordinates, only when enabled and requested document.
        optional NodeId nodeId
- 
+
 +  # Checks a concrete node and frame against a live hit test without dispatching input.
 +  experimental command validateTaskmasterTarget
 +    parameters
@@ -48,6 +48,8 @@ index 5862a6b..e48476a 100644
 +      # Coordinates use getNodeForLocation's convention in the selected renderer.
 +      integer x
 +      integer y
++      # The current document navigation identity from Page.Frame.loaderId.
++      optional Network.LoaderId loaderId
 +    returns
 +      boolean ready
 +      string reason
@@ -77,10 +79,10 @@ index 604a10a..b0b89c1 100644
 +  // True when TaskMaster's opt-in layout walk budget was exhausted.
 +  bool taskmaster_truncated = false;
  };
- 
+
  enum AIPageContentMode {
 @@ -745,6 +748,10 @@ struct AIPageContentOptions {
- 
+
    // Whether to include data for detected OTP (one-time pin) fields.
    bool include_otps_for_redaction = false;
 +
@@ -88,21 +90,22 @@ index 604a10a..b0b89c1 100644
 +  // root, including in-process child frames. Zero preserves normal APC.
 +  uint32 taskmaster_max_layout_objects = 0;
  };
- 
+
  // Result containing extracted image bytes and associated metadata. Supports
 diff --git a/third_party/blink/renderer/core/inspector/inspector_dom_agent.cc b/third_party/blink/renderer/core/inspector/inspector_dom_agent.cc
-index 5d8fc88..cd7ebab 100644
+index 5d8fc88..dc10499 100644
 --- a/third_party/blink/renderer/core/inspector/inspector_dom_agent.cc
 +++ b/third_party/blink/renderer/core/inspector/inspector_dom_agent.cc
-@@ -1909,6 +1909,95 @@ protocol::Response InspectorDOMAgent::getNodeForLocation(
+@@ -1909,6 +1909,103 @@ protocol::Response InspectorDOMAgent::getNodeForLocation(
    return protocol::Response::Success();
  }
- 
+
 +protocol::Response InspectorDOMAgent::validateTaskmasterTarget(
 +    int backend_node_id,
 +    const String& frame_id,
 +    int x,
 +    int y,
++    std::optional<String> loader_id,
 +    bool* ready,
 +    String* reason,
 +    int* hit_backend_node_id,
@@ -126,6 +129,13 @@ index 5d8fc88..cd7ebab 100644
 +  if (&expected_frame->LocalFrameRoot() != root ||
 +      IdentifiersFactory::FrameId(expected_frame) != frame_id) {
 +    *reason = "wrong_frame";
++    return protocol::Response::Success();
++  }
++  if (loader_id &&
++      (loader_id->empty() ||
++       IdentifiersFactory::LoaderId(expected_frame->Loader().GetDocumentLoader()) !=
++           *loader_id)) {
++    *reason = "stale_ref";
 +    return protocol::Response::Success();
 +  }
 +  for (Node* candidate = expected; candidate;
@@ -191,10 +201,10 @@ index 5d8fc88..cd7ebab 100644
      std::optional<int> node_id,
      std::optional<int> backend_node_id,
 diff --git a/third_party/blink/renderer/core/inspector/inspector_dom_agent.h b/third_party/blink/renderer/core/inspector/inspector_dom_agent.h
-index 2b272db..cd10fcd 100644
+index 2b272db..0e7b2d6 100644
 --- a/third_party/blink/renderer/core/inspector/inspector_dom_agent.h
 +++ b/third_party/blink/renderer/core/inspector/inspector_dom_agent.h
-@@ -227,6 +227,19 @@ class CORE_EXPORT InspectorDOMAgent final
+@@ -227,6 +227,20 @@ class CORE_EXPORT InspectorDOMAgent final
        int* backend_node_id,
        String* frame_id,
        std::optional<int>* node_id) override;
@@ -203,6 +213,7 @@ index 2b272db..cd10fcd 100644
 +      const String& frame_id,
 +      int x,
 +      int y,
++      std::optional<String> loader_id,
 +      bool* ready,
 +      String* reason,
 +      int* hit_backend_node_id,
@@ -227,7 +238,7 @@ index e3f8b6c..615c294 100644
 +      (options_->taskmaster_max_layout_objects && stack_depth_exceeded_);
    page_content->visible_bounding_boxes_for_password_redaction =
        std::move(visible_bounding_boxes_for_redaction_);
- 
+
 @@ -2456,6 +2459,14 @@ bool AIPageContentAgent::ContentBuilder::WalkChildren(
    bool has_visible_content = false;
    for (auto* child = object.SlowFirstChild(); child;
@@ -248,11 +259,11 @@ index ab787b9..448433b 100644
 --- a/third_party/blink/renderer/modules/content_extraction/ai_page_content_agent.h
 +++ b/third_party/blink/renderer/modules/content_extraction/ai_page_content_agent.h
 @@ -242,6 +242,8 @@ class MODULES_EXPORT AIPageContentAgent final
- 
+
      // Whether the stack depth has exceeded the max tree depth.
      bool stack_depth_exceeded_ = false;
 +    uint32_t taskmaster_layout_objects_visited_ = 0;
 +    bool taskmaster_truncated_ = false;
- 
+
      // List of nodes marked as isAccessibleForFree=false.
      PaidContent paid_content_;
