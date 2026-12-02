@@ -15,7 +15,8 @@ if (-not (Test-Path -LiteralPath (Join-Path $out 'build.ninja') -PathType Leaf))
 $names = @('page_content_proto_provider', 'inspector_dom_agent', 'ai_page_content_agent',
     'inspector_accessibility_agent', 'electron_api_web_contents')
 $pattern = '^build (obj/[A-Za-z0-9_./-]+/(?:' + ($names -join '|') + ')\.obj):'
-$found = @(& rg.exe --no-filename --no-heading --only-matching --replace '$1' -g '*.ninja' $pattern $out | Sort-Object -Unique)
+# GN adds an ignore rule for the entire output directory.
+$found = @(& rg.exe --no-ignore --no-filename --no-heading --only-matching --replace '$1' -g '*.ninja' $pattern $out | Sort-Object -Unique)
 if ($LASTEXITCODE -gt 1) { throw 'Could not read the generated Ninja graph.' }
 
 $targets = foreach ($name in $names) {
