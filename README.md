@@ -45,6 +45,8 @@ CLI/MCP 共用窗口和引用版本。MCP 工具返回小结果，可用 `since`
 
 `find` 会结合控件名称、表格行、外层业务区域、iframe 名称和无障碍说明查找。候选的 `matchedOn` 列出匹配依据，`ambiguous: true` 表示并列首选，需要更多限定条件。关闭弹窗后，`dialogClosed` 可以单独回报已经确认的关闭结果，原始 `waitFor` 的验证状态仍由 `verified` 表示。
 
+准备点击主框架内的按钮或链接时，`find --focused --role button` 或 MCP `focused: true` 可以只读取命中候选的布局。定向结果的 `revision` 与返回的控件引用一起用于点击。截图和结构化提取用 `observe` 的整页版本。MCP `browser_wait` 可使用 `condition: { sceneChanged: true }`，并传入上次 `observe` 的 `cacheKey` 作为 `since`，等待相同范围的页面变化。
+
 跨站 iframe 的观察和输入走对应 Chromium 调试会话。可用 `--frame` 指定字段读取范围或等待对象。截图的矩形使用顶层视口坐标。跨进程子框架中的元素可通过覆盖该子框架的顶层矩形截图。
 
 ```powershell

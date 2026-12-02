@@ -141,11 +141,13 @@ test('new commands share dispatch and MCP crops are images, not JSON-encoded pix
   const capture = { id: 'w1', revision: 'scene-5', rect, frameId: 'top-frame' };
   const feedRead = { id: 'w1', mode: 'read', after: 5, limit: 2, maxBytes: 1024 };
   const wait = { id: 'w1', frameId: 'top-frame', condition: { selector: '#result', frameId: 'child-frame' } };
+  const sceneWait = { id: 'w1', condition: { sceneChanged: true }, since: 'observed-cache-key' };
   const callsMcp = [
     { id: 1, method: 'initialize', params: { protocolVersion: '2025-11-25' } },
     { id: 2, method: 'tools/call', params: { name: 'browser_capture', arguments: capture } },
     { id: 3, method: 'tools/call', params: { name: 'browser_feed', arguments: feedRead } },
     { id: 4, method: 'tools/call', params: { name: 'browser_wait', arguments: wait } },
+    { id: 5, method: 'tools/call', params: { name: 'browser_wait', arguments: sceneWait } },
   ];
   const mcp = await runCli(endpoint, ['mcp'], callsMcp.map(request => JSON.stringify({ jsonrpc: '2.0', ...request })).join('\n') + '\n');
   assert.equal(mcp.code, 0, mcp.stderr);
@@ -155,6 +157,7 @@ test('new commands share dispatch and MCP crops are images, not JSON-encoded pix
     { type: 'image', mimeType: 'image/jpeg', data: pixels.toString('base64') }]);
   assert.deepEqual(JSON.parse(replies.get(3).content[0].text), { action: 'feed', args: feedRead });
   assert.deepEqual(JSON.parse(replies.get(4).content[0].text), { action: 'wait', args: wait });
+  assert.deepEqual(JSON.parse(replies.get(5).content[0].text), { action: 'wait', args: sceneWait });
   assert.deepEqual(calls.find(call => call[0] === 'capture' && call[1].rect), ['capture', capture]);
   const invalidFeed = await runCli(endpoint, ['feed', 'w1', 'start']);
   assert.equal(invalidFeed.code, 1);
@@ -165,6 +168,9 @@ test('new commands share dispatch and MCP crops are images, not JSON-encoded pix
   const scoped = await runCli(endpoint, ['find', 'w1', 'Download', '--frame', 'child-frame']);
   assert.equal(scoped.code, 0, scoped.stderr);
   assert.deepEqual(JSON.parse(scoped.stdout), { action: 'find', args: { id: 'w1', query: 'Download', frameId: 'child-frame' } });
+  const focused = await runCli(endpoint, ['find', 'w1', 'Download', '--role', 'button', '--focused']);
+  assert.equal(focused.code, 0, focused.stderr);
+  assert.deepEqual(JSON.parse(focused.stdout), { action: 'find', args: { id: 'w1', query: 'Download', role: 'button', focused: true } });
 });
 
 test('MCP toolsets advertise and accept only their own tools, with a full default', async t => {

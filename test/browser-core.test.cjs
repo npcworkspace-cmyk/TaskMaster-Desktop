@@ -11,7 +11,7 @@ function ax(id, role, name, parent, options = {}) {
   return node;
 }
 
-function fixture({ compact = false, scale = 1 } = {}) {
+function fixture({ compact = false, scale = 1, nativeScene = false } = {}) {
   const state = { loaderId: 'doc-a', calls: [], nodes: [
     ax(1, 'RootWebArea', 'Fixture'),
     ax(2, 'row', '', 1, { childIds: ['3', '4'] }),
@@ -22,12 +22,17 @@ function fixture({ compact = false, scale = 1 } = {}) {
   ] };
   const debuggerApi = {
     isAttached: () => true,
-    async sendCommand(method) {
+    async sendCommand(method, params) {
       state.calls.push(method);
       switch (method) {
         case 'Page.getFrameTree': return { frameTree: { frame: { id: 'frame-a', loaderId: state.loaderId } } };
         case 'Accessibility.getCompactAXTree':
           if (!compact) throw new Error("'Accessibility.getCompactAXTree' wasn't found");
+          if (nativeScene) {
+            assert.equal(params.includeVisualEvidence, true);
+            return { nodes: structuredClone(state.nodes).map(node => ({ ...node, childIds: [] })),
+              visualEvidenceAvailable: true, visualEvidenceTruncated: Boolean(state.sceneTruncated) };
+          }
           return { nodes: structuredClone(state.nodes).map((node) => ({ ...node, childIds: [] })), truncated: true };
         case 'Accessibility.getFullAXTree': return { nodes: structuredClone(state.nodes) };
         case 'DOMSnapshot.captureSnapshot': return { strings: ['frame-a', 'type', 'password'], documents: [{
@@ -45,7 +50,8 @@ function fixture({ compact = false, scale = 1 } = {}) {
     },
   };
   state.browser = new BrowserEngine({ id: 'test-engine', view: {
-    webContents: { debugger: debuggerApi, getURL: () => 'http://localhost/example', getTitle: () => 'Fixture' },
+    webContents: { debugger: debuggerApi, getURL: () => 'http://localhost/example', getTitle: () => 'Fixture',
+      ...(nativeScene ? { getTaskmasterPageContent: () => { state.calls.push('APC fallback'); return null; } } : {}) },
   } });
   return state;
 }
@@ -102,6 +108,40 @@ test('patched protocol retains row context and communicates a traversal limit', 
   assert.equal(snapshot.truncated, true);
   assert.equal(snapshot.elements.find((node) => node.name === 'Details').context, 'Order A-100');
   assert.ok(!state.calls.includes('Accessibility.getFullAXTree'));
+});
+
+test('a complete renderer scene supplies semantics, layout, and changing hit evidence without a second geometry read', async () => {
+  const { browser, nodes, calls } = fixture({ compact: true, nativeScene: true });
+  nodes[3].visualEvidence = { inViewport: true, password: false, hit: 'target', viewportBounds: { x: 0, y: 0, width: 50, height: 20 } };
+  nodes[4].visualEvidence = { inViewport: true, password: true, hit: 'target', viewportBounds: { x: 80, y: 0, width: 50, height: 20 } };
+  const first = await browser.observe();
+  const details = first.elements.find(node => node.name === 'Details');
+  assert.equal(first.source, 'chromium-scene');
+  assert.equal(first.visualSpace, 'renderer-css-viewport');
+  assert.equal(details.context, 'Order A-100');
+  assert.deepEqual(details.visual, { viewportBounds: { x: 0, y: 0, width: 50, height: 20 }, centerHit: 'target' });
+  assert.doesNotMatch(JSON.stringify(first), /should-not-be-in-snapshot/);
+  assert.ok(!calls.includes('APC fallback') && !calls.includes('DOMSnapshot.captureSnapshot'));
+
+  const watching = browser.wait({ condition: { sceneChanged: true }, since: first.cacheKey, timeoutMs: 400 });
+  const mutation = setTimeout(() => {
+    nodes[3].visualEvidence.hit = 'occluded';
+    browser.signals.changed();
+  }, 25);
+  const result = await watching.finally(() => clearTimeout(mutation));
+  assert.equal(result.verified, true);
+  const next = result.snapshot;
+  assert.equal(next.mode, 'delta');
+  assert.deepEqual(next.elements.map(node => [node.ref, node.visual?.centerHit]), [[details.ref, 'occluded']]);
+});
+
+test('the renderer budget triggers the existing geometry fallback', async () => {
+  const state = fixture({ compact: true, nativeScene: true });
+  state.sceneTruncated = true;
+  const snapshot = await state.browser.observe();
+  assert.equal(snapshot.source, 'chromium-compact');
+  assert.ok(state.calls.includes('APC fallback') && state.calls.includes('DOMSnapshot.captureSnapshot'));
+  assert.doesNotMatch(JSON.stringify(snapshot), /should-not-be-in-snapshot/);
 });
 
 test('a status that was already visible does not verify another click', async () => {

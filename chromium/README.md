@@ -2,7 +2,7 @@
 
 任务大师桌面版固定使用 Electron `45.5.0`。这个 Electron 版本的 `DEPS` 固定了 Chromium `156.0.8078.109`。补丁添加实验性 CDP 命令 `Accessibility.getCompactAXTree`，由 Blink 在渲染进程中按角色保留节点，同时限制遍历、待处理队列和返回节点数量。保留节点之间通过父 ID 关联。快照只返回密码控件的结构和名称。原有 `Accessibility.getFullAXTree` 的行为照常受 Chromium 管理。 [Electron 发布记录](https://releases.electronjs.org/release/v45.5.0) · [Electron DEPS](https://github.com/electron/electron/blob/v45.5.0/DEPS)
 
-应用启动时会探测这个命令。带补丁的二进制返回 `source: chromium-compact`。标准 Electron 发行包返回 `source: chromium-standard`，使用常规 AX 树并在应用内压缩输出。两条路径使用相同的任务和快照接口。
+应用启动时会探测这个命令。原生融合采样覆盖当前候选时返回 `source: chromium-scene`。覆盖不足时，带补丁的二进制使用 APC 或精简 AX 结合常规布局，标准 Electron 使用常规 AX 和布局。
 
 ## 原生接口
 
@@ -10,6 +10,7 @@
 - APC 节点边界的 `coordinateSpace` 是 `top-viewport-device-pixels`，`viewport` 的 `viewportCoordinateSpace` 是 `top-viewport-dips`。边界用于理解和裁图。执行点击时，以目标 renderer 最新的命中检查和 Chromium 的输入路径为准。
 - `DOM.validateTaskmasterTarget({ backendDOMNodeId, frameId, x, y })` 使用目标 renderer 的 `DOM.getNodeForLocation` 坐标约定，验证当前节点、所属框架、是否禁用和实际命中。返回 `ready`、`reason`、`hitBackendDOMNodeId`、`hitFrameId`。命令只校验目标。代码在发送输入前继续验证活动会话和文档。
 - `Accessibility.getCompactAXTree` 提供稳定的小 AX 结构，并在 APC 不适用时提供原生读取路径。
+- `Accessibility.getCompactAXTree({ includeVisualEvidence: true })` 在同次 renderer 读取中为候选附加 AX 语义、CSS 视口布局和 Blink 绘制层命中证据。每次最多采样 48 个候选，范围和预算由 `visualEvidenceAvailable`、`visualEvidenceTruncated` 反馈。中心命中来自 renderer 当前视口，点击时继续验证活动文档和父框架。应用按页内变化信号触发重新采样，并通过 `observe` 或 `browser_wait` 回传增量。
 
 ## 在 Windows 构建
 

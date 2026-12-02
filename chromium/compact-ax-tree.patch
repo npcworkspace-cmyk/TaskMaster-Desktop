@@ -1,11 +1,44 @@
 diff --git a/third_party/blink/public/devtools_protocol/domains/Accessibility.pdl b/third_party/blink/public/devtools_protocol/domains/Accessibility.pdl
-index 9efdcbd..54e889b 100644
+index 9efdcbd..501597e 100644
 --- a/third_party/blink/public/devtools_protocol/domains/Accessibility.pdl
 +++ b/third_party/blink/public/devtools_protocol/domains/Accessibility.pdl
-@@ -240,6 +240,22 @@ experimental domain Accessibility
+@@ -175,6 +175,23 @@ experimental domain Accessibility
+       uninteresting
+       # LINT.ThenChange(//third_party/blink/renderer/modules/accessibility/ax_enums.cc:AXIgnoredReason)
+
++  # Geometry and a Blink pre-paint hit sample for a retained control.
++  experimental type AXVisualEvidence extends object
++    properties
++      # One layout fragment relative to the local root viewport, in CSS pixels.
++      DOM.Rect viewportBounds
++      # Whether any part of the sampled fragment intersects the viewport.
++      boolean inViewport
++      # Whether the underlying HTML input currently has password type.
++      boolean password
++      # The hit test samples one point. It does not dispatch input.
++      enum hit
++        target
++        occluded
++        no_hit
++      # Actual hit node, when encountered in this renderer.
++      optional DOM.BackendNodeId hitBackendDOMNodeId
++
+   # A node in the accessibility tree.
+   type AXNode extends object
+     properties
+@@ -204,6 +221,8 @@ experimental domain Accessibility
+       optional DOM.BackendNodeId backendDOMNodeId
+       # The frame ID for the frame associated with this nodes document.
+       optional Page.FrameId frameId
++      # Present on controls sampled by getCompactAXTree.
++      experimental optional AXVisualEvidence visualEvidence
+
+   # Disables the accessibility domain.
+   command disable
+@@ -240,6 +259,28 @@ experimental domain Accessibility
      returns
        array of AXNode nodes
- 
+
 +  # Fetches a bounded accessibility projection. Parent IDs link retained ancestors.
 +  experimental command getCompactAXTree
 +    parameters
@@ -17,27 +50,50 @@ index 9efdcbd..54e889b 100644
 +      optional integer maxVisited
 +      # If omitted, the root frame is used.
 +      optional Page.FrameId frameId
++      # Sample a bounded number of controls against the renderer's pre-paint data.
++      optional boolean includeVisualEvidence
 +    returns
 +      array of AXNode nodes
 +      boolean truncated
 +      integer visited
++      # Whether the local renderer root could be sampled, when requested.
++      optional boolean visualEvidenceAvailable
++      # Whether additional eligible nodes exceeded the sample budget.
++      optional boolean visualEvidenceTruncated
 +
    # Fetches the root node.
    # Requires `enable()` to have been called previously.
    experimental command getRootAXNode
 diff --git a/third_party/blink/renderer/modules/accessibility/inspector_accessibility_agent.cc b/third_party/blink/renderer/modules/accessibility/inspector_accessibility_agent.cc
-index de15588..358a2aa 100644
+index de15588..050f11f 100644
 --- a/third_party/blink/renderer/modules/accessibility/inspector_accessibility_agent.cc
 +++ b/third_party/blink/renderer/modules/accessibility/inspector_accessibility_agent.cc
 @@ -4,6 +4,7 @@
- 
+
  #include "third_party/blink/renderer/modules/accessibility/inspector_accessibility_agent.h"
- 
+
 +#include <algorithm>
  #include <memory>
- 
+
  #include "base/containers/adapters.h"
-@@ -23,6 +24,7 @@
+@@ -13,20 +14,29 @@
+ #include "third_party/blink/renderer/core/dom/flat_tree_traversal.h"
+ #include "third_party/blink/renderer/core/dom/node.h"
+ #include "third_party/blink/renderer/core/frame/local_frame.h"
++#include "third_party/blink/renderer/core/frame/local_frame_view.h"
++#include "third_party/blink/renderer/core/frame/visual_viewport.h"
+ #include "third_party/blink/renderer/core/html_names.h"
+ #include "third_party/blink/renderer/core/inspector/identifiers_factory.h"
+ #include "third_party/blink/renderer/core/inspector/inspected_frames.h"
+ #include "third_party/blink/renderer/core/inspector/inspector_dom_agent.h"
++#include "third_party/blink/renderer/core/inspector/inspector_highlight.h"
++#include "third_party/blink/renderer/core/layout/hit_test_location.h"
++#include "third_party/blink/renderer/core/layout/hit_test_result.h"
++#include "third_party/blink/renderer/core/layout/layout_view.h"
++#include "third_party/blink/renderer/core/page/page.h"
+ #include "third_party/blink/renderer/modules/accessibility/ax_object-inl.h"
+ #include "third_party/blink/renderer/modules/accessibility/ax_object.h"
+ #include "third_party/blink/renderer/modules/accessibility/ax_object_cache_impl.h"
  #include "third_party/blink/renderer/modules/accessibility/inspector_type_builder_helper.h"
  #include "third_party/blink/renderer/platform/heap/disallow_new_wrapper.h"
  #include "third_party/blink/renderer/platform/wtf/deque.h"
@@ -45,18 +101,122 @@ index de15588..358a2aa 100644
  #include "third_party/blink/renderer/platform/wtf/text/string_to_number.h"
  #include "ui/accessibility/ax_enums.mojom-blink.h"
  #include "ui/accessibility/ax_mode.h"
-@@ -248,6 +250,98 @@ protocol::Response InspectorAccessibilityAgent::getFullAXTree(
+ #include "ui/accessibility/ax_node_data.h"
++#include "ui/gfx/geometry/quad_f.h"
+
+ namespace blink {
+
+@@ -39,6 +49,95 @@ static const base::TimeDelta kNodeSyncThrottlePeriod = base::Milliseconds(250);
+ static const base::TimeDelta kVisualUpdateCheckInterval =
+     kNodeSyncThrottlePeriod + base::Milliseconds(10);
+
++std::unique_ptr<protocol::Accessibility::AXVisualEvidence> SampleVisualEvidence(
++    AXObject& object,
++    LocalFrame& root) {
++  Node* expected = object.GetNode();
++  if (!expected || expected->GetDocument().GetFrame() != &root) {
++    return nullptr;
++  }
++
++  std::unique_ptr<protocol::Array<protocol::Array<double>>> quads;
++  if (!InspectorHighlight::GetContentQuads(expected, &quads)) {
++    return nullptr;
++  }
++
++  const auto& viewport = root.GetPage()->GetVisualViewport();
++  const gfx::RectF viewport_physical = viewport.VisibleRect();
++  const float zoom = root.LayoutZoomFactor();
++  const gfx::RectF viewport_css(0, 0, viewport_physical.width() / zoom,
++                                viewport_physical.height() / zoom);
++  if (viewport_css.IsEmpty()) {
++    return nullptr;
++  }
++
++  gfx::RectF bounds;
++  gfx::RectF visible;
++  for (size_t index = 0; index < std::min<size_t>(quads->size(), 8); ++index) {
++    const auto& quad = *(*quads)[index];
++    if (quad.size() != 8) {
++      continue;
++    }
++    const auto point = [&quad](size_t i) {
++      return gfx::PointF(static_cast<float>(quad[i]),
++                         static_cast<float>(quad[i + 1]));
++    };
++    const gfx::RectF fragment =
++        gfx::QuadF(point(0), point(2), point(4), point(6)).BoundingBox();
++    if (bounds.IsEmpty()) {
++      bounds = fragment;
++    }
++    gfx::RectF clipped = fragment;
++    clipped.Intersect(viewport_css);
++    if (clipped.width() * clipped.height() > visible.width() * visible.height()) {
++      bounds = fragment;
++      visible = clipped;
++    }
++  }
++  if (bounds.IsEmpty()) {
++    return nullptr;
++  }
++
++  Node* hit = nullptr;
++  if (!visible.IsEmpty()) {
++    gfx::PointF center = visible.CenterPoint();
++    center.Scale(zoom);
++    center.Offset(viewport_physical.x(), viewport_physical.y());
++    HitTestLocation location(center);
++    HitTestRequest request(HitTestRequest::kMove | HitTestRequest::kReadOnly |
++                           HitTestRequest::kAllowChildFrameContent);
++    HitTestResult result(request, location);
++    root.ContentLayoutObject()->HitTestNoLifecycleUpdate(location, result);
++    result.SetToShadowHostIfInUAShadowRoot();
++    hit = result.InnerPossiblyPseudoNode();
++    while (hit && hit->IsTextNode()) {
++      hit = hit->parentNode();
++    }
++  }
++
++  using Evidence = protocol::Accessibility::AXVisualEvidence;
++  const char* hit_status =
++      !hit ? Evidence::HitEnum::No_hit
++           : FlatTreeTraversal::IsInclusiveDescendantOf(*hit, *expected)
++                 ? Evidence::HitEnum::Target
++                 : Evidence::HitEnum::Occluded;
++  auto evidence = Evidence::create()
++                      .setViewportBounds(protocol::DOM::Rect::create()
++                                             .setX(bounds.x())
++                                             .setY(bounds.y())
++                                             .setWidth(bounds.width())
++                                             .setHeight(bounds.height())
++                                             .build())
++                      .setInViewport(!visible.IsEmpty())
++                      .setPassword(object.IsPasswordField())
++                      .setHit(String(hit_status))
++                      .build();
++  if (hit) {
++    evidence->setHitBackendDOMNodeId(IdentifiersFactory::IntIdForNode(hit));
++  }
++  return evidence;
++}
++
+ void AddChildren(AXObject& ax_object,
+                  bool follow_ignored,
+                  std::unique_ptr<protocol::Array<AXNode>>& nodes,
+@@ -248,6 +347,133 @@ protocol::Response InspectorAccessibilityAgent::getFullAXTree(
    return protocol::Response::Success();
  }
- 
+
 +protocol::Response InspectorAccessibilityAgent::getCompactAXTree(
 +    std::unique_ptr<protocol::Array<String>> roles,
 +    std::optional<int> max_nodes,
 +    std::optional<int> max_visited,
 +    std::optional<String> frame_id,
++    std::optional<bool> include_visual_evidence,
 +    std::unique_ptr<protocol::Array<AXNode>>* nodes,
 +    bool* truncated,
-+    int* visited) {
++    int* visited,
++    std::optional<bool>* visual_evidence_available,
++    std::optional<bool>* visual_evidence_truncated) {
 +  if (!roles || roles->empty() || roles->size() > 64) {
 +    return protocol::Response::InvalidParams(
 +        "Specify between one and 64 accessibility roles.");
@@ -71,6 +231,14 @@ index de15588..358a2aa 100644
 +  if (!document || !document->View()) {
 +    return protocol::Response::InternalError();
 +  }
++  const bool visual_requested = include_visual_evidence.value_or(false);
++  const bool prepaint_ready =
++      visual_requested && frame == inspected_frames_->Root() &&
++      document->View()->UpdateAllLifecyclePhasesExceptPaint(
++          DocumentUpdateReason::kInspector);
++  if (!document->View() || frame->GetDocument() != document) {
++    return protocol::Response::InternalError();
++  }
 +  if (document->View()->NeedsLayout() || document->NeedsLayoutTreeUpdate()) {
 +    document->UpdateStyleAndLayout(DocumentUpdateReason::kInspector);
 +  }
@@ -78,6 +246,19 @@ index de15588..358a2aa 100644
 +  auto& cache = AttachToAXObjectCache(document);
 +  cache.UpdateAXForAllDocuments();
 +  ScopedFreezeAXCache freeze(cache);
++  const LayoutView* layout_view = frame->ContentLayoutObject();
++  const bool sample_visual =
++      prepaint_ready && frame->GetPage() && layout_view &&
++      document->Lifecycle().GetState() >= DocumentLifecycle::kPrePaintClean &&
++      layout_view->FirstFragment().HasLocalBorderBoxProperties() &&
++      frame->GetPage()->GetVisualViewport().Scale() == 1.f &&
++      !frame->GetPage()->GetVisualViewport().VisibleRect().IsEmpty();
++  if (visual_requested) {
++    *visual_evidence_available = sample_visual;
++    *visual_evidence_truncated = false;
++  }
++  constexpr int kVisualEvidenceLimit = 48;
++  int sampled_controls = 0;
 +
 +  const size_t node_limit =
 +      static_cast<size_t>(std::clamp(max_nodes.value_or(512), 1, 4096));
@@ -125,6 +306,17 @@ index de15588..358a2aa 100644
 +      if (object->IsPasswordField()) {
 +        node->setValue(nullptr);
 +      }
++      if (sample_visual && (object->IsControl() || object->IsClickable()) &&
++          object->GetNode()) {
++        if (sampled_controls == kVisualEvidenceLimit) {
++          *visual_evidence_truncated = true;
++        } else {
++          ++sampled_controls;
++          if (auto evidence = SampleVisualEvidence(*object, *frame)) {
++            node->setVisualEvidence(std::move(evidence));
++          }
++        }
++      }
 +      (*nodes)->push_back(std::move(node));
 +      next_parent = id;
 +    }
@@ -145,10 +337,10 @@ index de15588..358a2aa 100644
      std::optional<String> frame_id,
      std::unique_ptr<AXNode>* node) {
 diff --git a/third_party/blink/renderer/modules/accessibility/inspector_accessibility_agent.h b/third_party/blink/renderer/modules/accessibility/inspector_accessibility_agent.h
-index f97e080..ff23b59 100644
+index f97e080..11bf7a9 100644
 --- a/third_party/blink/renderer/modules/accessibility/inspector_accessibility_agent.h
 +++ b/third_party/blink/renderer/modules/accessibility/inspector_accessibility_agent.h
-@@ -58,6 +58,14 @@ class MODULES_EXPORT InspectorAccessibilityAgent
+@@ -58,6 +58,17 @@ class MODULES_EXPORT InspectorAccessibilityAgent
        std::optional<String> frame_id,
        std::unique_ptr<protocol::Array<protocol::Accessibility::AXNode>>*)
        override;
@@ -157,9 +349,12 @@ index f97e080..ff23b59 100644
 +      std::optional<int> max_nodes,
 +      std::optional<int> max_visited,
 +      std::optional<String> frame_id,
++      std::optional<bool> include_visual_evidence,
 +      std::unique_ptr<protocol::Array<protocol::Accessibility::AXNode>>* nodes,
 +      bool* truncated,
-+      int* visited) override;
++      int* visited,
++      std::optional<bool>* visual_evidence_available,
++      std::optional<bool>* visual_evidence_truncated) override;
    protocol::Response getRootAXNode(
        std::optional<String> frame_id,
        std::unique_ptr<protocol::Accessibility::AXNode>* node) override;

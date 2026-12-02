@@ -18,9 +18,12 @@ const id = { type: 'string', description: 'Window ID from browser_list' };
 const frameId = { type: 'string', minLength: 1, description: 'Frame ID from observe or find' };
 const integer = (minimum, maximum) => ({ type: 'integer', minimum, maximum });
 const download = { anyOf: [string, { type: 'boolean', const: true }] };
-const waitCondition = { anyOf: [string, { type: 'object', additionalProperties: false,
-  properties: { text: string, url: string, selector: string, frameId,
-    state: { enum: ['visible', 'hidden', 'attached', 'detached'] }, download } }] };
+const waitCondition = { anyOf: [
+  string,
+  { type: 'object', additionalProperties: false, properties: { text: string, url: string, selector: string, frameId,
+    state: { enum: ['visible', 'hidden', 'attached', 'detached'] }, download } },
+  { type: 'object', required: ['sceneChanged'], additionalProperties: false, properties: { sceneChanged: { const: true } } },
+] };
 const crop = { type: 'object', additionalProperties: false, required: ['x', 'y', 'width', 'height'],
   properties: { x: number, y: number, width: number, height: number } };
 const fields = { type: 'object', additionalProperties: { type: 'object', required: ['type'], additionalProperties: false,
@@ -72,8 +75,9 @@ const tools = [
   }, ['id'], true),
   tool('browser_find', 'find', 'Find controls or text by name and context.', {
     id, query: string, role: string, scope: string, frameId, limit: integer(1, 120),
+    focused: { type: 'boolean', description: 'Read geometry only for matched button/link controls when preparing a click. Use observe for a whole-page revision.' },
   }, ['id', 'query'], true),
-  tool('browser_wait', 'wait', 'Wait for visible text, a URL, selector state, or a download.', {
+  tool('browser_wait', 'wait', 'Wait for visible text, a URL, selector state, a download, or a scene change since an observe cacheKey.', {
     id, condition: waitCondition, frameId, timeoutMs: integer(1, 30000), since: string, scope: string, limit: integer(1, 120),
   }, ['id', 'condition'], true),
   tool('browser_capture', 'capture', 'Capture one visible JPEG region with a ref or top-viewport CSS rect.', {
@@ -274,7 +278,7 @@ const usage = `TaskMaster Desktop browser commands
 
   list
   observe <id> [--since <revision>] [--scope <text>] [--frame <frame-id>] [--limit <count>]
-  find <id> <query> [--role <role>] [--scope <text>] [--frame <frame-id>] [--limit <count>]
+  find <id> <query> [--role <role>] [--scope <text>] [--frame <frame-id>] [--limit <count>] [--focused]
   wait <id> <text-or-json> [--frame <frame-id>] [--timeout <milliseconds>] [--since <revision>] [--scope <text>] [--limit <count>]
   capture <id> [<ref> | --rect '<json>'] --revision <revision> [--frame <top-frame-id>] [--output <file>]
     [--quality <number>] [--max-width <pixels>] [--max-height <pixels>] [--max-bytes <bytes>]
@@ -352,7 +356,7 @@ function getCommand(command, positionals, values) {
     return [command, { ...args, since, scope, frameId: values.frame, limit: optionInteger(values.limit, '--limit', 1, 200) }];
   }
   if (command === 'find') return [command, { ...args, query: arg, scope: values.scope, role: values.role,
-    frameId: values.frame, limit: optionInteger(values.limit, '--limit', 1, 120) }];
+    frameId: values.frame, limit: optionInteger(values.limit, '--limit', 1, 120), ...(values.focused ? { focused: true } : {}) }];
   if (command === 'wait') return [command, { ...args, condition: conditionValue(arg, 'wait condition'), frameId: values.frame,
     timeoutMs: optionInteger(values.timeout, '--timeout', 1, 30000), since: values.since, scope: values.scope,
     limit: optionInteger(values.limit, '--limit', 1, 120) }];
@@ -406,7 +410,7 @@ async function runCli(argv = process.argv.slice(2)) {
       role: { type: 'string' }, timeout: { type: 'string' }, rect: { type: 'string' }, quality: { type: 'string' },
       'max-width': { type: 'string' }, 'max-height': { type: 'string' }, 'max-bytes': { type: 'string' },
       fields: { type: 'string' }, after: { type: 'string' }, prefix: { type: 'string' }, output: { type: 'string' }, toolset: { type: 'string' },
-      frame: { type: 'string' },
+      frame: { type: 'string' }, focused: { type: 'boolean' },
     } });
     const [command, ...args] = positionals;
     if (values.help || !command || command === 'help') {
@@ -414,6 +418,7 @@ async function runCli(argv = process.argv.slice(2)) {
       return 0;
     }
     if (values.output && command !== 'capture') throw Error('--output is only available for capture');
+    if (values.focused !== undefined && command !== 'find') throw Error('--focused is only available for find');
     if (values.toolset !== undefined && command !== 'mcp') throw Error('--toolset is only available for mcp');
     if (values.frame !== undefined) {
       if (!['capture', 'extract', 'find', 'observe', 'wait'].includes(command)) throw Error('--frame is only available for capture, extract, find, observe and wait');

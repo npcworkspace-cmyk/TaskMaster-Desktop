@@ -6,6 +6,7 @@ const { PageSignals } = require('./page-signals.cjs');
 const { FrameSessions, flattenFrames } = require('./frame-sessions.cjs');
 const { extractionOptions, readRows, checkSelector, selectorValue } = require('./dom-read.cjs');
 const { classifyPageResource, RESOURCE_EVIDENCE_ATTRIBUTES } = require('./page-resources.cjs');
+const { canFocus, measureFocusedCandidates, focusSignature } = require('./focused-find.cjs');
 
 const ACTIONABLE = new Set([
   'button', 'link', 'textbox', 'searchbox', 'combobox', 'checkbox', 'radio', 'switch',
@@ -342,6 +343,7 @@ class BrowserEngine {
     this.queue = Promise.resolve();
     this.refs = new Map();
     this.cache = new Map();
+    this.focusedFinds = new Map();
     this.nextRef = 0;
     this.pageKey = null;
     this.currentRevision = null;
@@ -371,6 +373,7 @@ class BrowserEngine {
       try {
         const result = await this.command('Accessibility.getCompactAXTree', {
           ...params, roles: COMPACT_ROLES, maxNodes: 2048, maxVisited: 40000,
+          ...(this.useNativeContent ? { includeVisualEvidence: true } : {}),
         }, sessionId);
         const rawBytes = measure ? Buffer.byteLength(JSON.stringify(result)) : undefined;
         this.compactProtocol = true;
@@ -391,7 +394,7 @@ class BrowserEngine {
     return measure ? { ...result, rawBytes: Buffer.byteLength(JSON.stringify(result)) } : result;
   }
 
-  async capture(measure = false) {
+  async capture(measure = false, semanticsOnly = false) {
     const topology = await this.frameSessions.read();
     const frames = topology.frames.slice(0, 24);
     const main = frames[0];
@@ -404,17 +407,23 @@ class BrowserEngine {
       axReadMs = Math.round(performance.now() - axStarted);
       return trees;
     });
-    const readNative = this.useNativeContent
-      ? Promise.resolve().then(() => this.contents.getTaskmasterPageContent({ limit: 360, visibleOnly: false, includeText: false }))
-        .then(raw => typeof raw === 'string' ? JSON.parse(raw) : raw)
-        .then(result => result?.source === 'chromium-apc' && Array.isArray(result.elements) && (!result.frameId || result.frameId === main.id) ? result : null)
-        .catch(() => null)
-      : Promise.resolve(null);
-    const [trees, layouts, metrics, native] = await Promise.all([
+    const readLayouts = () => Promise.all(routes.map(sessionId =>
+      this.command('DOMSnapshot.captureSnapshot', { computedStyles: [] }, sessionId).catch(() => null)));
+    const readGeometry = semanticsOnly ? Promise.resolve({ layouts: [] }) : this.useNativeContent
+      ? axRequest.then(async trees => {
+        const scene = trees.every(tree => tree.visualEvidenceAvailable === true && !tree.visualEvidenceTruncated && !tree.incomplete && !tree.truncated &&
+          tree.nodes.every(node => !ACTIONABLE.has(supportedRole(node)) || node.visualEvidence));
+        if (scene) return { layouts: [], scene: true };
+        const native = await Promise.resolve().then(() => this.contents.getTaskmasterPageContent({ limit: 360, visibleOnly: false, includeText: false }))
+          .then(raw => typeof raw === 'string' ? JSON.parse(raw) : raw)
+          .then(result => result?.source === 'chromium-apc' && Array.isArray(result.elements) && (!result.frameId || result.frameId === main.id) ? result : null)
+          .catch(() => null);
+        return { layouts: native ? [] : await readLayouts(), native };
+      }) : readLayouts().then(layouts => ({ layouts }));
+    const [trees, { layouts, native, scene }, metrics] = await Promise.all([
       axRequest,
-      readNative.then(result => result ? [] : Promise.all(routes.map(sessionId => this.command('DOMSnapshot.captureSnapshot', { computedStyles: [] }, sessionId).catch(() => null)))),
+      readGeometry,
       Promise.all(routes.map(sessionId => this.command('Page.getLayoutMetrics', {}, sessionId).catch(() => null))),
-      readNative,
     ]);
     const check = await this.frameSessions.read();
     const activeFrames = new Set(check.frames.map(documentKey));
@@ -423,12 +432,13 @@ class BrowserEngine {
       this.pageKey = key;
       this.refs.clear();
       this.cache.clear();
+      this.focusedFinds.clear();
       this.currentRevision = null;
     }
 
     const geometryStarted = measure ? performance.now() : 0;
     const wantedByFrame = new Map();
-    if (!native) {
+    if (layouts.length) {
       for (const [index, frame] of frames.entries()) {
         if (!activeFrames.has(documentKey(frame))) continue;
         const wanted = new Set();
@@ -491,12 +501,14 @@ class BrowserEngine {
         for (const property of node.properties || []) {
           if (STATES.has(property.name)) state[property.name] = property.value?.value;
         }
+        const visual = !semanticsOnly && node.visualEvidence;
         const position = geometry.get(nodeLocationKey(frame.sessionId, frame.id, backendId));
         const data = { ref, role: normalizedRole, name };
         // Exclude masked credentials even when the accessible value itself changes.
         const protectedValue = (node.properties || []).some((property) => property.name === 'protected' && property.value?.value);
-        let value = FIELDS.has(normalizedRole) && !protectedValue && !position?.password &&
-          (!native || position?.password === false) ? fieldValue(node) : undefined;
+        const password = visual?.password ?? position?.password;
+        let value = !semanticsOnly && FIELDS.has(normalizedRole) && !protectedValue && !password &&
+          (!native && !scene || password === false) ? fieldValue(node) : undefined;
         if (typeof value === 'string' && /^[\u2022\u25cf\u25a0*]+$/u.test(value)) value = undefined;
         if (value !== undefined) data.value = value;
         const labelContext = context.text || position?.nativeContext;
@@ -505,8 +517,16 @@ class BrowserEngine {
         const description = ACTIONABLE.has(normalizedRole) && compact(node.description?.value, 100);
         if (description && description !== name && description !== labelContext) data.description = description;
         if (Object.keys(state).length) data.state = state;
-        if (position?.inView !== undefined) data.inView = position.inView;
+        if (typeof visual?.inViewport === 'boolean') data.inView = visual.inViewport;
+        else if (position?.inView !== undefined) data.inView = position.inView;
         if (typeof position?.actionable === 'boolean') data.actionable = position.actionable;
+        if (visual?.viewportBounds && ['target', 'occluded', 'no_hit'].includes(visual.hit)) {
+          const { x, y, width, height } = visual.viewportBounds;
+          if ([x, y, width, height].every(Number.isFinite)) {
+            data.visual = { viewportBounds: { x: Math.round(x), y: Math.round(y), width: Math.round(width), height: Math.round(height) },
+              centerHit: visual.hit };
+          }
+        }
         if (frame.id !== main.id) data.frameId = frame.id;
         elements.push({ data, backendId, frameId: frame.id, sessionId: frame.sessionId, rootFrameId: frame.rootFrameId,
           document: frameDocument, ancestors: context.ancestors });
@@ -523,9 +543,10 @@ class BrowserEngine {
       const { focused, ...state } = data.state || {};
       return [data.ref, data.role, data.name, data.value, data.context, data.contextPath, data.description, state];
     })]);
-    this.currentRevision = revision;
+    if (!semanticsOnly) this.currentRevision = revision;
     return { key, frameId: main.id, revision, effect, url, title, elements, text, textByFrame, framesById, viewports, viewport: viewports.get(undefined),
-      source: native ? 'chromium-apc' : this.compactProtocol ? 'chromium-compact' : 'chromium-standard',
+      visualSpace: elements.some(({ data }) => data.visual) ? 'renderer-css-viewport' : undefined,
+      source: scene ? 'chromium-scene' : native ? 'chromium-apc' : this.compactProtocol ? 'chromium-compact' : 'chromium-standard',
       truncated: topology.incomplete || check.incomplete || topology.frames.length > frames.length ||
         activeFrames.size > framesById.size || Boolean(native?.truncated) || trees.some((tree) => tree.truncated || tree.incomplete),
       metrics: measure ? { axReadMs, geometryMs, geometryNodes: geometry.size,
@@ -533,12 +554,12 @@ class BrowserEngine {
         axNodes: trees.reduce((sum, tree) => sum + (tree.nodes?.length || 0), 0) } : undefined };
   }
 
-  async readCurrent(measure) {
+  async readCurrent(measure, semanticsOnly) {
     try {
-      return await this.capture(measure);
+      return await this.capture(measure, semanticsOnly);
     } catch (error) {
       if (error.code !== 'page_changed') throw error;
-      return this.capture(measure);
+      return this.capture(measure, semanticsOnly);
     }
   }
 
@@ -566,7 +587,7 @@ class BrowserEngine {
     }
     const mode = comparable ? (changed.length || removed.length || previous.revision !== current.revision ? 'delta' : 'unchanged') : 'full';
     return { url: current.url, title: current.title, revision: current.revision, cacheKey, mode, elements: changed, removed,
-      truncated: current.truncated || selected.length > size, source: current.source, ...frameMetadata(current),
+      truncated: current.truncated || selected.length > size, source: current.source, visualSpace: current.visualSpace, ...frameMetadata(current),
       ...dialogMetadata(current) };
   }
 
@@ -581,21 +602,51 @@ class BrowserEngine {
     });
   }
 
-  async find({ query, scope = 'all', role, limit, frameId } = {}) {
+  async readFocusedFind(query, role, count) {
+    const version = this.signals.version;
+    const current = await this.readCurrent(false, true);
+    if (!canFocus(current)) return null;
+    const preliminary = ranked(current.elements, query, role, current.framesById);
+    if (!await measureFocusedCandidates(preliminary, current.viewport, (method, params) => this.command(method, params))) return null;
+    await this.checkTargetDocument({ document: current.key });
+    if (version !== this.signals.version || this.contents.getURL() !== current.url) return null;
+    const candidates = ranked(current.elements, query, role, current.framesById);
+    const refs = candidates.slice(0, count).map(({ entry }) => entry.data.ref);
+    const signature = focusSignature(current, candidates);
+    const revision = `focus_${digest([this.id, signature, query, role, refs])}`;
+    this.focusedFinds.delete(revision);
+    this.focusedFinds.set(revision, { query, role, refs, signature });
+    while (this.focusedFinds.size > 16) this.focusedFinds.delete(this.focusedFinds.keys().next().value);
+    return { current, candidates, revision };
+  }
+
+  validatesFocusedFind(revision, ref, current) {
+    const evidence = this.focusedFinds.get(revision);
+    if (!evidence?.refs.includes(ref) || !canFocus(current)) return false;
+    const candidates = ranked(current.elements, evidence.query, evidence.role, current.framesById);
+    return evidence.signature === focusSignature(current, candidates);
+  }
+
+  async find({ query, scope = 'all', role, limit, frameId, focused = false } = {}) {
     void this.signals.start();
     const phrase = compact(query, 160);
     if (!searchable(phrase)) throw contextError('invalid_query', 'A visible text query is required.');
     return this.enqueue(async () => {
       const started = performance.now();
-      const current = await this.readCurrent();
-      const candidates = ranked(forScope(current, scope, frameId), phrase, compact(role).toLowerCase(), current.framesById);
+      const filterRole = compact(role).toLowerCase();
       const count = boundedNumber(limit, 7, 1, 30);
+      const projected = focused === true && !this.useNativeContent && scope === 'all' && !frameId && ['button', 'link'].includes(filterRole)
+        ? await this.readFocusedFind(phrase, filterRole, count).catch(() => null) : null;
+      const current = projected?.current || await this.readCurrent();
+      const candidates = projected?.candidates || ranked(forScope(current, scope, frameId), phrase, filterRole, current.framesById);
       const ambiguous = candidates.length > 1 && candidates[0].score === candidates[1].score;
       return {
-        url: current.url, title: current.title, revision: current.revision, mode: 'full', source: current.source,
+        url: current.url, title: current.title, revision: projected?.revision || current.revision, mode: 'full', source: current.source,
+        visualSpace: current.visualSpace,
         elements: candidates.slice(0, count).map(({ entry, sources }) => ({ ...entry.data, matchedOn: sources })),
         matching: candidates.length, truncated: current.truncated || candidates.length > count,
         ...(ambiguous ? { ambiguous: true } : {}),
+        ...(projected ? { focused: true } : {}),
         ...frameMetadata(current), ...dialogMetadata(current),
         elapsedMs: Math.round(performance.now() - started)
       };
@@ -644,7 +695,25 @@ class BrowserEngine {
     return Boolean(route && await this.pageEval(route.id, checkSelector, [condition.selector, condition.state], route.sessionId));
   }
 
+  async waitForScene(since, timeoutMs) {
+    const baseline = this.cache.get(since);
+    if (!baseline) throw contextError('stale_ref', 'Use a current observe cacheKey to wait for a scene change.');
+    const options = { since, limit: baseline.size, scope: baseline.region, frameId: baseline.frameId };
+    const started = performance.now();
+    const deadline = started + boundedNumber(timeoutMs, 5000, 50, 25000);
+    await this.signals.start();
+    let snapshot;
+    do {
+      const version = this.signals.version;
+      snapshot = await this.enqueue(async () => this.snapshot(await this.readCurrent(), options));
+      if (snapshot.cacheKey !== since || performance.now() >= deadline) break;
+      await this.signals.wait(version, Math.min(this.signals.ready ? 450 : 100, deadline - performance.now()));
+    } while (performance.now() <= deadline);
+    return { ok: true, verified: snapshot.cacheKey !== since, snapshot, elapsedMs: Math.round(performance.now() - started) };
+  }
+
   async wait({ condition: input, timeoutMs, limit, scope, since, frameId } = {}) {
+    if (input?.sceneChanged === true) return this.waitForScene(since, timeoutMs ?? input.timeoutMs);
     const condition = parseCondition(input);
     condition.frameId ||= frameId;
     if (!condition.explicit) throw contextError('invalid_condition', 'Give a page observation condition.');
@@ -1048,7 +1117,8 @@ class BrowserEngine {
         const last = this.currentRevision;
         beforeSignals = this.signals.version;
         before = await this.readCurrent();
-        if (['click', 'fill'].includes(type) && (revision ?? last) !== before.revision) {
+        if (['click', 'fill'].includes(type) && (revision ?? last) !== before.revision &&
+            !(type === 'click' && this.validatesFocusedFind(revision, ref, before))) {
           return finish({ ok: false, verified: false, code: 'stale_ref', error: 'The page changed. Read the new snapshot before acting.', snapshot: this.snapshot(before) });
         }
         snapshotOptions = { scope: options.scope, limit: options.limit, frameId: options.frameId };
