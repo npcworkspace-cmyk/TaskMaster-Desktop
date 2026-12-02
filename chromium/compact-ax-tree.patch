@@ -95,7 +95,7 @@ index 9efdcbd..b48f496 100644
    # Requires `enable()` to have been called previously.
    experimental command getRootAXNode
 diff --git a/third_party/blink/renderer/modules/accessibility/inspector_accessibility_agent.cc b/third_party/blink/renderer/modules/accessibility/inspector_accessibility_agent.cc
-index de15588..8f92f10 100644
+index de15588..19adbf4 100644
 --- a/third_party/blink/renderer/modules/accessibility/inspector_accessibility_agent.cc
 +++ b/third_party/blink/renderer/modules/accessibility/inspector_accessibility_agent.cc
 @@ -4,29 +4,42 @@
@@ -633,7 +633,7 @@ index de15588..8f92f10 100644
 +    previous_by_id.insert(node.id, &node);
 +  }
 +  bool order_changed = current.nodes.size() != previous_nodes.size();
-+  for (size_t i = 0; i < current.nodes.size(); ++i) {
++  for (wtf_size_t i = 0; i < current.nodes.size(); ++i) {
 +    const auto& node = current.nodes[i];
 +    const auto old = previous_by_id.find(node.id);
 +    if (old == previous_by_id.end() || old->value->bytes != node.bytes) {
