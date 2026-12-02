@@ -150,6 +150,17 @@ async function acceptance() {
       waitFor: { selector: '#safety-gate', state: 'hidden' } });
     assert.equal(action.verified, true, JSON.stringify(action));
     timing('dialogDismiss', action);
+    await page.executeJavaScript("document.querySelector('#safety-gate').show()");
+    snapshot = await browser.observe({ scope: 'all' });
+    const review = snapshot.dialogs?.find(item => item.name === 'Review notice');
+    const dismissAgain = review?.actions?.find(item => item.name === 'Dismiss notice');
+    assert.ok(dismissAgain, JSON.stringify(snapshot));
+    action = await browser.act({ type: 'click', ref: dismissAgain.ref, revision: snapshot.revision,
+      waitFor: { text: 'Review notice', timeoutMs: 5000 } });
+    assert.equal(action.ok, true, JSON.stringify(action));
+    assert.equal(action.verified, false, JSON.stringify(action));
+    assert.equal(action.dialogClosed?.name, 'Review notice', JSON.stringify(action));
+    timing('dismissWithOldTitleAsExpectation', action);
     snapshot = await browser.observe({ scope: 'all' });
     const unblocked = snapshot.elements.find(item => item.name === 'Top control');
     action = await browser.act({ type: 'click', ref: unblocked.ref, revision: snapshot.revision,

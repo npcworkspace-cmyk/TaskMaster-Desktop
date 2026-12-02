@@ -321,14 +321,14 @@ class JobManager {
       try {
         await run.worker?.terminate();
         await run.chain.catch(() => {});
+        const settled = { ...record, status, error: fault ? String(fault).slice(0, 2000) : null };
         if (status === 'completed') {
           const filename = path.join(this.directory(record.id), 'result.json');
           await replaceFile(filename, json(JSON.parse(result)));
-          record.resultFile = filename;
+          settled.resultFile = filename;
         }
-        record.status = status;
-        record.error = fault ? String(fault).slice(0, 2000) : null;
-        await this.save(record);
+        await this.save(settled);
+        Object.assign(record, settled);
       } catch (error) {
         record.status = 'failed';
         record.error = String(error.message).slice(0, 2000);

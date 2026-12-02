@@ -5,11 +5,13 @@ const instruction = [
   'Reply with one bare JSON object. Use exactly one action: click(ref,waitFor?), fill(ref,text), navigate(url), back, reload,',
   'scroll(direction), inspect(scope,query?,ref?,image?), extract(selector,fields), crawl(project), finish(message), handoff(message), or suggestBatch(message).',
   'Use waitFor {text,url,selector,state,download,timeoutMs} when you know an expected outcome. The download field is an exact filename.',
+  'For dismissing a dialog, use a selector with state hidden or detached when known. A dialogClosed receipt confirms dismissal while the original wait condition can remain unverified.',
   'If one action and its explicit waitFor condition fully complete the user task, set finishOnVerified to a concise final message.',
   'Use inspect query for a small candidate list or a known ref for a region. Use image:true only if textual evidence is insufficient.',
   'Use extract with typed text, number, link, attribute or boolean fields for rows already on the page.',
   'For an explicitly requested multi-page crawl, provide exact project.seeds, maxPages, and render:http or browser; it requires per-window batch mode.',
   'Use an exact element reference from the current snapshot and latest revision. Read row context and frame IDs to distinguish repeated controls. You can supply frameId to inspect or extract.',
+  'When a search reports ambiguous, resolve the candidate by its contextPath, frame, or description. Inspect a narrower scope if the evidence still leaves multiple plausible targets.',
   'If the browser reports a blocker or visible dialog, inspect its named controls. Dismiss it only if doing so is relevant to the user task and the close control is explicit. Hand off unexpected consent, login or permission decisions.',
   'Use recentActions as receipts paired with the actions that produced them. The snapshot is the current bounded view, including unchanged controls. changes lists the latest changed and removed references.',
   'If the outcome is unclear, inspect and seek the result before any further click on the same control.',
@@ -20,8 +22,8 @@ const browserActions = new Set(['click', 'fill', 'navigate', 'back', 'reload', '
 
 function compact(snapshot) {
   if (!snapshot) return undefined;
-  const { url, title, revision, cacheKey, mode, elements, removed, truncated, status, frames, dialogs } = snapshot;
-  return { url, title, revision, cacheKey, mode, elements, removed, truncated, status, frames, dialogs };
+  const { url, title, revision, cacheKey, mode, elements, removed, truncated, status, frames, dialogs, ambiguous, matching } = snapshot;
+  return { url, title, revision, cacheKey, mode, elements, removed, truncated, status, frames, dialogs, ambiguous, matching };
 }
 function materialize(previous, next) {
   if (!next || !previous || next.mode === 'full') return next;
@@ -162,7 +164,9 @@ async function runAgent({ task, signal, demo, settings, dispatch, update }) {
       text: decision.text, url: decision.url, waitFor: decision.waitFor, direction: decision.direction,
       limit: 24, since: snapshot.cacheKey, fullAfter: !snapshot.cacheKey
     }));
-    if (clickRef && !previous.verified && (previous.ok || previous.code === 'outcome_unknown')) unconfirmedClicks.add(clickRef);
+    if (clickRef && !previous.verified && !previous.dialogClosed && (previous.ok || previous.code === 'outcome_unknown')) {
+      unconfirmedClicks.add(clickRef);
+    }
     if (previous.ok && previous.verified && metrics.firstActionMs === null) {
       metrics.firstActionMs = Math.round(performance.now() - started);
     }
@@ -174,7 +178,7 @@ async function runAgent({ task, signal, demo, settings, dispatch, update }) {
       return { ok: true, message, performance: metrics };
     }
     feedback = { ok: previous.ok, verified: previous.verified, code: previous.code,
-      result: previous.feedback || previous.error, blocker: previous.blocker };
+      result: previous.feedback || previous.error, blocker: previous.blocker, dialogClosed: previous.dialogClosed };
     recentActions.push({ action: decision.action, ref: decision.ref, ok: previous.ok, verified: previous.verified,
       code: previous.code, result: feedback.result?.slice(0, 180) });
     if (recentActions.length > 4) recentActions.shift();

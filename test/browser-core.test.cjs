@@ -32,8 +32,8 @@ function fixture({ compact = false, scale = 1 } = {}) {
         case 'Accessibility.getFullAXTree': return { nodes: structuredClone(state.nodes) };
         case 'DOMSnapshot.captureSnapshot': return { strings: ['frame-a', 'type', 'password'], documents: [{
           frameId: 0,
-          nodes: { backendNodeId: [4, 5, 6], attributes: [[], [1, 2], []] },
-          layout: { nodeIndex: [0, 1, 2], bounds: [[0, 0, 50, 20], [80, 0, 50, 20], [0, 2000, 50, 20]]
+          nodes: { backendNodeId: [4, 5, 6, 40], attributes: [[], [1, 2], [], []] },
+          layout: { nodeIndex: [0, 1, 2, 3], bounds: [[0, 0, 50, 20], [80, 0, 50, 20], [0, 2000, 50, 20], [120, 0, 30, 30]]
             .map(rect => rect.map(value => value * scale)) },
         }] };
         case 'Page.getLayoutMetrics': return {
@@ -65,6 +65,7 @@ test('snapshots bind refs to current elements and return compact deltas without 
   assert.equal(calls.filter((name) => name === 'Accessibility.getCompactAXTree').length, 1);
   const measured = await browser.observe({ metrics: true });
   assert.equal(measured.metrics.axNodes, nodes.length);
+  assert.equal(measured.metrics.geometryNodes, 3);
   assert.ok(measured.metrics.rawAxBytes > measured.metrics.payloadBytes);
   assert.equal(first.metrics, undefined);
 
@@ -113,6 +114,20 @@ test('a status that was already visible does not verify another click', async ()
   assert.equal(response.ok, true);
   assert.equal(response.verified, false);
   assert.match(response.feedback, /already present/);
+});
+
+test('the explicit selector condition is read once for each before and after snapshot', async () => {
+  const { browser } = fixture();
+  const before = await browser.observe();
+  const target = before.elements.find(element => element.role === 'button');
+  let clicked = false;
+  let selectorChecks = 0;
+  browser.click = async () => { clicked = true; return false; };
+  browser.selectorMatches = async () => { selectorChecks += 1; return clicked; };
+  const result = await browser.act({ type: 'click', ref: target.ref, revision: before.revision,
+    waitFor: { selector: '#confirmed', state: 'visible', timeoutMs: 100 } });
+  assert.equal(result.verified, true);
+  assert.equal(selectorChecks, 2);
 });
 
 test('a requested download is verified from the matching browser view only', async () => {

@@ -14,10 +14,12 @@ const ACTIONABLE = new Set([
 ]);
 const READABLE = new Set(['heading', 'status', 'alert', 'dialog', 'alertdialog']);
 const FIELDS = new Set(['textbox', 'searchbox', 'combobox', 'spinbutton']);
-const CONTEXT = new Set(['row', 'listitem', 'group', 'menu', 'dialog', 'alertdialog', 'form']);
+const CONTEXT = new Set(['row', 'listitem', 'group', 'menu', 'dialog', 'alertdialog', 'form',
+  'region', 'tabpanel', 'table', 'grid', 'treegrid', 'article', 'complementary', 'navigation']);
 const STATES = new Set(['disabled', 'readonly', 'checked', 'pressed', 'selected', 'expanded', 'required', 'focused', 'modal']);
 const COMPACT_ROLES = [...new Set([...ACTIONABLE, ...READABLE, ...CONTEXT, 'statictext', 'cell', 'rowheader', 'columnheader'])];
 const segmenter = new Intl.Segmenter('zh', { granularity: 'word' });
+const DISMISS_LABEL = /\b(?:close|dismiss|cancel|not now)\b|关闭|取消|稍后/i;
 
 function compact(value, max = 120) {
   return typeof value === 'string' ? value.replace(/\s+/g, ' ').trim().slice(0, max) : '';
@@ -71,7 +73,7 @@ function fieldValue(node) {
   return typeof raw === 'number' ? raw : compact(raw, 120) || undefined;
 }
 
-function layoutIndex(response, viewport, sessionId) {
+function layoutIndex(response, viewport, sessionId, wantedByFrame) {
   const result = new Map();
   const strings = response?.strings || [];
   const root = response?.documents?.[0];
@@ -79,8 +81,11 @@ function layoutIndex(response, viewport, sessionId) {
 
   for (const document of response.documents) {
     const frameId = strings[document.frameId];
+    const wanted = wantedByFrame.get(frameId);
+    if (!wanted?.size) continue;
     const positions = document.layout || {};
     for (const [nodeIndex, backendId] of (document.nodes?.backendNodeId || []).entries()) {
+      if (!wanted.has(backendId)) continue;
       const attributes = document.nodes.attributes?.[nodeIndex] || [];
       for (let index = 0; index + 1 < attributes.length; index += 2) {
         if (strings[attributes[index]] === 'type' && strings[attributes[index + 1]]?.toLowerCase() === 'password') {
@@ -88,11 +93,11 @@ function layoutIndex(response, viewport, sessionId) {
         }
       }
     }
+    // Child-frame bounds are relative to their own document and may be outside the parent viewport.
+    if (document !== root) continue;
     for (const [index, bounds] of (positions.bounds || []).entries()) {
       const backendId = document.nodes?.backendNodeId?.[positions.nodeIndex[index]];
-      if (backendId === undefined || !Array.isArray(bounds)) continue;
-      // Child-frame bounds are relative to their own document and may be outside the parent viewport.
-      if (document !== root) continue;
+      if (!wanted.has(backendId) || !Array.isArray(bounds)) continue;
       const [x, y, width, height] = bounds;
       const left = x - (viewport?.pageX ?? document.scrollOffsetX ?? 0);
       const top = y - (viewport?.pageY ?? document.scrollOffsetY ?? 0);
@@ -105,49 +110,76 @@ function layoutIndex(response, viewport, sessionId) {
   return result;
 }
 
+function supportedRole(node) {
+  if (node.ignored || node.backendDOMNodeId === undefined) return undefined;
+  const role = node.role?.value?.toLowerCase();
+  return ACTIONABLE.has(role) || READABLE.has(role) ? role : undefined;
+}
+
 function axContext(node, byId) {
   const ancestors = [];
-  let text = '';
+  const labels = [];
+  const name = compact(node.name?.value);
   let parent = byId.get(node.parentId);
-  for (let depth = 0; parent && depth < 12; depth += 1) {
+  for (let depth = 0; parent && depth < 32; depth += 1) {
     if (parent.backendDOMNodeId !== undefined) ancestors.push(parent.backendDOMNodeId);
-    if (!text && CONTEXT.has(parent.role?.value)) {
-      text = compact(parent.name?.value, 100);
-      if (!text && ['row', 'listitem'].includes(parent.role.value)) {
-        text = compact((parent.childIds || []).slice(0, 12)
+    const role = parent.role?.value?.toLowerCase();
+    if (labels.length < 4 && CONTEXT.has(role)) {
+      let label = compact(parent.name?.value, 100);
+      if (!label && ['row', 'listitem'].includes(role)) {
+        label = compact((parent.childIds || []).slice(0, 12)
           .map((id) => byId.get(id))
           .filter((child) => child && child.nodeId !== node.nodeId)
           .map((child) => child.name?.value || '')
           .filter(Boolean).join(' | '), 100);
       }
+      if (label && label !== name && !labels.includes(label)) labels.push(label);
     }
     parent = byId.get(parent.parentId);
   }
-  return { text, ancestors };
+  return { text: labels[0], path: labels.slice(1), ancestors };
 }
 
 function searchable(text) {
   return String(text || '').normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{N}]/gu, '');
 }
 
-function ranked(entries, query, role) {
+function ranked(entries, query, role, frames) {
   const needle = searchable(query);
   const words = [...new Set([...segmenter.segment(query)].filter(({ isWordLike }) => isWordLike)
     .map(({ segment }) => searchable(segment)).filter(Boolean))];
+  const frameNames = new Map([...frames.values()].map(frame => [frame.id, searchable(frame.name)]));
   return entries.map((entry, index) => {
-    const { name, context, role: actual, inView, state, value } = entry.data;
+    const { name, context, contextPath, description, role: actual, inView, state, value } = entry.data;
     if (role && role !== actual) return null;
     const title = searchable(name);
-    const surroundings = searchable(context);
-    const valueText = searchable(value);
-    if (!title && !surroundings && !valueText) return null;
-    const matched = words.filter(word => title.includes(word) || surroundings.includes(word) || valueText.includes(word));
-    const joined = title + surroundings;
-    const exact = joined.includes(needle) || (surroundings + title).includes(needle);
-    if (!exact && !matched.length) return null;
-    const score = (exact ? 28 : 0) + matched.length * 8 + matched.filter(word => title.includes(word)).length * 3
-      + (inView === true ? 2 : 0) + (ACTIONABLE.has(actual) ? 2 : 0) - (state?.disabled ? 8 : 0);
-    return { entry, index, score, matched };
+    const nearby = searchable(context);
+    const outer = (contextPath || []).map(searchable);
+    const frame = frameNames.get(entry.frameId) || '';
+    const detail = searchable(description);
+    const field = searchable(value);
+    const sources = new Set();
+    let coverage = 0;
+    let nameMatches = 0;
+    for (const word of words) {
+      const inName = title.includes(word);
+      const inContext = nearby.includes(word) || outer.some(label => label.includes(word));
+      const inFrame = frame.includes(word);
+      const inDescription = detail.includes(word);
+      const inValue = field.includes(word);
+      if (!inName && !inContext && !inFrame && !inDescription && !inValue) continue;
+      coverage += 1;
+      if (inName) { nameMatches += 1; sources.add('name'); }
+      if (inContext) sources.add('context');
+      if (inFrame) sources.add('frame');
+      if (inDescription) sources.add('description');
+      if (inValue) sources.add('value');
+    }
+    const exact = (title + nearby).includes(needle) || (nearby + title).includes(needle);
+    if (!exact && !coverage) return null;
+    const score = (exact ? 18 : 0) + coverage * 12 + nameMatches * 3
+      + (inView === true ? 2 : 0) + (ACTIONABLE.has(actual) ? 2 : 0) - (state?.disabled ? 20 : 0);
+    return { entry, index, score, sources: [...sources] };
   }).filter(Boolean).sort((left, right) => right.score - left.score || left.index - right.index);
 }
 
@@ -179,8 +211,7 @@ function dialogActions(current, dialog) {
   return current.elements.filter(entry => entry.document === dialog.document &&
     entry.ancestors.includes(dialog.backendId) && ACTIONABLE.has(entry.data.role) &&
     entry.data.inView !== false && entry.data.state?.disabled !== true)
-    .sort((a, b) => Number(/close|dismiss|cancel|not now|关闭|取消|稍后/i.test(b.data.name)) -
-      Number(/close|dismiss|cancel|not now|关闭|取消|稍后/i.test(a.data.name)))
+    .sort((a, b) => Number(DISMISS_LABEL.test(b.data.name)) - Number(DISMISS_LABEL.test(a.data.name)))
     .slice(0, 4).map(({ data: { ref, role, name } }) => ({ ref, role, name }));
 }
 
@@ -395,6 +426,16 @@ class BrowserEngine {
       this.currentRevision = null;
     }
 
+    const geometryStarted = measure ? performance.now() : 0;
+    const wantedByFrame = new Map();
+    if (!native) {
+      for (const [index, frame] of frames.entries()) {
+        if (!activeFrames.has(documentKey(frame))) continue;
+        const wanted = new Set();
+        for (const node of trees[index].nodes || []) if (supportedRole(node)) wanted.add(node.backendDOMNodeId);
+        wantedByFrame.set(frame.id, wanted);
+      }
+    }
     const geometry = new Map();
     const viewports = new Map();
     for (const [index, sessionId] of routes.entries()) {
@@ -403,7 +444,7 @@ class BrowserEngine {
       viewports.set(sessionId, viewport);
       // DOMSnapshot bounds are in device coordinates, while action coordinates use CSS pixels.
       const snapshotViewport = sessionId ? layout?.layoutViewport : layout?.visualViewport || layout?.layoutViewport;
-      for (const item of layoutIndex(layouts[index], snapshotViewport || viewport, sessionId)) geometry.set(...item);
+      for (const item of layoutIndex(layouts[index], snapshotViewport || viewport, sessionId, wantedByFrame)) geometry.set(...item);
     }
     const framesById = new Map(frames.filter(frame => activeFrames.has(documentKey(frame))).map(frame => [frame.id, frame]));
     if (native) {
@@ -416,6 +457,7 @@ class BrowserEngine {
         });
       }
     }
+    const geometryMs = measure ? performance.now() - geometryStarted : undefined;
     const elements = [];
     const bodyText = [];
     const textByFrame = new Map();
@@ -435,8 +477,8 @@ class BrowserEngine {
           if (bodyText.length < 2500) bodyText.push(name);
           if (frameText.length < 1200) frameText.push(name);
         }
-        const normalizedRole = role.toLowerCase();
-        if ((!ACTIONABLE.has(normalizedRole) && !READABLE.has(normalizedRole)) || node.backendDOMNodeId === undefined) continue;
+        const normalizedRole = supportedRole(node);
+        if (!normalizedRole) continue;
         const backendId = node.backendDOMNodeId;
         const nodeKey = `${frameDocument}:${backendId}`;
         if (activeKeys.has(nodeKey)) continue;
@@ -459,6 +501,9 @@ class BrowserEngine {
         if (value !== undefined) data.value = value;
         const labelContext = context.text || position?.nativeContext;
         if (labelContext && labelContext !== name) data.context = labelContext;
+        if (context.path.length) data.contextPath = context.path;
+        const description = ACTIONABLE.has(normalizedRole) && compact(node.description?.value, 100);
+        if (description && description !== name && description !== labelContext) data.description = description;
         if (Object.keys(state).length) data.state = state;
         if (position?.inView !== undefined) data.inView = position.inView;
         if (typeof position?.actionable === 'boolean') data.actionable = position.actionable;
@@ -476,14 +521,15 @@ class BrowserEngine {
     const revision = digest([this.id, key, url, title, elements.map((element) => element.data)]);
     const effect = digest([key, url, title, text, elements.map(({ data }) => {
       const { focused, ...state } = data.state || {};
-      return [data.ref, data.role, data.name, data.value, data.context, state];
+      return [data.ref, data.role, data.name, data.value, data.context, data.contextPath, data.description, state];
     })]);
     this.currentRevision = revision;
     return { key, frameId: main.id, revision, effect, url, title, elements, text, textByFrame, framesById, viewports, viewport: viewports.get(undefined),
       source: native ? 'chromium-apc' : this.compactProtocol ? 'chromium-compact' : 'chromium-standard',
       truncated: topology.incomplete || check.incomplete || topology.frames.length > frames.length ||
         activeFrames.size > framesById.size || Boolean(native?.truncated) || trees.some((tree) => tree.truncated || tree.incomplete),
-      metrics: measure ? { axReadMs, rawAxBytes: trees.reduce((sum, tree) => sum + (tree.rawBytes || 0), 0),
+      metrics: measure ? { axReadMs, geometryMs, geometryNodes: geometry.size,
+        rawAxBytes: trees.reduce((sum, tree) => sum + (tree.rawBytes || 0), 0),
         axNodes: trees.reduce((sum, tree) => sum + (tree.nodes?.length || 0), 0) } : undefined };
   }
 
@@ -542,12 +588,14 @@ class BrowserEngine {
     return this.enqueue(async () => {
       const started = performance.now();
       const current = await this.readCurrent();
-      const candidates = ranked(forScope(current, scope, frameId), phrase, compact(role).toLowerCase());
+      const candidates = ranked(forScope(current, scope, frameId), phrase, compact(role).toLowerCase(), current.framesById);
       const count = boundedNumber(limit, 7, 1, 30);
+      const ambiguous = candidates.length > 1 && candidates[0].score === candidates[1].score;
       return {
         url: current.url, title: current.title, revision: current.revision, mode: 'full', source: current.source,
-        elements: candidates.slice(0, count).map(({ entry }) => entry.data),
+        elements: candidates.slice(0, count).map(({ entry, sources }) => ({ ...entry.data, matchedOn: sources })),
         matching: candidates.length, truncated: current.truncated || candidates.length > count,
+        ...(ambiguous ? { ambiguous: true } : {}),
         ...frameMetadata(current), ...dialogMetadata(current),
         elapsedMs: Math.round(performance.now() - started)
       };
@@ -1013,6 +1061,10 @@ class BrowserEngine {
           }
         }
         const alreadyMatched = explicit && await matches(before);
+        const closingDialog = type === 'click' && alreadyMatched && condition.text && !condition.url &&
+          !condition.selector && !condition.download && DISMISS_LABEL.test(target?.data.name || '')
+          ? before.elements.find(entry => isVisibleDialog(entry) && entry.data.name.toLowerCase() === condition.text &&
+            entry.document === target.document && target.ancestors.includes(entry.backendId)) : undefined;
         downloads.attach();
         releaseSurface = ['click', 'fill', 'scroll'].includes(type) ? this.nativeSurface?.() : null;
         const nativeInput = Boolean(releaseSurface) || (this.presented !== false && this.view.getVisible?.() !== false);
@@ -1077,27 +1129,40 @@ class BrowserEngine {
         const priorModals = new Set(before.elements.filter(entry => isVisibleDialog(entry) && entry.data.state?.modal === true)
           .map(entry => entry.data.ref));
         const newModal = () => after.elements.find(entry => isVisibleDialog(entry) && entry.data.state?.modal === true && !priorModals.has(entry.data.ref));
+        const didCloseDialog = () => {
+          const route = closingDialog && after.framesById.get(closingDialog.frameId);
+          return Boolean(route && !after.truncated && documentKey(route) === closingDialog.document &&
+            !after.elements.some(entry => entry.data.ref === closingDialog.data.ref));
+        };
         let modal = newModal();
-        while (!downloadOnly && performance.now() < deadline && (explicit ? !(await confirmed()) : !verified && !(await changed()))) {
+        let closedDialog = didCloseDialog();
+        const readOutcome = async () => explicit ? confirmed() : verified || changed();
+        let outcome = await readOutcome();
+        while (!downloadOnly && performance.now() < deadline && !outcome && !closedDialog) {
           if (modal) break;
           await this.signals.wait(version, Math.min(this.signals.ready ? 450 : 100, deadline - performance.now()));
           version = this.signals.version;
           after = await this.readCurrent();
           modal = newModal();
+          closedDialog = didCloseDialog();
+          outcome = await readOutcome();
         }
-        if (explicit) verified = await confirmed();
+        if (explicit) verified = outcome;
         else if (type === 'back' || type === 'reload') verified = newDocument();
-        else if (type === 'scroll') verified = await scrolled();
-        else if (type === 'click') verified = !modal && await changed();
+        else if (type === 'scroll') verified = outcome;
+        else if (type === 'click') verified = !modal && outcome;
         let feedback = verified ? (explicit ? 'The expected page state was verified.' : 'The browser reported the resulting state.')
           : 'The action ran, but its effect could not be verified.';
         const blocker = !verified && modal ? { kind: 'dialog', ...modal.data, frameId: modal.frameId,
           revision: after.revision, actions: dialogActions(after, modal) } : undefined;
         if (!verified && alreadyMatched) feedback = 'The expected condition was already present before the action.';
         else if (!verified && explicit) feedback = 'The action ran, but the expected condition did not appear.';
+        const dialogClosed = closedDialog ? { ref: closingDialog.data.ref, name: closingDialog.data.name, frameId: closingDialog.frameId } : undefined;
+        if (dialogClosed) feedback = 'The dialog closed. Its title was already present before the click.';
         if (blocker) feedback = 'A new modal opened before the expected page state could be verified.';
         const download = downloads.current;
         return finish({ ok: true, verified, feedback, ...(download ? { download } : {}), ...(blocker ? { blocker } : {}),
+          ...(dialogClosed ? { dialogClosed } : {}),
           snapshot: this.snapshot(after, { ...snapshotOptions, since: options.fullAfter ? undefined : options.since || baseline.cacheKey }) });
       } catch (error) {
         const known = typeof error.code === 'string' && /^[a-z_]+$/u.test(error.code);

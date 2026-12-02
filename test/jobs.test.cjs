@@ -56,6 +56,16 @@ test('persists a result and lets accepted work finish when the window turns off 
     observe: async () => ({ ref: 'r7', revision: 1 }),
     act: async (action) => { actions.push(action); return { clicked: action.ref }; },
   });
+  const save = jobs.save.bind(jobs);
+  const release = Promise.withResolvers();
+  let savingCompletion = false;
+  jobs.save = async (record) => {
+    if (record.status === 'completed') {
+      savingCompletion = true;
+      await release.promise;
+    }
+    return save(record);
+  };
   await fs.writeFile(filename, `
     export async function run({ observe, act, checkpoint, progress }) {
       const { ref, revision } = await observe();
@@ -68,6 +78,13 @@ test('persists a result and lets accepted work finish when the window turns off 
   windows.a.batchEnabled = true;
   const job = await jobs.submit({ id: 'a', filename, project });
   windows.a.batchEnabled = false;
+  try {
+    await until(() => savingCompletion);
+    assert.equal(jobs.list()[0].status, 'running');
+    assert.equal(jobs.owns('a'), true);
+  } finally {
+    release.resolve();
+  }
   const finished = await until(() => jobs.list()[0]?.status !== 'running' && jobs.list()[0]);
   assert.equal(finished.status, 'completed', finished.error);
   assert.equal(finished.hasCheckpoint, true);
