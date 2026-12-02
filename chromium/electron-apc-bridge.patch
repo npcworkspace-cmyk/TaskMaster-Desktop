@@ -11,12 +11,12 @@ index 790481f..9d05a99 100644
      "//components/security_state/content",
      "//components/tracing:tracing_metrics",
 diff --git a/shell/browser/api/electron_api_web_contents.cc b/shell/browser/api/electron_api_web_contents.cc
-index 65b5e51..2d1b942 100644
+index 65b5e51..09bb7c0 100644
 --- a/shell/browser/api/electron_api_web_contents.cc
 +++ b/shell/browser/api/electron_api_web_contents.cc
 @@ -5,6 +5,7 @@
  #include "shell/browser/api/electron_api_web_contents.h"
- 
+
  #include <algorithm>
 +#include <deque>
  #include <cmath>
@@ -39,10 +39,18 @@ index 65b5e51..2d1b942 100644
  #include "content/public/browser/render_frame_host.h"
  #include "content/public/browser/render_process_host.h"
  #include "content/public/browser/render_view_host.h"
-@@ -4626,6 +4630,335 @@ void WebContents::StartDrag(v8::Isolate* const isolate,
+@@ -183,6 +187,7 @@
+ #include "third_party/blink/public/common/page/page_zoom.h"
+ #include "third_party/blink/public/common/peerconnection/webrtc_ip_handling_policy.h"
+ #include "third_party/blink/public/common/tokens/tokens.h"
++#include "third_party/blink/public/mojom/content_extraction/ai_page_content.mojom.h"
+ #include "third_party/blink/public/mojom/devtools/console_message.mojom.h"
+ #include "third_party/blink/public/mojom/frame/find_in_page.mojom.h"
+ #include "third_party/blink/public/mojom/frame/fullscreen.mojom.h"
+@@ -4626,6 +4631,335 @@ void WebContents::StartDrag(v8::Isolate* const isolate,
    }
  }
- 
+
 +namespace {
 +
 +namespace apc = optimization_guide::proto;
@@ -355,7 +363,7 @@ index 65b5e51..2d1b942 100644
 +    arguments.Get("visibleOnly", &visible_only);
 +    arguments.Get("includeText", &include_text);
 +  }
-+  const auto* frame = web_contents()->GetPrimaryMainFrame();
++  auto* frame = web_contents()->GetPrimaryMainFrame();
 +  if (!frame || !frame->IsRenderFrameLive()) {
 +    promise.RejectWithErrorMessage("No live document for APC");
 +    return handle;
@@ -375,7 +383,7 @@ index 65b5e51..2d1b942 100644
  v8::Local<v8::Promise> WebContents::CapturePage(gin::Arguments* args) {
    gin_helper::Promise<gfx::Image> promise(args->isolate());
    v8::Local<v8::Promise> handle = promise.GetHandle();
-@@ -5916,6 +6249,8 @@ void WebContents::FillObjectTemplate(v8::Isolate* isolate,
+@@ -5916,6 +6250,8 @@ void WebContents::FillObjectTemplate(v8::Isolate* isolate,
            "showDefinitionForSelection")
        .SetMethod<&WebContents::CopyImageAt>("copyImageAt")
        .SetMethod<&WebContents::CapturePage>("capturePage")
@@ -394,6 +402,6 @@ index 37c5ec2..7557bd8 100644
    v8::Local<v8::Promise> CapturePage(gin::Arguments* args);
 +  std::string GetTaskmasterFrameTopology() const;
 +  v8::Local<v8::Promise> GetTaskmasterPageContent(gin::Arguments* args);
- 
+
    // Methods for creating <webview>.
    [[nodiscard]] bool is_guest() const { return type_ == Type::kWebView; }
