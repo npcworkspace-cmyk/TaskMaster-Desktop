@@ -95,7 +95,7 @@ index 9efdcbd..b48f496 100644
    # Requires `enable()` to have been called previously.
    experimental command getRootAXNode
 diff --git a/third_party/blink/renderer/modules/accessibility/inspector_accessibility_agent.cc b/third_party/blink/renderer/modules/accessibility/inspector_accessibility_agent.cc
-index de15588..2d03c94 100644
+index de15588..8f92f10 100644
 --- a/third_party/blink/renderer/modules/accessibility/inspector_accessibility_agent.cc
 +++ b/third_party/blink/renderer/modules/accessibility/inspector_accessibility_agent.cc
 @@ -4,29 +4,42 @@
@@ -263,7 +263,7 @@ index de15588..2d03c94 100644
  InspectorAccessibilityAgent::InspectorAccessibilityAgent(
      InspectedFrames* inspected_frames,
      InspectorDOMAgent* dom_agent)
-@@ -248,6 +369,401 @@ protocol::Response InspectorAccessibilityAgent::getFullAXTree(
+@@ -248,6 +369,402 @@ protocol::Response InspectorAccessibilityAgent::getFullAXTree(
    return protocol::Response::Success();
  }
 
@@ -510,7 +510,8 @@ index de15588..2d03c94 100644
 +      break;
 +    }
 +    bytes += serialized.size();
-+    next.nodes.push_back({node->getNodeId(), std::move(serialized)});
++    next.nodes.push_back(
++        TaskmasterSceneNode{node->getNodeId(), std::move(serialized)});
 +  }
 +  if (taskmaster_scene_current_ &&
 +      taskmaster_scene_current_->nodes == next.nodes &&
@@ -665,7 +666,7 @@ index de15588..2d03c94 100644
  protocol::Response InspectorAccessibilityAgent::getRootAXNode(
      std::optional<String> frame_id,
      std::unique_ptr<AXNode>* node) {
-@@ -565,6 +1081,9 @@ void InspectorAccessibilityAgent::ScheduleAXChangeNotification(
+@@ -565,6 +1082,9 @@ void InspectorAccessibilityAgent::ScheduleAXChangeNotification(
 
  void InspectorAccessibilityAgent::AXEventFired(AXObject* ax_object,
                                                 ax::mojom::blink::Event event) {
@@ -675,7 +676,7 @@ index de15588..2d03c94 100644
    if (!enabled_.Get())
      return;
    DCHECK(ax_object->IsIncludedInTree());
-@@ -598,6 +1117,9 @@ bool InspectorAccessibilityAgent::MarkAXObjectDirty(AXObject* ax_object) {
+@@ -598,6 +1118,9 @@ bool InspectorAccessibilityAgent::MarkAXObjectDirty(AXObject* ax_object) {
 
  void InspectorAccessibilityAgent::AXObjectModified(AXObject* ax_object,
                                                     bool subtree) {
@@ -685,7 +686,7 @@ index de15588..2d03c94 100644
    if (!enabled_.Get())
      return;
    DCHECK(ax_object->IsIncludedInTree());
-@@ -642,6 +1164,8 @@ protocol::Response InspectorAccessibilityAgent::enable() {
+@@ -642,6 +1165,8 @@ protocol::Response InspectorAccessibilityAgent::enable() {
  }
 
  protocol::Response InspectorAccessibilityAgent::disable() {
@@ -694,7 +695,7 @@ index de15588..2d03c94 100644
    if (!enabled_.Get())
      return protocol::Response::Success();
    enabled_.Set(false);
-@@ -706,6 +1230,10 @@ void InspectorAccessibilityAgent::Trace(Visitor* visitor) const {
+@@ -706,6 +1231,10 @@ void InspectorAccessibilityAgent::Trace(Visitor* visitor) const {
    visitor->Trace(timers_);
    visitor->Trace(last_sync_times_);
    visitor->Trace(load_complete_needs_processing_);
@@ -706,10 +707,10 @@ index de15588..2d03c94 100644
  }
 
 diff --git a/third_party/blink/renderer/modules/accessibility/inspector_accessibility_agent.h b/third_party/blink/renderer/modules/accessibility/inspector_accessibility_agent.h
-index f97e080..f7c4cab 100644
+index f97e080..d2cee6e 100644
 --- a/third_party/blink/renderer/modules/accessibility/inspector_accessibility_agent.h
 +++ b/third_party/blink/renderer/modules/accessibility/inspector_accessibility_agent.h
-@@ -5,6 +5,9 @@
+@@ -5,13 +5,19 @@
  #ifndef THIRD_PARTY_BLINK_RENDERER_MODULES_ACCESSIBILITY_INSPECTOR_ACCESSIBILITY_AGENT_H_
  #define THIRD_PARTY_BLINK_RENDERER_MODULES_ACCESSIBILITY_INSPECTOR_ACCESSIBILITY_AGENT_H_
 
@@ -719,15 +720,17 @@ index f97e080..f7c4cab 100644
  #include "third_party/blink/renderer/core/accessibility/ax_context.h"
  #include "third_party/blink/renderer/core/inspector/inspector_base_agent.h"
  #include "third_party/blink/renderer/core/inspector/protocol/accessibility.h"
-@@ -12,6 +15,7 @@
+ #include "third_party/blink/renderer/modules/modules_export.h"
++#include "third_party/blink/renderer/platform/allow_discouraged_type.h"
  #include "third_party/blink/renderer/platform/heap/collection_support/heap_hash_map.h"
  #include "third_party/blink/renderer/platform/heap/collection_support/heap_hash_set.h"
  #include "third_party/blink/renderer/platform/heap/disallow_new_wrapper.h"
 +#include "third_party/blink/renderer/platform/wtf/hash_set.h"
++#include "third_party/blink/renderer/platform/wtf/vector.h"
  #include "ui/accessibility/ax_enums.mojom-blink.h"
 
  namespace blink {
-@@ -21,6 +25,7 @@ class AXObjectCacheImpl;
+@@ -21,6 +27,7 @@ class AXObjectCacheImpl;
  class InspectorDOMAgent;
  class InspectedFrames;
  class LocalFrame;
@@ -735,7 +738,7 @@ index f97e080..f7c4cab 100644
 
  using protocol::Accessibility::AXNode;
  using protocol::Accessibility::AXNodeId;
-@@ -42,6 +47,7 @@ class MODULES_EXPORT InspectorAccessibilityAgent
+@@ -42,6 +49,7 @@ class MODULES_EXPORT InspectorAccessibilityAgent
    // Base agent methods.
    void Trace(Visitor*) const override;
    void Restore() override;
@@ -743,7 +746,7 @@ index f97e080..f7c4cab 100644
 
    // Protocol methods.
    protocol::Response enable() override;
-@@ -58,6 +64,33 @@ class MODULES_EXPORT InspectorAccessibilityAgent
+@@ -58,6 +66,33 @@ class MODULES_EXPORT InspectorAccessibilityAgent
        std::optional<String> frame_id,
        std::unique_ptr<protocol::Array<protocol::Accessibility::AXNode>>*)
        override;
@@ -777,20 +780,21 @@ index f97e080..f7c4cab 100644
    protocol::Response getRootAXNode(
        std::optional<String> frame_id,
        std::unique_ptr<protocol::Accessibility::AXNode>* node) override;
-@@ -146,6 +179,27 @@ class MODULES_EXPORT InspectorAccessibilityAgent
+@@ -146,6 +181,28 @@ class MODULES_EXPORT InspectorAccessibilityAgent
      TimerFiredFunction function_;
    };
 
 +  class TaskmasterSceneObserver;
 +  struct TaskmasterSceneNode {
 +    AXNodeId id;
-+    std::vector<uint8_t> bytes;
++    std::vector<uint8_t> bytes ALLOW_DISCOURAGED_TYPE(
++        "Retains the generated protocol serialization without copying");
 +
 +    bool operator==(const TaskmasterSceneNode&) const = default;
 +  };
 +  struct TaskmasterScene {
 +    String revision;
-+    std::vector<TaskmasterSceneNode> nodes;
++    Vector<TaskmasterSceneNode> nodes;
 +    bool truncated = false;
 +    int visited = 0;
 +    std::optional<bool> visual_evidence_available;
@@ -805,7 +809,7 @@ index f97e080..f7c4cab 100644
    void CompleteQuery(Node* root_dom_node,
                       std::optional<String> accessible_name,
                       std::optional<String> role,
-@@ -179,6 +233,19 @@ class MODULES_EXPORT InspectorAccessibilityAgent
+@@ -179,6 +236,19 @@ class MODULES_EXPORT InspectorAccessibilityAgent
        timers_;
 
    HeapHashSet<WeakMember<Document>> load_complete_needs_processing_;
