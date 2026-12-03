@@ -65,7 +65,11 @@ MCP 和 CLI 默认保留遮挡等异常命中证据，省略正常命中控件�
 
 已知控件名称、类型和操作结果时，可以用 `click-match <窗口ID> "导出 CSV" --role button --context "12 月报表" --wait-for "已请求 12 月销售报表"`。MCP 使用 `browser_act`，传入 `type: "click"`、`match: {name, role, context?, frameId?}` 和 `waitFor`。浏览器用最新页面核对候选，只有唯一匹配、预期结果尚未出现并通过命中检查时才点击一次。遇到重名或页面证据不足，先读取页面再选择。已有元素引用时继续使用 `click`。
 
-改变表格里的业务状态时，可以在单步点击中使用 `waitFor: { targetText: "已暂停" }`。浏览器读取同一业务行的可见字段并精确匹配状态。若已经是目标状态，直接回报且跳过点击。成功时 `outcome` 提供行名和状态证据。若有新确认框或效果仍待核实，回执会给出对应状态和可用线索。内置 Agent 点击该确认框后会核对原业务行。带 `targetText` 的定点核验成功时可直接返回小回执。
+改变表格里的业务状态时，可以在单步点击中使用 `waitFor: { recordId: "A-821", targetField: "活动状态", targetText: "已暂停" }`。`recordId` 和 `targetField` 取自页面查找的记录和列名。多个状态列并存时必须指定目标列。若已经是目标状态，直接回报且跳过点击。成功时 `outcome` 提供行、字段和状态证据。内置 Agent 点击同一任务的确认框后，会核对原业务行和字段。
+
+`find --task` 适合用户的整句任务，MCP 对应用 `task: true`。页面返回相关记录的列名、字段值和少量上下文。结果中的 `cacheKey` 可用于等待同一查找范围发生变化。指定 `frameId` 时，读取以它和所属文档为限。
+
+单步操作支持 `press <窗口ID> Enter --ref <元素引用>`、`press <窗口ID> Escape`、`select-option <窗口ID> <元素引用> <值或标签>` 和 `hover <窗口ID> <元素引用>`。按显示标签选原生下拉选项时用 `--label`。MCP 对应 `type: "press"`、`"selectOption"` 和 `"hover"`。打开详情或新标签页时，从 `openedDetail` 或 `openedWindowId` 读取实际结果。
 
 浏览器将网页原生折叠区的展开控件标为 `disclosuretriangle` 时，使用该角色和页面返回的控件名称。预期结果可指定展开后才出现的文字。
 

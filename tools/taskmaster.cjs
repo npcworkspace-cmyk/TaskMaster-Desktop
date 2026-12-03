@@ -15,7 +15,7 @@ const { version } = require('../package.json');
 
 const PROTOCOLS = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05'];
 const MAX_BATCH_STEPS = 1;
-const RECEIPT_COMMANDS = new Set(['wait', 'click', 'click-match', 'set-checked', 'fill', 'navigate', 'back', 'reload', 'scroll']);
+const RECEIPT_COMMANDS = new Set(['wait', 'click', 'click-match', 'set-checked', 'fill', 'press', 'hover', 'select-option', 'navigate', 'back', 'reload', 'scroll']);
 const GEOMETRY_COMMANDS = new Set([...RECEIPT_COMMANDS, 'observe', 'find', 'batch']);
 const string = { type: 'string' };
 const number = { type: 'number' };
@@ -46,8 +46,14 @@ const crawlProject = { type: 'object', additionalProperties: false, required: ['
   maxOutputBytes: integer(1024, 536870912),
 } };
 const actionProperties = {
-  type: { enum: ['click', 'fill', 'navigate', 'back', 'reload', 'scroll'] },
+  type: { enum: ['click', 'fill', 'press', 'hover', 'selectOption', 'navigate', 'back', 'reload', 'scroll'] },
   ref: { type: 'string', description: 'Exact element ref from a recent snapshot' },
+  frameId,
+  key: { enum: ['Enter', 'Escape'], description: 'press key. Enter requires a current control ref.' },
+  option: { oneOf: [
+    { type: 'object', properties: { value: string }, required: ['value'], additionalProperties: false },
+    { type: 'object', properties: { label: string }, required: ['label'], additionalProperties: false },
+  ] },
   text: string,
   url: string,
   revision: string,
@@ -58,7 +64,9 @@ const actionProperties = {
   waitFor: { description: 'Expected outcome. For a business row use targetText on its visible state cell. Use URL, selector or download for other outcomes.', anyOf: [
     string, { type: 'object', properties: { text: string, url: string,
       selector: string, state: { enum: ['visible', 'hidden', 'attached', 'detached'] }, frameId,
-      targetText: { type: 'string', minLength: 1, description: 'Exact visible state text in the same target row. Use alone with timeoutMs.' },
+      targetText: { type: 'string', minLength: 1, description: 'Exact resulting field value in the target row.' },
+      targetField: { type: 'string', minLength: 1, maxLength: 100, description: 'Exact column name from the row.' },
+      recordId: { type: 'string', minLength: 1, maxLength: 120, description: 'Exact record ID for targetText when available.' },
       download, timeoutMs: number },
       additionalProperties: false },
   ] },
@@ -101,9 +109,10 @@ const tools = [
     id, query: string, role: string, scope: string, frameId, limit: integer(1, 120), geometry,
     exact: { type: 'boolean', description: 'Match the full normalized accessible name' },
     context: groupName,
+    task: { type: 'boolean', description: 'Read a user task with record evidence and page context.' },
     focused: { type: 'boolean', description: 'Read geometry only for matched button/link controls when preparing a click. Use observe for a whole-page revision.' },
   }, ['id', 'query'], true),
-  tool('browser_wait', 'wait', 'Wait for visible text, a URL, selector state, a download, or a scene change since an observe cacheKey.', {
+  tool('browser_wait', 'wait', 'Wait for text, a URL, selector state, a download, or a scene change since an observe or find cacheKey.', {
     id, condition: waitCondition, frameId, timeoutMs: integer(1, 30000), since: string, scope: string, limit: integer(1, 120), geometry, receiptOnly,
   }, ['id', 'condition'], true),
   tool('browser_capture', 'capture', 'Capture one visible JPEG region with a ref or top-viewport CSS rect.', {
@@ -322,7 +331,7 @@ const usage = `TaskMaster Desktop browser commands
   request-collection <id> <reason>
   wait-collection <id> [--after <revision>] [--timeout <milliseconds>]
   observe <id> [--since <revision>] [--scope <text>] [--frame <frame-id>] [--limit <count>]
-  find <id> <query> [--role <role>] [--scope <text>] [--frame <frame-id>] [--limit <count>] [--focused] [--exact] [--context <name>]
+  find <id> <query> [--role <role>] [--scope <text>] [--frame <frame-id>] [--limit <count>] [--focused] [--exact] [--context <name>] [--task]
   wait <id> <text-or-json> [--frame <frame-id>] [--timeout <milliseconds>] [--since <revision>] [--scope <text>] [--limit <count>]
   capture <id> [<ref> | --rect '<json>'] --revision <revision> [--frame <top-frame-id>] [--output <file>]
     [--quality <number>] [--max-width <pixels>] [--max-height <pixels>] [--max-bytes <bytes>]
@@ -332,6 +341,9 @@ const usage = `TaskMaster Desktop browser commands
   click-match <id> <name> --role <${CLICK_MATCH_ROLES.join('|')}> [--context <name>] [--frame <frame-id>] --wait-for <text-or-json>
   set-checked <id> --name <name> --checked <true|false> [--context <name>] [--frame <frame-id>] [--receipt]
   fill <id> <ref> <text> [--revision <revision>]
+  press <id> <Enter|Escape> [--ref <ref>] [--frame <frame-id>] [--revision <revision>] [--wait-for <text-or-json>]
+  select-option <id> <ref> <value-or-label> [--label] [--revision <revision>]
+  hover <id> <ref> [--revision <revision>] [--wait-for <text-or-json>]
   navigate <id> <url>
   back|reload <id>
   scroll <id> [--direction <direction>] [--amount <pixels>]
@@ -385,7 +397,7 @@ function getCommand(command, positionals, values) {
   const [window, arg, text] = positionals;
   const withWindow = {
     observe: 1, find: 2, wait: 2, extract: 2, feed: 2, crawl: 2, 'crawl-rows': 2,
-    click: 2, 'click-match': 2, 'set-checked': 1, fill: 3, navigate: 2, back: 1,
+    click: 2, 'click-match': 2, 'set-checked': 1, fill: 3, press: 2, hover: 2, 'select-option': 3, navigate: 2, back: 1,
     reload: 1, scroll: 1, batch: 2, status: 1, 'submit-job': 2, 'resume-job': 2, 'stop-job': 1,
     'request-verification': 2, 'wait-handoff': 1, 'wait-collection': 1, 'script-versions': 1, 'rerun-script': 2,
   };
@@ -430,7 +442,7 @@ function getCommand(command, positionals, values) {
   }
   if (command === 'find') return [command, { ...args, query: arg, scope: values.scope, role: values.role,
     frameId: values.frame, limit: optionInteger(values.limit, '--limit', 1, 120), ...(values.focused && { focused: true }),
-    ...(values.exact && { exact: true }), context: values.context }];
+    ...(values.exact && { exact: true }), ...(values.task && { task: true }), context: values.context }];
   if (command === 'wait') return [command, { ...args, condition: conditionValue(arg, 'wait condition'), frameId: values.frame,
     timeoutMs: optionInteger(values.timeout, '--timeout', 1, 30000), since: values.since, scope: values.scope,
     limit: optionInteger(values.limit, '--limit', 1, 120) }];
@@ -487,10 +499,16 @@ function getCommand(command, positionals, values) {
   if (values.direction && !['up', 'down', 'left', 'right'].includes(values.direction)) {
     throw Error('--direction must be up, down, left or right');
   }
-  return ['act', { ...args, type: command, revision: values.revision, operationId: values.op, scope: values.scope, waitFor,
+  if (command === 'press' && (!['Enter', 'Escape'].includes(arg) || (arg === 'Enter' && !values.ref?.trim()))) {
+    throw Error('Use Enter with --ref or Escape with an optional --ref');
+  }
+  return ['act', { ...args, type: command === 'select-option' ? 'selectOption' : command,
+    revision: values.revision, operationId: values.op, scope: values.scope, waitFor,
     ...(command === 'navigate' && { url: arg }),
-    ...(['click', 'fill'].includes(command) && { ref: arg }),
+    ...(['click', 'fill', 'hover', 'select-option'].includes(command) && { ref: arg }),
     ...(command === 'fill' && { text }),
+    ...(command === 'press' && { key: arg, ref: values.ref, frameId: values.frame }),
+    ...(command === 'select-option' && { option: values.label ? { label: text } : { value: text } }),
     ...(command === 'scroll' && { amount, direction: values.direction }),
   }];
 }
@@ -508,6 +526,7 @@ async function runCli(argv = process.argv.slice(2)) {
       fields: { type: 'string' }, after: { type: 'string' }, prefix: { type: 'string' }, output: { type: 'string' }, toolset: { type: 'string' },
       frame: { type: 'string' }, focused: { type: 'boolean' }, geometry: { type: 'boolean' }, receipt: { type: 'boolean' },
       exact: { type: 'boolean' }, context: { type: 'string' }, name: { type: 'string' }, checked: { type: 'string' },
+      task: { type: 'boolean' }, ref: { type: 'string' }, label: { type: 'boolean' },
       job: { type: 'string' },
       profile: { type: 'string' }, 'new-profile': { type: 'string' },
     } });
@@ -522,6 +541,9 @@ async function runCli(argv = process.argv.slice(2)) {
     }
     if (values.focused !== undefined && command !== 'find') throw Error('--focused is only available for find');
     if (values.exact !== undefined && command !== 'find') throw Error('--exact is only available for find');
+    if (values.task !== undefined && command !== 'find') throw Error('--task is only available for find');
+    if (values.ref !== undefined && command !== 'press') throw Error('--ref is only available for press');
+    if (values.label !== undefined && command !== 'select-option') throw Error('--label is only available for select-option');
     if (values.context !== undefined && !['find', 'click-match', 'set-checked'].includes(command)) {
       throw Error('--context is only available for find, click-match and set-checked');
     }
@@ -536,8 +558,8 @@ async function runCli(argv = process.argv.slice(2)) {
     }
     if (values.toolset !== undefined && command !== 'mcp') throw Error('--toolset is only available for mcp');
     if (values.frame !== undefined) {
-      if (!['capture', 'click-match', 'extract', 'find', 'observe', 'set-checked', 'wait'].includes(command)) {
-        throw Error('--frame is only available for capture, click-match, extract, find, observe, set-checked and wait');
+      if (!['capture', 'click-match', 'extract', 'find', 'observe', 'set-checked', 'wait', 'press'].includes(command)) {
+        throw Error('--frame is only available for capture, click-match, extract, find, observe, set-checked, wait and press');
       }
       if (!values.frame.trim()) throw Error('--frame requires a frame ID');
     }

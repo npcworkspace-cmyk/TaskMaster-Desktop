@@ -10,7 +10,7 @@ function hasViewport(viewport) {
 function canFocus(current) {
   const { elements, frameId, framesById, truncated, viewport } = current;
   const frame = framesById.get(frameId);
-  return !truncated && framesById.size === 1 && Boolean(frame && !frame.parentId && !frame.sessionId) &&
+  return !truncated && Boolean(frame && !frame.parentId && !frame.sessionId) &&
     hasViewport(viewport) && viewport.scale === 1 && viewport.offsetX === 0 && viewport.offsetY === 0 &&
     !elements.some(({ data }) => (data.role === 'dialog' || data.role === 'alertdialog') && data.inView !== false);
 }

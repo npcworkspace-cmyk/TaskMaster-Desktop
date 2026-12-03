@@ -22,7 +22,8 @@ function installSignals() {
     subtree: true, childList: true, characterData: true, attributes: true,
     attributeFilter: ['class', 'style', 'hidden', 'inert', 'disabled', 'open', 'role',
       'aria-hidden', 'aria-disabled', 'aria-busy', 'aria-checked', 'aria-selected',
-      'aria-pressed', 'aria-expanded', 'aria-label', 'aria-labelledby', 'value', 'href'],
+      'aria-pressed', 'aria-expanded', 'aria-label', 'aria-labelledby', 'aria-controls', 'aria-colindex',
+      'headers', 'scope', 'value', 'href'],
   });
   for (const event of ['scroll', 'resize', 'input', 'change', 'transitionend', 'animationend']) {
     globalThis.addEventListener(event, notify, { capture: true, passive: true });
@@ -38,27 +39,54 @@ class PageSignals {
     this.events = new EventEmitter();
     this.events.setMaxListeners(0);
     this.version = 0;
+    this.globalVersion = 0;
+    this.frameVersions = new Map();
+    this.contextFrames = new Map();
     this.ready = false;
     this.remoteStarts = new Map();
     this.available = typeof contents.debugger.on === 'function';
     if (!this.available) return;
-    for (const name of ['did-navigate', 'did-navigate-in-page', 'did-frame-finish-load', 'render-process-gone']) {
+    for (const name of ['did-navigate', 'render-process-gone']) {
       contents.on(name, () => this.changed());
     }
-    contents.debugger.on('message', (_event, method, params) => {
-      if (method === 'Runtime.bindingCalled' && params?.name === binding) this.changed();
+    contents.on('did-frame-finish-load', (_event, mainFrame) => this.changed(mainFrame === false ? null : undefined));
+    contents.on('did-navigate-in-page', (_event, _url, mainFrame) => this.changed(mainFrame === false ? null : undefined));
+    contents.debugger.on('message', (_event, method, params, sessionId) => {
+      const prefix = `${sessionId || 'main'}:`;
+      if (method === 'Runtime.executionContextCreated' && params?.context?.name === world && params.context.auxData?.frameId) {
+        this.contextFrames.set(prefix + params.context.id, params.context.auxData.frameId);
+      } else if (method === 'Runtime.executionContextDestroyed') {
+        this.contextFrames.delete(prefix + params?.executionContextId);
+      } else if (method === 'Runtime.executionContextsCleared') {
+        for (const key of this.contextFrames.keys()) if (key.startsWith(prefix)) this.contextFrames.delete(key);
+      } else if (method === 'Runtime.bindingCalled' && params?.name === binding) {
+        this.changed(this.contextFrames.get(prefix + params.executionContextId));
+      }
     });
     contents.debugger.on('detach', () => {
       this.ready = false;
       this.starting = undefined;
       this.remoteStarts.clear();
+      this.contextFrames.clear();
+      this.frameVersions.clear();
       this.changed();
     });
   }
 
-  changed() {
+  changed(frameId) {
     this.version += 1;
+    if (frameId) {
+      this.frameVersions.set(frameId, this.version);
+      if (this.frameVersions.size > 128) {
+        this.frameVersions.clear();
+        this.globalVersion = this.version;
+      }
+    } else if (frameId !== null) this.globalVersion = this.version;
     this.events.emit('change');
+  }
+
+  versionFor(frameId) {
+    return frameId ? Math.max(this.globalVersion, this.frameVersions.get(frameId) || 0) : this.version;
   }
 
   start(sessionId) {
@@ -83,6 +111,7 @@ class PageSignals {
 
   stop(sessionId) {
     this.remoteStarts.delete(sessionId);
+    for (const key of this.contextFrames.keys()) if (key.startsWith(`${sessionId}:`)) this.contextFrames.delete(key);
   }
 
   wait(since, ms, signal) {

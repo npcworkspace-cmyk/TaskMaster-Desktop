@@ -264,7 +264,8 @@ test('a model sees relevant changed controls and cannot claim an unconfirmed row
 test('a confirmation click verifies the original row without a second model read', async t => {
   const { requests, settings } = await model(t, [
     { action: 'click', ref: 'pause', waitFor: { text: '活动 A-821' } },
-    { action: 'click', ref: 'confirm', waitFor: { targetText: '已暂停' }, finishOnVerified: '已暂停活动 A-821' },
+    { action: 'click', match: { name: '确认暂停', role: 'button', context: '确认暂停活动 A-821' },
+      waitFor: { targetText: '已暂停' }, finishOnVerified: '已暂停活动 A-821' },
   ]);
   const approve = { ref: 'confirm', role: 'button', name: '确认暂停' };
   const dialog = { kind: 'dialog', ref: 'approval', name: '确认暂停活动 A-821', actions: [approve] };

@@ -7,21 +7,25 @@ const { FrameSessions, flattenFrames } = require('./frame-sessions.cjs');
 const { extractionOptions, readRows, checkSelector, selectorValue } = require('./dom-read.cjs');
 const { classifyPageResource, RESOURCE_EVIDENCE_ATTRIBUTES } = require('./page-resources.cjs');
 const { canFocus, measureFocusedCandidates, focusSignature } = require('./focused-find.cjs');
-const { normalized, recordFields, rowTextEvidence, exactRowState, readLiveRow } = require('./action-evidence.cjs');
+const { normalized, includesIdentity, recordIds, recordFields, rowId, rowIdentity, rowTextEvidence,
+  stateField, exactRowState, readLiveRow } = require('./action-evidence.cjs');
 
 const ACTIONABLE = new Set([
   'button', 'link', 'textbox', 'searchbox', 'combobox', 'checkbox', 'radio', 'switch',
   'tab', 'menuitem', 'menuitemcheckbox', 'menuitemradio', 'option', 'slider', 'spinbutton',
   'treeitem', 'listbox', 'menu', 'fileupload', 'disclosuretriangle',
 ]);
-const READABLE = new Set(['heading', 'status', 'alert', 'dialog', 'alertdialog']);
+const READABLE = new Set(['heading', 'status', 'alert', 'dialog', 'alertdialog', 'region']);
 const FIELDS = new Set(['textbox', 'searchbox', 'combobox', 'spinbutton']);
 const CONTEXT = new Set(['row', 'listitem', 'group', 'menu', 'dialog', 'alertdialog', 'form',
   'region', 'tabpanel', 'table', 'grid', 'treegrid', 'article', 'complementary', 'navigation']);
 const STATES = new Set(['disabled', 'readonly', 'checked', 'pressed', 'selected', 'expanded', 'required', 'focused', 'modal']);
 const segmenter = new Intl.Segmenter('zh', { granularity: 'word' });
+const genericTaskWords = new Set(['请', '帮', '我', '的', '了', '然后', '打开', '网页', '页面', '当前', '查看', '找到', '只', '仅',
+  'please', 'the', 'a', 'an', 'of', 'on', 'in', 'and', 'current', 'page', 'open', 'find', 'show']);
 const WATCH_MAX_MS = 30 * 60 * 1000;
 const DISMISS_LABEL = /\b(?:close|dismiss|cancel|not now)\b|关闭|取消|稍后/i;
+const KEY_CODES = Object.freeze({ Enter: 13, Escape: 27 });
 
 function compact(value, max = 120) {
   return typeof value === 'string' ? value.replace(/\s+/g, ' ').trim().slice(0, max) : '';
@@ -60,6 +64,20 @@ function originUrl(value) {
 
 function documentKey(frame) {
   return `${frame.sessionId || 'root'}:${frame.id}:${frame.loaderId || ''}`;
+}
+
+function frameScope(frames, frameId) {
+  if (!frameId) return frames;
+  const byId = new Map(frames.map(frame => [frame.id, frame]));
+  const target = byId.get(frameId);
+  if (!target) throw contextError('frame_unavailable', 'The requested frame is no longer available.');
+  const selected = new Set([frames[0], target]);
+  let parent = byId.get(target.parentId);
+  while (parent && !selected.has(parent)) {
+    selected.add(parent);
+    parent = byId.get(parent.parentId);
+  }
+  return [...selected];
 }
 
 function nodeLocationKey(sessionId, frameId, backendId) {
@@ -195,33 +213,66 @@ function checkboxState(value) {
   return undefined;
 }
 
-function ranked(entries, query, role, frames, criteria = {}) {
-  const needle = searchable(query);
-  const words = [...new Set([...segmenter.segment(query)].filter(({ isWordLike }) => isWordLike)
-    .map(({ segment }) => searchable(segment)).filter(Boolean))];
-  const frameNames = new Map([...frames.values()].map(frame => [frame.id, searchable(frame.name)]));
+function queryIntent(query, taskQuery) {
+  const exclusions = new Set();
+  const excludedLabels = new Set();
+  const keepOut = new Set();
+  const positive = normalized(query).split(/[，,；;。!?！？\n]/u).map(clause => {
+    const negative = /不要|不许|(?:^|\s|也)别(?:再|动|改|点|删|暂停|操作)|\b(?:do not|don't|except|excluding)\b/iu.exec(clause);
+    if (!negative) return clause;
+    const excluded = clause.slice(negative.index);
+    for (const id of recordIds(excluded)) {
+      exclusions.add(id);
+      if (/^(?:不要|别|不许)(?:再)?(?:动|碰|操作)|^(?:except|excluding)\b/iu.test(excluded)) keepOut.add(id);
+    }
+    const label = /^(?:不要|别|不许)(?:再|去)?(?:动|碰|操作)\s*([^，,。；;]{2,64})$/u.exec(excluded)?.[1]?.trim();
+    if (label && !recordIds(label).length) excludedLabels.add(label);
+    return clause.slice(0, negative.index);
+  }).join(' ');
+  const words = [...new Set([...segmenter.segment(positive)].filter(({ isWordLike }) => isWordLike)
+    .map(({ segment }) => searchable(segment)).filter(word => word && (!taskQuery || !genericTaskWords.has(word))))];
+  const positiveIds = recordIds(positive);
+  for (const id of positiveIds) if (!keepOut.has(id)) exclusions.delete(id);
+  const ids = positiveIds.filter(id => !exclusions.has(id));
+  const terms = words.map(word => /^[a-z\d]+$/u.test(word)
+    ? new RegExp(`(?<![a-z0-9])${word}(?![a-z0-9])`, 'u') : word);
+  const literal = positive.trim();
+  return { needle: searchable(positive), literal, terms, ids, exclusions, excludedLabels };
+}
+
+function ranked(entries, query, role, frames, criteria = {}, taskQuery = false) {
+  const { needle, literal, terms, ids, exclusions, excludedLabels } = queryIntent(query, taskQuery);
+  const boundedLiteral = /^[a-z\d_-]+$/u.test(literal);
+  const frameNames = new Map([...frames.values()].map(frame => [frame.id, normalized(frame.name)]));
+  const evidenceText = value => ({ plain: normalized(value), searchable: searchable(value) });
+  const includes = (value, term) => typeof term === 'string' ? value.searchable.includes(term) : term.test(value.plain);
   return entries.map((entry, index) => {
     const { name, context, contextPath, record, description, role: actual, inView, state, value } = entry.data;
     if (role && role !== actual) return null;
     if (criteria.name && labelKey(entry.accessibleName) !== criteria.name) return null;
     if (criteria.context && !entry.namedAncestors.some(label => labelKey(label) === criteria.context)) return null;
-    const title = searchable(name);
-    const nearby = searchable(context);
-    const entity = searchable(record);
-    const outer = (contextPath || []).map(searchable);
-    const frame = frameNames.get(entry.frameId) || '';
-    const detail = searchable(description);
-    const field = searchable(value);
+    const title = evidenceText(name);
+    const nearby = evidenceText(context);
+    const entity = evidenceText(record);
+    const outer = (contextPath || []).map(evidenceText);
+    const frame = evidenceText(frameNames.get(entry.frameId));
+    const detail = evidenceText(description);
+    const field = evidenceText(String(value ?? ''));
+    if ([...excludedLabels].some(label => includesIdentity(entity.plain || nearby.plain, label))) return null;
+    const identities = ids.length || exclusions.size ? recordIds([title.plain, entity.plain || nearby.plain, ...outer.map(label => label.plain)].join(' ')) : [];
+    if (identities.some(id => exclusions.has(id))) return null;
+    const idMatched = ids.some(id => identities.includes(id));
     const sources = new Set();
     if (criteria.context) sources.add('context');
+    if (idMatched) sources.add('record_id');
     let coverage = 0;
     let nameMatches = 0;
-    for (const word of words) {
-      const inName = title.includes(word);
-      const inContext = nearby.includes(word) || entity.includes(word) || outer.some(label => label.includes(word));
-      const inFrame = frame.includes(word);
-      const inDescription = detail.includes(word);
-      const inValue = field.includes(word);
+    for (const term of terms) {
+      const inName = includes(title, term);
+      const inContext = includes(nearby, term) || includes(entity, term) || outer.some(label => includes(label, term));
+      const inFrame = includes(frame, term);
+      const inDescription = includes(detail, term);
+      const inValue = includes(field, term);
       if (!inName && !inContext && !inFrame && !inDescription && !inValue) continue;
       coverage += 1;
       if (inName) { nameMatches += 1; sources.add('name'); }
@@ -230,11 +281,13 @@ function ranked(entries, query, role, frames, criteria = {}) {
       if (inDescription) sources.add('description');
       if (inValue) sources.add('value');
     }
-    const exact = (title + nearby).includes(needle) || (nearby + title).includes(needle);
-    if (!exact && !coverage) return null;
-    const score = (exact ? 18 : 0) + coverage * 12 + nameMatches * 3
+    const exact = boundedLiteral ? title.plain === literal || nearby.plain === literal : Boolean(needle) &&
+      ((title.searchable + nearby.searchable).includes(needle) || (nearby.searchable + title.searchable).includes(needle));
+    if (!exact && !coverage && !idMatched) return null;
+    const score = (exact ? 18 : 0) + (idMatched ? 50 : 0) + coverage * 12 + nameMatches * 3
       + (inView === true ? 2 : 0) + (ACTIONABLE.has(actual) ? 2 : 0) - (state?.disabled ? 20 : 0);
-    return { entry, index, score, sources: [...sources] };
+    const confident = ids.length ? idMatched : exact || coverage >= Math.min(2, Math.max(1, terms.length));
+    return { entry, index, score, confident, sources: [...sources] };
   }).filter(Boolean).sort((left, right) => right.score - left.score || left.index - right.index);
 }
 
@@ -325,7 +378,8 @@ function parseCondition(input) {
     throw contextError('invalid_condition', 'Use visible, hidden, attached or detached as the selector state.');
   }
   const download = condition.download === true ? true : compact(condition.download, 256);
-  return { text, targetText, url, selector, state, download, frameId: condition.frameId,
+  return { text, targetText, targetField: compact(condition.targetField, 100), recordId: compact(condition.recordId, 120),
+    url, selector, state, download, frameId: condition.frameId,
     explicit: Boolean(text || targetText || url || download || selector), timeoutMs: condition.timeoutMs };
 }
 
@@ -339,16 +393,63 @@ function inspectClickTarget(activate = false) {
   const bottom = Math.min(this.ownerDocument.defaultView.innerHeight, rect.bottom);
   if (right <= left || bottom <= top) return false;
   const root = this.getRootNode();
-  const x = Math.floor((left + right) / 2);
-  const y = Math.floor((top + bottom) / 2);
-  const hit = root.elementFromPoint(x, y);
-  if (!hit || (hit !== this && !this.contains(hit))) return activate ? false : { x, y, covered: true };
+  const center = { x: Math.floor((left + right) / 2), y: Math.floor((top + bottom) / 2) };
+  const hits = ({ x, y }) => {
+    const hit = root.elementFromPoint(x, y);
+    return Boolean(hit && (hit === this || this.contains(hit)));
+  };
+  let point = center;
+  if (!hits(center)) {
+    point = Array.from(this.getClientRects()).slice(0, 8).map(fragment => ({
+      x: Math.floor((Math.max(left, fragment.left) + Math.min(right, fragment.right)) / 2),
+      y: Math.floor((Math.max(top, fragment.top) + Math.min(bottom, fragment.bottom)) / 2),
+    })).find(candidate => candidate.x >= left && candidate.x < right && candidate.y >= top && candidate.y < bottom && hits(candidate));
+  }
+  if (!point) return activate ? false : { ...center, covered: true };
   if (activate) {
     const { HTMLElement } = this.ownerDocument.defaultView;
     if (!(this instanceof HTMLElement)) return false;
     HTMLElement.prototype.click.call(this);
   }
-  return { x, y };
+  return point;
+}
+
+function hasKeyFocus(focus) {
+  if (!this.isConnected || this.matches(':disabled,[aria-disabled="true"]') || this.closest('[inert]') || !this.getClientRects().length) return false;
+  if (focus) this.focus({ preventScroll: true });
+  return this.getRootNode().activeElement === this;
+}
+
+function selectNativeOption(option, change) {
+  if (!this.isConnected || !this.matches('select:not([multiple]):not(:disabled)') ||
+      this.closest('[inert]') || this.matches('[aria-disabled="true"]') || !this.getClientRects().length) return null;
+  const matches = Array.from(this.options).filter(candidate =>
+    (option.value !== undefined ? candidate.value === option.value : candidate.label === option.label) &&
+    !candidate.disabled && !candidate.closest('optgroup[disabled]'));
+  if (matches.length !== 1) return null;
+  const selected = matches[0];
+  const previous = this.selectedIndex;
+  if (change && previous !== selected.index) {
+    this.selectedIndex = selected.index;
+    const { Event } = this.ownerDocument.defaultView;
+    this.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+    this.dispatchEvent(new Event('change', { bubbles: true }));
+  }
+  return { value: selected.value, label: selected.label, selected: this.isConnected && this.selectedIndex === selected.index,
+    changed: change && previous !== selected.index };
+}
+
+function controlPanels() {
+  if (!this.isConnected) return [];
+  const ids = this.getAttribute('aria-controls')?.trim().split(/\s+/u).slice(0, 8) || [];
+  const root = this.getRootNode();
+  return ids.map(id => root.getElementById(id)).filter(panel => panel?.getClientRects().length &&
+    !panel.closest('[hidden],[inert],[aria-hidden="true"]') && this.ownerDocument.defaultView.getComputedStyle(panel).visibility === 'visible')
+    .map(panel => ({ id: panel.id, name: panel.getAttribute('aria-label')?.slice(0, 120) }));
+}
+
+function linkDestination() {
+  return this.isConnected && this.matches('a[href]') ? this.href : '';
 }
 
 function prepareField() {
@@ -412,6 +513,8 @@ class BrowserEngine {
     this.signals = new PageSignals(this.contents, (method, params, sessionId) => this.command(method, params, sessionId));
     this.frameSessions = new FrameSessions(this.contents.debugger, (method, params, sessionId) => this.command(method, params, sessionId), this.signals);
     this.actionReceipts = new Map();
+    this.revisionFrames = new Map();
+    this.windowSequence = 0;
   }
 
   enqueue(run) {
@@ -433,10 +536,17 @@ class BrowserEngine {
     return result;
   }
 
-  async capture(measure = false, semanticsOnly = false) {
+  openedWindow(window) {
+    this.latestOpenedWindow = { ...window, sequence: ++this.windowSequence };
+    this.signals.changed();
+  }
+
+  async capture(measure = false, semanticsOnly = false, frameId) {
     const topology = await this.frameSessions.read();
-    const frames = topology.frames.slice(0, 24);
+    const selected = frameScope(topology.frames, frameId);
+    const frames = selected.slice(0, 24);
     const main = frames[0];
+    this.mainFrameId = main.id;
     const key = documentKey(main);
     const routes = [...new Set(frames.map(frame => frame.sessionId))];
     const axStarted = performance.now();
@@ -453,8 +563,8 @@ class BrowserEngine {
       Promise.all(routes.map(sessionId => this.command('Page.getLayoutMetrics', {}, sessionId).catch(() => null))),
     ]);
     const check = await this.frameSessions.read();
-    const activeFrames = new Set(check.frames.map(documentKey));
-    if (activeFrames.size !== topology.frames.length || topology.frames.some(frame => !activeFrames.has(documentKey(frame)))) {
+    const activeFrames = new Set(frameScope(check.frames, frameId).map(documentKey));
+    if (activeFrames.size !== selected.length || selected.some(frame => !activeFrames.has(documentKey(frame)))) {
       throw contextError('page_changed', 'The browser frame topology changed while reading the page.');
     }
     if (this.pageKey !== key) {
@@ -462,6 +572,7 @@ class BrowserEngine {
       this.refs.clear();
       this.cache.clear();
       this.focusedFinds.clear();
+      this.revisionFrames.clear();
       this.currentRevision = null;
     }
 
@@ -488,7 +599,8 @@ class BrowserEngine {
       const snapshotViewport = sessionId ? layout?.layoutViewport : layout?.visualViewport || layout?.layoutViewport;
       for (const item of layoutIndex(layouts[index], snapshotViewport || viewport, sessionId, wantedByFrame)) geometry.set(...item);
     }
-    const framesById = new Map(frames.filter(frame => activeFrames.has(documentKey(frame))).map(frame => [frame.id, frame]));
+    const visibleFrames = frameId ? [...new Set([...frames, ...check.frames.slice(0, 24)])] : frames;
+    const framesById = new Map(visibleFrames.map(frame => [frame.id, frame]));
     const geometryMs = measure ? performance.now() - geometryStarted : undefined;
     const elements = [];
     const records = new Map();
@@ -558,32 +670,51 @@ class BrowserEngine {
       }
       textByFrame.set(frame.id, frameText.join('\n'));
     }
-    for (const nodeKey of this.refs.keys()) if (!activeKeys.has(nodeKey)) this.refs.delete(nodeKey);
+    const framePrefixes = frameId ? frames.map(frame => `${frame.sessionId || 'root'}:${frame.id}:`) : null;
+    for (const nodeKey of this.refs.keys()) {
+      if (!activeKeys.has(nodeKey) && (!framePrefixes || framePrefixes.some(prefix => nodeKey.startsWith(prefix)))) this.refs.delete(nodeKey);
+    }
 
     const url = this.contents.getURL() || main.url;
     const title = this.contents.getTitle();
     const text = bodyText.join('\n');
-    const revision = semanticsOnly ? undefined : digest([this.id, key, url, title, elements.map((element) => element.data)]);
+    const revision = semanticsOnly ? undefined : digest([this.id, key, url, title, frameId, elements.map((element) => element.data)]);
     const effect = semanticsOnly ? undefined : digest([key, url, title, text, elements.map(({ data }) => {
       const { focused, ...state } = data.state || {};
       return [data.ref, data.role, data.name, data.value, data.context, data.contextPath, data.description, state];
     })]);
-    if (!semanticsOnly) this.currentRevision = revision;
+    if (!semanticsOnly) {
+      this.currentRevision = revision;
+      if (frameId) {
+        this.revisionFrames.delete(revision);
+        this.revisionFrames.set(revision, frameId);
+        if (this.revisionFrames.size > 24) this.revisionFrames.delete(this.revisionFrames.keys().next().value);
+      }
+    }
     return { key, frameId: main.id, revision, effect, url, title, elements, records, text, textByFrame, framesById, viewports, viewport: viewports.get(undefined),
       source: 'chromium-standard',
-      truncated: topology.incomplete || check.incomplete || topology.frames.length > frames.length || trees.some(tree => tree.incomplete),
+      scopedFrameId: frameId,
+      truncated: (!frameId && (topology.incomplete || check.incomplete)) || selected.length > frames.length || trees.some(tree => tree.incomplete),
       metrics: measure ? { axReadMs, geometryMs, geometryNodes: geometry.size,
         rawAxBytes: trees.reduce((sum, tree) => sum + (tree.rawBytes || 0), 0),
         axNodes: trees.reduce((sum, tree) => sum + (tree.nodes?.length || 0), 0) } : undefined };
   }
 
-  async readCurrent(measure, semanticsOnly) {
+  async readCurrent(measure, semanticsOnly, frameId) {
     try {
-      return await this.capture(measure, semanticsOnly);
+      return await this.capture(measure, semanticsOnly, frameId);
     } catch (error) {
       if (error.code !== 'page_changed') throw error;
-      return this.capture(measure, semanticsOnly);
+      return this.capture(measure, semanticsOnly, frameId);
     }
+  }
+
+  rememberSnapshot(current, region, frameId, size, elements, search) {
+    const cacheKey = digest([current.key, current.url, current.title, region, frameId, size, elements, search]);
+    this.cache.delete(cacheKey);
+    this.cache.set(cacheKey, { key: current.key, url: current.url, revision: current.revision, region, frameId, size, elements, search });
+    while (this.cache.size > 12) this.cache.delete(this.cache.keys().next().value);
+    return cacheKey;
   }
 
   snapshot(current, { limit, since, scope, frameId } = {}) {
@@ -592,15 +723,12 @@ class BrowserEngine {
     const selected = forScope(current, region, frameId);
 
     const elements = selected.slice(0, size).map((entry) => entry.data);
-    const cacheKey = digest([current.key, current.url, current.title, region, frameId, size, elements]);
     const previous = this.cache.get(since) || [...this.cache.values()].find((item) => item.revision === since
       && item.region === region && item.frameId === frameId && item.size === size);
     let comparable = previous && previous.key === current.key && previous.url === current.url && previous.region === region
-      && previous.frameId === frameId && previous.size === size;
+      && previous.frameId === frameId && (previous.size === size || previous.search);
     const currentRefs = new Set(elements.map((element) => element.ref));
-    const record = { key: current.key, url: current.url, revision: current.revision, region, frameId, size, elements };
-    this.cache.set(cacheKey, record);
-    while (this.cache.size > 12) this.cache.delete(this.cache.keys().next().value);
+    const cacheKey = this.rememberSnapshot(current, region, frameId, size, elements);
     let changed = elements;
     let removed = [];
     if (comparable) {
@@ -624,28 +752,29 @@ class BrowserEngine {
     void this.signals.start();
     const start = performance.now();
     return this.enqueue(async () => {
-      const current = await this.readCurrent(options.metrics === true);
+      const current = await this.readCurrent(options.metrics === true, false, options.frameId);
       const snapshot = { ...this.snapshot(current, options), elapsedMs: Math.round(performance.now() - start) };
       if (current.metrics) snapshot.metrics = { ...current.metrics, payloadBytes: Buffer.byteLength(JSON.stringify(snapshot)) };
       return snapshot;
     });
   }
 
-  async readFocusedFind(query, role, count, criteria, scope = 'all') {
-    const version = this.signals.version;
-    const current = await this.readCurrent(false, true);
+  async readFocusedFind(query, role, count, criteria, scope = 'all', frameId) {
+    const version = this.signals.versionFor(frameId);
+    const current = await this.readCurrent(false, true, frameId);
     if (!canFocus(current)) return null;
-    const preliminary = ranked(current.elements, query, role, current.framesById, criteria);
+    const preliminary = ranked(forScope(current, 'all', frameId), query, role, current.framesById, criteria);
+    if (preliminary.some(({ entry }) => entry.frameId !== current.frameId)) return null;
     if (!await measureFocusedCandidates(preliminary, current.viewport, (method, params) => this.command(method, params))) return null;
     await this.checkTargetDocument({ document: current.key });
-    if (version !== this.signals.version || this.contents.getURL() !== current.url) return null;
-    const candidates = ranked(forScope(current, scope), query, role, current.framesById, criteria);
+    if (version !== this.signals.versionFor(frameId) || this.contents.getURL() !== current.url) return null;
+    const candidates = ranked(forScope(current, scope, frameId), query, role, current.framesById, criteria);
     if (!candidates.length) return null;
     const refs = candidates.slice(0, count).map(({ entry }) => entry.data.ref);
     const signature = focusSignature(current, candidates);
-    const revision = `focus_${digest([this.id, signature, query, role, criteria, scope, refs])}`;
+    const revision = `focus_${digest([this.id, signature, query, role, criteria, scope, frameId, refs])}`;
     this.focusedFinds.delete(revision);
-    this.focusedFinds.set(revision, { query, role, count, criteria, scope, refs, signature });
+    this.focusedFinds.set(revision, { query, role, count, criteria, scope, frameId, refs, signature });
     while (this.focusedFinds.size > 16) this.focusedFinds.delete(this.focusedFinds.keys().next().value);
     return { current, candidates, revision };
   }
@@ -653,22 +782,24 @@ class BrowserEngine {
   validatesFocusedFind(revision, ref, current) {
     const evidence = this.focusedFinds.get(revision);
     if (!evidence?.refs.includes(ref) || !canFocus(current)) return false;
-    const candidates = ranked(forScope(current, evidence.scope), evidence.query, evidence.role, current.framesById, evidence.criteria);
+    const candidates = ranked(forScope(current, evidence.scope, evidence.frameId), evidence.query, evidence.role, current.framesById, evidence.criteria);
     return evidence.signature === focusSignature(current, candidates);
   }
 
   async focusedActionView(revision, ref) {
     const evidence = this.focusedFinds.get(revision);
     if (!evidence?.refs.includes(ref)) return null;
-    const observed = await this.readFocusedFind(evidence.query, evidence.role, evidence.count, evidence.criteria, evidence.scope).catch(() => null);
+    const observed = await this.readFocusedFind(evidence.query, evidence.role, evidence.count, evidence.criteria, evidence.scope, evidence.frameId).catch(() => null);
     return observed?.revision === revision ? { ...observed.current, revision } : null;
   }
 
-  async find({ query, scope = 'all', role, limit, frameId, focused = false, exact = false, context } = {}, emptyOverviewLimit) {
+  async find({ query, scope = 'all', role, limit, frameId, focused = false, exact = false, context, task = false } = {}, emptyOverviewLimit) {
     void this.signals.start();
-    const phrase = compact(query, 160);
+    const overviewLimit = emptyOverviewLimit ?? (task ? 20 : undefined);
+    const taskQuery = overviewLimit !== undefined;
+    const phrase = compact(query, taskQuery ? 1200 : 160);
     if (!searchable(phrase)) {
-      if (emptyOverviewLimit !== undefined) return this.observe({ scope, frameId, limit: emptyOverviewLimit });
+      if (taskQuery) return this.observe({ scope, frameId, limit: overviewLimit });
       throw contextError('invalid_query', 'A visible text query is required.');
     }
     return this.enqueue(async () => {
@@ -676,24 +807,52 @@ class BrowserEngine {
       const filterRole = compact(role).toLowerCase();
       const count = boundedNumber(limit, 7, 1, 30);
       const criteria = { name: exact === true ? labelKey(phrase) : undefined, context: labelKey(context) };
-      const projected = focused === true && ['all', 'visible'].includes(scope) && !frameId &&
+      const intent = taskQuery ? queryIntent(phrase, true) : undefined;
+      const exclusions = { ...(intent?.exclusions.size ? { excludedRecordIds: [...intent.exclusions] } : {}),
+        ...(intent?.excludedLabels.size ? { excludedRecordLabels: [...intent.excludedLabels] } : {}) };
+      const projected = focused === true && !taskQuery && ['all', 'visible'].includes(scope) && (!frameId || frameId === this.mainFrameId) &&
         (!filterRole || ['button', 'link'].includes(filterRole))
-        ? await this.readFocusedFind(phrase, filterRole, count, criteria, scope).catch(() => null) : null;
-      const current = projected?.current || await this.readCurrent();
-      const candidates = projected?.candidates || ranked(forScope(current, scope, frameId), phrase, filterRole, current.framesById, criteria);
-      if (!candidates.length && emptyOverviewLimit !== undefined) {
-        const snapshot = this.snapshot(current, { scope, frameId, limit: emptyOverviewLimit });
-        return { ...snapshot, elapsedMs: Math.round(performance.now() - started) };
+        ? await this.readFocusedFind(phrase, filterRole, count, criteria, scope, frameId).catch(() => null) : null;
+      const current = projected?.current || await this.readCurrent(false, false, frameId);
+      const scopedEntries = forScope(current, scope, frameId);
+      const candidates = projected?.candidates || ranked(scopedEntries, phrase, filterRole, current.framesById, criteria, taskQuery);
+      if (taskQuery && !candidates[0]?.confident) {
+        const snapshot = this.snapshot(current, { scope, frameId, limit: overviewLimit });
+        return { ...snapshot, ...exclusions, elapsedMs: Math.round(performance.now() - started) };
       }
       const ambiguous = candidates.length > 1 && candidates[0].score === candidates[1].score;
-      return {
-        url: current.url, title: current.title, revision: projected?.revision || current.revision, mode: 'full', source: current.source,
-        visualSpace: current.visualSpace,
-        elements: candidates.slice(0, count).map(({ entry, sources }) => {
+      const candidatesToRead = candidates.slice(0, count);
+      const liveRows = new Map();
+      if (taskQuery) {
+        for (const { entry } of candidatesToRead) {
           const row = entry.record;
-          const fields = row?.fields.filter(field => normalized(field) !== normalized(row.label)).slice(0, 4).map(field => compact(field, 72));
-          return { ...entry.data, ...(fields?.length ? { recordFields: fields } : {}), matchedOn: sources };
-        }),
+          if (row?.label && !liveRows.has(row.key) && liveRows.size < 4) liveRows.set(row.key, this.readBoundRow(entry));
+        }
+      }
+      const elements = await Promise.all(candidatesToRead.map(async ({ entry, sources }) => {
+        const row = entry.record;
+        const live = row && await liveRows.get(row.key);
+        const fields = row?.fields.filter(field => normalized(field) !== normalized(row.label)).slice(0, 4).map(field => compact(field, 72));
+        const identity = live && normalized(live.label) === normalized(row.label) ? live : undefined;
+        const implicitStatus = identity && !identity.namedFields?.length ? stateField(identity) : undefined;
+        return { ...entry.data, ...(fields?.length ? { recordFields: fields } : {}), matchedOn: sources,
+          ...(identity?.namedFields?.length ? { fields: identity.namedFields.slice(0, 8) } : {}),
+          ...(implicitStatus ? { rowStatus: { field: '状态', value: implicitStatus.value } } : {}),
+          ...(rowId(identity) ? { recordId: rowId(identity) } : {}), ...(identity?.table ? { table: identity.table } : {}) };
+      }));
+      if (taskQuery) {
+        const refs = new Set(elements.map(element => element.ref));
+        const support = scopedEntries.filter(({ data }) => !refs.has(data.ref) &&
+          (['heading', 'alert', 'status', 'searchbox'].includes(data.role) || (data.role === 'tab' && data.state?.selected === true)));
+        elements.push(...support.slice(0, 5).map(entry => entry.data));
+      }
+      const revision = projected?.revision || current.revision;
+      const search = { query: phrase, scope, role, limit, frameId, exact, context, focused: Boolean(projected), overviewLimit };
+      const cacheKey = this.rememberSnapshot({ ...current, revision }, scope, frameId, elements.length, elements, search);
+      return {
+        url: current.url, title: current.title, revision, cacheKey, mode: 'full', source: current.source,
+        visualSpace: current.visualSpace, ...exclusions,
+        elements,
         matching: candidates.length, truncated: current.truncated || candidates.length > count,
         ...(ambiguous ? { ambiguous: true } : {}),
         ...(projected ? { focused: true } : {}),
@@ -756,11 +915,14 @@ class BrowserEngine {
     do {
       signal?.throwIfAborted();
       const version = this.signals.version;
-      snapshot = await this.enqueue(async () => this.snapshot(await this.readCurrent(), options));
+      snapshot = baseline.search ? await this.find(baseline.search, baseline.search.overviewLimit) :
+        await this.enqueue(async () => this.snapshot(await this.readCurrent(false, false, options.frameId), options));
       if (snapshot.cacheKey !== since || performance.now() >= deadline) break;
       await this.pauseObservation(version, deadline, watch, signal);
     } while (performance.now() <= deadline);
-    return { ok: true, verified: snapshot.cacheKey !== since, snapshot, elapsedMs: Math.round(performance.now() - started) };
+    const verified = snapshot.cacheKey !== since;
+    if (!verified && baseline.search) snapshot = { ...snapshot, mode: 'unchanged', elements: [], removed: [] };
+    return { ok: true, verified, snapshot, elapsedMs: Math.round(performance.now() - started) };
   }
 
   pauseObservation(version, deadline, watch, signal) {
@@ -800,24 +962,23 @@ class BrowserEngine {
         const snapshot = await this.observe({ limit, scope, since, frameId });
         return { ok: true, verified: matched, snapshot, elapsedMs: Math.round(performance.now() - started) };
       }
-      let current, matched = false;
+      let matched = false;
       do {
         signal?.throwIfAborted();
         const version = this.signals.version;
-        ({ current, matched } = await this.enqueue(async () => {
-          const page = await this.readCurrent();
+        matched = await this.enqueue(async () => {
+          const page = await this.readCurrent(false, true, condition.frameId);
           const route = condition.frameId ? page.framesById.get(condition.frameId) : null;
           const text = condition.frameId ? page.textByFrame.get(condition.frameId) || '' : page.text;
-          const seen = (!condition.frameId || Boolean(route)) && downloads.matched &&
+          return (!condition.frameId || Boolean(route)) && downloads.matched &&
             (!condition.url || (route?.url || page.url).includes(condition.url)) &&
             (!condition.text || text.toLowerCase().includes(condition.text)) && await this.selectorMatches(page, condition);
-          return { current: page, matched: seen };
-        }));
+        });
         if (matched || performance.now() >= deadline) break;
         await this.pauseObservation(version, deadline, watch, signal);
       } while (performance.now() <= deadline);
       return { ok: true, verified: matched, ...(downloads.current ? { download: downloads.current } : {}),
-        snapshot: this.snapshot(current, { limit, scope, since, frameId }), elapsedMs: Math.round(performance.now() - started) };
+        snapshot: await this.observe({ limit, scope, since, frameId }), elapsedMs: Math.round(performance.now() - started) };
     } finally { downloads.close(); }
   }
 
@@ -902,7 +1063,7 @@ class BrowserEngine {
       return result.result?.value;
     };
     try {
-      return await run(call);
+      return await run(call, objectId);
     } finally {
       await this.command('Runtime.releaseObject', { objectId }, sessionId).catch(() => {});
     }
@@ -996,8 +1157,8 @@ class BrowserEngine {
     await this.checkTargetDocument(target);
   }
 
-  async click(target, nativeInput, priorChecked, liveIdentity) {
-    return this.withNode(target, async (call) => {
+  async click(target, nativeInput, priorChecked, liveCheck, hover = false) {
+    return this.withNode(target, async (call, objectId) => {
       const { sessionId } = target;
       await this.command('DOM.scrollIntoViewIfNeeded', { backendNodeId: target.backendId }, sessionId);
       const point = await call(inspectClickTarget);
@@ -1026,31 +1187,68 @@ class BrowserEngine {
         const { object } = await this.command('DOM.resolveNode', { backendNodeId: hit.backendNodeId }, sessionId);
         if (!object?.objectId) throw contextError('not_actionable', 'The click target could not be confirmed.');
         try {
-          const expected = await this.command('DOM.resolveNode', { backendNodeId: target.backendId }, sessionId);
-          if (!expected.object?.objectId) throw contextError('stale_ref', 'The referenced element is no longer attached.');
-          try {
-            const checked = await this.command('Runtime.callFunctionOn', {
-              objectId: expected.object.objectId,
-              functionDeclaration: 'function (hit) { return this.isConnected && this.contains(hit); }',
-              arguments: [{ objectId: object.objectId }], returnByValue: true,
-            }, sessionId);
-            if (checked.result?.value !== true) throw coveringElement(hit, sessionId, 'Another element covers the control.');
-          } finally {
-            await this.command('Runtime.releaseObject', { objectId: expected.object.objectId }, sessionId).catch(() => {});
-          }
+          const checked = await this.command('Runtime.callFunctionOn', {
+            objectId, functionDeclaration: 'function (hit) { return this.isConnected && this.contains(hit); }',
+            arguments: [{ objectId: object.objectId }], returnByValue: true,
+          }, sessionId);
+          if (checked.result?.value !== true) throw coveringElement(hit, sessionId, 'Another element covers the control.');
         } finally {
           await this.command('Runtime.releaseObject', { objectId: object.objectId }, sessionId).catch(() => {});
         }
       }
       if (priorChecked === undefined) await this.checkTargetDocument(target);
       else await this.confirmCheckbox(target, priorChecked);
-      if (liveIdentity) {
+      if (liveCheck) {
         const row = await call(readLiveRow);
-        if (normalized(row?.label) !== liveIdentity) throw contextError('stale_ref', 'The row now belongs to another record. Read it before clicking.');
+        if (rowIdentity(row) !== liveCheck.identity) throw contextError('stale_ref', 'The row now belongs to another record. Read it before clicking.');
+        if (liveCheck.expected) {
+          const current = stateField(row, liveCheck.field);
+          if (!current || normalized(current.value) !== normalized(liveCheck.previous)) {
+            if (current && normalized(current.value) === normalized(liveCheck.expected)) return { alreadySatisfied: true, row, text: current.value };
+            throw contextError('state_changed', 'The target field changed before the click. Read its current value.');
+          }
+        }
+      }
+      if (hover) {
+        await this.command('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y }, sessionId);
+        return true;
       }
       await this.command('Input.dispatchMouseEvent', { type: 'mousePressed', x, y, button: 'left', buttons: 1, clickCount: 1 }, sessionId);
       await this.command('Input.dispatchMouseEvent', { type: 'mouseReleased', x, y, button: 'left', buttons: 0, clickCount: 1 }, sessionId);
       return false;
+    });
+  }
+
+  async press(target, key) {
+    const code = KEY_CODES[key];
+    const input = { key, code: key, windowsVirtualKeyCode: code, nativeVirtualKeyCode: code };
+    const send = async sessionId => {
+      await this.command('Input.dispatchKeyEvent', { ...input, type: 'keyDown', ...(key === 'Enter' ? { text: '\r' } : {}) }, sessionId);
+      await this.command('Input.dispatchKeyEvent', { ...input, type: 'keyUp' }, sessionId);
+    };
+    if (target.backendId === undefined) {
+      await this.checkTargetDocument(target);
+      await send(target.sessionId);
+      return true;
+    }
+    return this.withNode(target, async call => {
+      if (!await call(hasKeyFocus, [true])) throw contextError('not_actionable', 'Keyboard focus could not be placed on the intended control.');
+      await this.checkTargetDocument(target);
+      if (!await call(hasKeyFocus, [false])) throw contextError('not_actionable', 'Keyboard focus moved before the key was sent.');
+      await send(target.sessionId);
+      return true;
+    });
+  }
+
+  async selectOption(target, option) {
+    return this.withNode(target, async call => {
+      const selected = await call(selectNativeOption, [option, false]);
+      if (!selected) throw contextError('not_actionable', 'Select one explicit enabled option in a native single-select control.');
+      await this.checkTargetDocument(target);
+      if (selected.selected) return selected;
+      const changed = await call(selectNativeOption, [option, true]);
+      if (!changed) throw contextError('not_actionable', 'The selected option changed before it could be applied.');
+      return changed;
     });
   }
 
@@ -1061,47 +1259,50 @@ class BrowserEngine {
     return typeof result?.label === 'string' && Array.isArray(result.fields) ? result : null;
   }
 
-  async checkActionOutcome(operationId, timeoutMs, expectedText) {
+  async checkActionOutcome(operationId, timeoutMs, expectedText, expectedField) {
     return this.enqueue(async () => {
       const check = this.actionReceipts.get(operationId)?.check;
       if (!check) return { verified: false };
       const { target, identity } = check;
       const expected = expectedText === undefined ? check.expected : expectedText;
+      const field = check.field || expectedField;
       const deadline = performance.now() + boundedNumber(timeoutMs, 0, 0, 1000);
       while (this.contents.getURL() === check.url) {
-        const version = this.signals.version;
+        const wakeVersion = this.signals.version;
+        const version = this.signals.versionFor(target.frameId);
         const row = await this.readBoundRow(target);
-        if (!row || normalized(row.label) !== identity) break;
+        if (!row || rowIdentity(row) !== identity) break;
         const after = row.fields.slice(0, 8);
-        const matched = !row.hasDialog && exactRowState(row, expected);
+        const matched = !row.hasDialog && exactRowState(row, expected, field);
         if (matched) {
           const current = await this.checkTargetDocument(target).then(() => true, () => false);
           if (!current || this.contents.getURL() !== check.url) break;
-          if (version === this.signals.version) return { verified: true, record: row.label, after,
-            evidence: { record: row.label, source: 'target_row', text: matched } };
+          if (version === this.signals.versionFor(target.frameId)) return { verified: true, record: row.label, after,
+            evidence: { record: row.label, source: 'target_row', text: matched, ...(field ? { field } : {}) } };
         }
         const remaining = deadline - performance.now();
         if (!expected || row.hasDialog || remaining <= 0) return { verified: false, record: row.label, after };
-        await this.signals.wait(version, Math.min(160, remaining));
+        await this.signals.wait(wakeVersion, Math.min(160, remaining));
       }
       return { verified: false };
     });
   }
 
-  async waitForBoundRow(target, original, expected, url, deadline) {
-    const identity = normalized(original.label);
+  async waitForBoundRow(target, original, expected, field, url, deadline) {
+    const identity = rowIdentity(original);
     do {
-      const version = this.signals.version;
+      const wakeVersion = this.signals.version;
+      const version = this.signals.versionFor(target.frameId);
       const row = await this.readBoundRow(target);
-      if (!row || row.hasDialog || normalized(row.label) !== identity || this.contents.getURL() !== url) return null;
-      const matched = exactRowState(row, expected);
+      if (!row || row.hasDialog || rowIdentity(row) !== identity || this.contents.getURL() !== url) return null;
+      const matched = exactRowState(row, expected, field);
       if (matched) {
-        const scene = await this.frameSessions.read();
-        if (scene.incomplete || scene.frames.length !== 1 || documentKey(scene.frames[0]) !== target.document) return null;
-        if (version === this.signals.version) return { row, matched };
+        const current = await this.checkTargetDocument(target).then(() => true, () => false);
+        if (!current || this.contents.getURL() !== url) return null;
+        if (version === this.signals.versionFor(target.frameId)) return { row, matched };
       }
       if (performance.now() >= deadline) return null;
-      await this.signals.wait(version, Math.min(250, deadline - performance.now()));
+      await this.signals.wait(wakeVersion, Math.min(250, deadline - performance.now()));
     } while (performance.now() <= deadline);
     return null;
   }
@@ -1177,7 +1378,7 @@ class BrowserEngine {
       }
       const fingerprint = digest([options.type, options.ref, options.url, options.text, options.revision, options.direction,
         options.amount, options.frameId, options.waitFor, options.scope, options.limit, options.since, options.fullAfter,
-        options.receiptOnly === true, options.match, options.checked]);
+        options.receiptOnly === true, options.match, options.checked, options.key, options.option]);
       const existing = this.actionReceipts.get(operationId);
       if (existing) {
         if (existing.fingerprint !== fingerprint) return { ok: false, verified: false, code: 'operation_id_conflict',
@@ -1200,9 +1401,9 @@ class BrowserEngine {
   async runAction(options) {
     const start = performance.now();
     return this.enqueue(async () => {
-      const { type, ref, text, url, revision, waitFor, direction, amount, match, checked, operationId } = options;
+      const { type, ref, text, url, revision, waitFor, direction, amount, match, checked, operationId, key, option } = options;
       const settingCheckbox = type === 'setChecked';
-      const selectsTarget = settingCheckbox || type === 'click' || type === 'fill';
+      const selectsTarget = settingCheckbox || ['click', 'fill', 'hover', 'selectOption'].includes(type) || (type === 'press' && Boolean(ref));
       let attempted = false;
       let dispatched = false;
       let downloads;
@@ -1216,27 +1417,51 @@ class BrowserEngine {
       let priorChecked;
       let rowBefore;
       let rowAfter;
+      let liveBefore;
+      let boundField;
       let textEvidence;
       let focusedBefore = false;
+      let openedAfter;
+      let expectedTabUrl;
+      let openedDetail;
+      let selection;
+      const windowOpened = () => openedAfter !== undefined && this.latestOpenedWindow?.sequence > openedAfter ? this.latestOpenedWindow : undefined;
+      const verifiedTab = () => Boolean(expectedTabUrl && windowOpened()?.url === expectedTabUrl);
       const finish = (result) => {
+        const opened = windowOpened();
         const state = result.state || (result.blocker?.kind === 'dialog' ? 'awaiting_confirmation'
           : result.verified ? 'confirmed' : result.dialogClosed ? 'dialog_closed'
             : dispatched || result.code === 'outcome_unknown' ? 'unknown' : 'blocked');
         const outcome = { state, dispatched,
           ...(target?.record ? { record: target.record.label, before: rowBefore || recordFields(target.record),
             ...(rowAfter ? { after: rowAfter } : {}) } : {}),
+          ...(rowId(liveBefore) ? { recordId: rowId(liveBefore) } : {}), ...(boundField ? { field: boundField } : {}),
           ...(textEvidence && result.verified ? { evidence: textEvidence } : {}),
           ...(focusedBefore ? { scopedPreflight: true } : {}) };
-        return { ...result, outcome, type, elapsedMs: Math.round(performance.now() - start) };
+        return { ...result, outcome, type,
+          ...(opened ? { openedWindowId: opened.id, openedWindowUrl: opened.url } : {}),
+          ...(openedDetail ? { openedDetail } : {}), ...(selection ? { selection } : {}),
+          elapsedMs: Math.round(performance.now() - start) };
       };
       try {
-        if (!selectsTarget && !['navigate', 'back', 'reload', 'scroll'].includes(type)) {
-          throw contextError('invalid_action', 'Use click, setChecked, fill, navigate, back, reload, or scroll.');
+        if (!selectsTarget && !['navigate', 'back', 'reload', 'scroll', 'press'].includes(type)) {
+          throw contextError('invalid_action', 'Use click, setChecked, fill, selectOption, hover, press, navigate, back, reload, or scroll.');
+        }
+        if (type === 'press' && (!Object.hasOwn(KEY_CODES, key) || (key === 'Enter' && !ref))) {
+          throw contextError('invalid_target', 'Use Enter with a current control ref, or Escape with an optional ref.');
+        }
+        if (type === 'selectOption' && (!option || Array.isArray(option) ||
+            ((typeof option.value === 'string') === (typeof option.label === 'string')) ||
+            String(option.value ?? option.label).length > 240)) {
+          throw contextError('invalid_target', 'Supply exactly one native option value or label.');
         }
         const condition = parseCondition(waitFor);
         const { explicit } = condition;
         if (condition.targetText && (type !== 'click' || condition.text || condition.url || condition.selector || condition.download)) {
           throw contextError('invalid_condition', 'Use targetText as the sole outcome for a click in a business row.');
+        }
+        if ((condition.targetField || condition.recordId) && !condition.targetText) {
+          throw contextError('invalid_condition', 'targetField and recordId require an exact targetText outcome.');
         }
         if (settingCheckbox && (!match || typeof checked !== 'boolean' || waitFor !== undefined)) {
           throw contextError('invalid_target', 'Setting a checkbox requires one exact checkbox and a boolean checked state.');
@@ -1263,13 +1488,13 @@ class BrowserEngine {
           if (condition.targetText) {
             const record = page.records.get(target.record.key);
             if (!record || normalized(record.label) !== normalized(target.record.label)) return false;
-            const version = this.signals.version;
+            const version = this.signals.versionFor(target.frameId);
             const row = liveRow || await this.readBoundRow(target);
-            const matched = row && normalized(row.label) === normalized(record.label) && exactRowState(row, condition.targetText);
-            textEvidence = matched ? { record: row.label, source: 'target_row', text: matched } : undefined;
+            const matched = row && rowIdentity(row) === rowIdentity(liveBefore) && exactRowState(row, condition.targetText, boundField);
+            textEvidence = matched ? { record: row.label, source: 'target_row', text: matched, ...(boundField ? { field: boundField } : {}) } : undefined;
             if (!textEvidence) return false;
             await this.checkTargetDocument(target);
-            if (version !== this.signals.version || this.contents.getURL() !== page.url) return false;
+            if (version !== this.signals.versionFor(target.frameId) || this.contents.getURL() !== page.url) return false;
           } else if (target?.record && condition.text) {
             textEvidence = rowTextEvidence(page, target, condition.text);
             if (!textEvidence) return false;
@@ -1286,13 +1511,14 @@ class BrowserEngine {
           before = await this.focusedActionView(revision, ref);
           focusedBefore = Boolean(before);
         }
-        before ||= await this.readCurrent();
+        const observedFrame = this.revisionFrames.get(revision || last) || this.focusedFinds.get(revision)?.frameId;
+        before ||= await this.readCurrent(false, false, observedFrame ?? (revision ? undefined : match?.frameId));
         const expectedRevision = match ? revision ?? before.revision : revision ?? last;
         if (selectsTarget && expectedRevision !== before.revision &&
             !(type === 'click' && this.validatesFocusedFind(revision, ref, before))) {
           return finish({ ok: false, verified: false, code: 'stale_ref', error: 'The page changed. Read the new snapshot before acting.', snapshot: this.snapshot(before) });
         }
-        snapshotOptions = { scope: options.scope, limit: options.limit, frameId: options.frameId };
+        snapshotOptions = { scope: options.scope, limit: options.limit, frameId: options.frameId || before.scopedFrameId };
         baseline = this.snapshot(before, snapshotOptions);
         if (selectsTarget) {
           if (match) {
@@ -1334,7 +1560,6 @@ class BrowserEngine {
             }
           }
         }
-        let liveBefore;
         if (type === 'click' && target?.record?.label) {
           liveBefore = await this.readBoundRow(target);
           if (liveBefore && normalized(liveBefore.label) !== normalized(target.record.label)) {
@@ -1343,6 +1568,26 @@ class BrowserEngine {
           if (liveBefore) rowBefore = liveBefore.fields.slice(0, 8);
         }
         if (condition.targetText && !liveBefore) throw contextError('invalid_target', 'The target row needs a readable visible state.');
+        if (target?.record && Array.isArray(options.excludedRecordIds) && options.excludedRecordIds.includes(normalized(rowId(liveBefore || target.record)))) {
+          throw contextError('excluded_record', 'The user excluded this record.');
+        }
+        if (target?.record && Array.isArray(options.excludedRecordLabels) &&
+            options.excludedRecordLabels.some(label => includesIdentity(target.record.label, label))) {
+          throw contextError('excluded_record', 'The user excluded this record.');
+        }
+        if (condition.targetText) {
+          if (condition.recordId && normalized(rowId(liveBefore)) !== normalized(condition.recordId)) {
+            throw contextError('invalid_target', 'The supplied record ID does not belong to the target row.');
+          }
+          const field = stateField(liveBefore, condition.targetField);
+          if (!field) {
+            const names = (liveBefore.namedFields || []).map(item => item.name).slice(0, 12);
+            if (!names.length && stateField(liveBefore)) names.push('状态');
+            throw contextError('ambiguous_field', names.length ? `Use one exact targetField from this row: ${names.join(', ')}.` :
+              'No unique state field is readable in this row. Inspect its structure before clicking.');
+          }
+          boundField = field.name || condition.targetField;
+        }
         const alreadyMatched = explicit && await matches(before, liveBefore);
         if (condition.targetText && alreadyMatched) {
           return finish({ ok: true, verified: true, state: 'already_satisfied', changed: false,
@@ -1353,24 +1598,51 @@ class BrowserEngine {
           error: 'The expected condition is already present. Inspect the state before clicking.', target: resolvedMatch });
         const storedAction = operationId && this.actionReceipts.get(operationId);
         if (storedAction && liveBefore) {
-          storedAction.check = { target, identity: normalized(liveBefore.label),
+          storedAction.check = { target, identity: rowIdentity(liveBefore), field: boundField || (condition.targetText ? '状态' : undefined),
             expected: condition.targetText || condition.text, url: before.url };
         }
         const closingDialog = type === 'click' && DISMISS_LABEL.test(target?.data.name || '')
           ? before.elements.find(entry => isVisibleDialog(entry) &&
-            entry.document === target.document && target.ancestors.includes(entry.backendId)) : undefined;
+            entry.document === target.document && target.ancestors.includes(entry.backendId)) :
+          type === 'press' && key === 'Escape' ? before.elements.find(entry => isVisibleDialog(entry) &&
+            (!target || (entry.document === target.document && (entry.backendId === target.backendId || target.ancestors.includes(entry.backendId))))) : undefined;
+        const detailAction = type === 'click' && !explicit && target?.record?.label &&
+          /查看|详情|展开|打开|编辑|\b(?:details?|view|expand|open|edit)\b/i.test(target.data.name);
+        const openPanels = detailAction ? await this.withNode(target, call => call(controlPanels)) : null;
+        const panelIds = new Set(Array.isArray(openPanels) ? openPanels.map(panel => panel.id) : []);
+        if (type === 'click' && !explicit && target?.data.role === 'link') {
+          expectedTabUrl = await this.withNode(target, call => call(linkDestination));
+        }
         downloads.attach();
-        releaseSurface = selectsTarget || type === 'scroll' ? this.nativeSurface?.() : null;
+        releaseSurface = selectsTarget || type === 'scroll' || type === 'press' ? this.nativeSurface?.() : null;
         const nativeInput = Boolean(releaseSurface) || (this.presented !== false && this.view.getVisible?.() !== false);
-        if (selectsTarget && !nativeInput) {
+        if ((selectsTarget || type === 'press') && !nativeInput) {
           throw contextError('input_surface_unavailable', 'The trusted input surface is unavailable.');
         }
         let initialScroll, scrollFrame;
         let verified = false;
-        if (target) {
+        if (type === 'click' || type === 'press') openedAfter = this.windowSequence;
+        if (type === 'press') {
+          const frame = before.framesById.get(options.frameId || before.frameId);
+          if (!target && !frame) throw contextError('frame_unavailable', 'The requested keyboard frame is no longer available.');
           attempted = true;
+          verified = await this.press(target || { document: documentKey(frame), sessionId: frame.sessionId }, key);
+        } else if (type === 'selectOption') {
+          attempted = true;
+          selection = await this.selectOption(target, option);
+          verified = selection.selected;
+        } else if (target) {
+          attempted = true;
+          const liveCheck = liveBefore && { identity: rowIdentity(liveBefore), expected: condition.targetText,
+            field: boundField, previous: stateField(liveBefore, boundField)?.value };
           verified = type === 'fill' ? await this.fill(target, text, nativeInput)
-            : await this.click(target, nativeInput, priorChecked, liveBefore && normalized(liveBefore.label));
+            : await this.click(target, nativeInput, priorChecked, liveCheck, type === 'hover');
+          if (verified?.alreadySatisfied) {
+            rowAfter = recordFields(verified.row);
+            textEvidence = { record: verified.row.label, source: 'target_row', text: verified.text, ...(boundField ? { field: boundField } : {}) };
+            return finish({ ok: true, verified: true, state: 'already_satisfied', changed: false,
+              feedback: 'The target field reached the requested state before input.', snapshot: baseline });
+          }
         } else if (type === 'navigate') {
           const destination = originUrl(url);
           attempted = true;
@@ -1408,7 +1680,7 @@ class BrowserEngine {
           }
         }
 
-        dispatched = true;
+        dispatched = type !== 'selectOption' || selection.changed;
         const deadline = performance.now() + timeout;
         const downloadOnly = Boolean(condition.download && !condition.text && !condition.url && !condition.selector);
         if (downloadOnly) await downloads.wait(timeout);
@@ -1417,11 +1689,11 @@ class BrowserEngine {
             ...(resolvedMatch ? { target: resolvedMatch } : {}),
             page: { title: this.contents.getTitle(), url: this.contents.getURL() } });
         }
-        if (!options.fullAfter && condition.targetText && before.framesById.size === 1 && !liveBefore.hasDialog) {
-          const local = await this.waitForBoundRow(target, liveBefore, condition.targetText, before.url, deadline);
+        if (!options.fullAfter && condition.targetText && !liveBefore.hasDialog) {
+          const local = await this.waitForBoundRow(target, liveBefore, condition.targetText, boundField, before.url, deadline);
           if (local) {
             rowAfter = local.row.fields.slice(0, 8);
-            textEvidence = { record: liveBefore.label, source: 'target_row', text: local.matched };
+            textEvidence = { record: liveBefore.label, source: 'target_row', text: local.matched, ...(boundField ? { field: boundField } : {}) };
             return finish({ ok: true, verified: true, changed: true,
               target: { ref, name: target.data.name, record: liveBefore.label, frameId: target.frameId },
               feedback: 'The requested state was verified in the same target row.',
@@ -1429,7 +1701,7 @@ class BrowserEngine {
           }
         }
         let version = this.signals.version;
-        let after = await this.readCurrent();
+        let after = await this.readCurrent(false, false, before.scopedFrameId);
         const newDocument = () => after.key !== before.key || after.url !== before.url;
         const scrolled = async () => {
           const route = after.framesById.get(scrollFrame.id);
@@ -1438,7 +1710,33 @@ class BrowserEngine {
             : after.viewports.get(route.sessionId);
           return Boolean(state && (state.pageX !== initialScroll.pageX || state.pageY !== initialScroll.pageY));
         };
-        const changed = () => type === 'scroll' ? scrolled() : !target?.record && after.effect !== before.effect;
+        const changed = async () => {
+          if (type === 'scroll') return scrolled();
+          if (verifiedTab()) return true;
+          if (!target?.record) return after.effect !== before.effect;
+          if (!detailAction) return false;
+          if (newDocument()) {
+            const identity = rowId(liveBefore) || target.record.label;
+            const search = (() => { try { return decodeURIComponent(after.url); } catch { return after.url; } })();
+            if (includesIdentity(search, identity) || includesIdentity(after.title, identity)) {
+              openedDetail = { url: after.url, record: target.record.label };
+              return true;
+            }
+            return false;
+          }
+          const panels = await this.withNode(target, call => call(controlPanels)).catch(() => []);
+          const revealed = panels.find(panel => !panelIds.has(panel.id));
+          const expanded = after.elements.find(entry => entry.document === target.document && entry.backendId === target.backendId);
+          const region = after.elements.find(({ data, document }) => document === target.document && ['region', 'heading'].includes(data.role) &&
+            data.inView !== false && includesIdentity(data.name, target.record.label) && /详情|编辑|\b(?:details?|edit)\b/i.test(data.name) &&
+            !before.elements.some(entry => entry.data.ref === data.ref && entry.data.inView !== false));
+          if (revealed || region || (expanded?.data.state?.expanded === true && target.data.state?.expanded === false)) {
+            openedDetail = { record: target.record.label, ...(revealed ? { ...revealed } : {}),
+              ...(region ? { ref: region.data.ref, name: region.data.name } : {}) };
+            return true;
+          }
+          return false;
+        };
         const confirmed = async () => await matches(after) && (!alreadyMatched || (type === 'fill' && verified)
           || (['navigate', 'back', 'reload'].includes(type) && newDocument()));
         const priorModals = new Set(before.elements.filter(entry => isVisibleDialog(entry) && entry.data.state?.modal === true)
@@ -1466,7 +1764,7 @@ class BrowserEngine {
           if (modal) break;
           await this.signals.wait(version, Math.min(this.signals.ready ? 450 : 100, deadline - performance.now()));
           version = this.signals.version;
-          after = await this.readCurrent();
+          after = await this.readCurrent(false, false, before.scopedFrameId);
           modal = newModal();
           closedDialog = didCloseDialog();
           outcome = await readOutcome();
@@ -1482,6 +1780,8 @@ class BrowserEngine {
         let feedback = verified ? (explicit ? 'The expected page state was verified.' : 'The browser reported the resulting state.')
           : 'The action ran, but its effect could not be verified.';
         if (settingCheckbox && verified) feedback = 'The checkbox is in the requested state.';
+        if (openedDetail && verified) feedback = 'The detail view for the target record opened.';
+        if (verifiedTab()) feedback = 'A new tab was opened in this Profile.';
         const blocker = !verified && modal ? { kind: 'dialog', ...modal.data, frameId: modal.frameId,
           revision: after.revision, actions: dialogActions(after, modal) } : undefined;
         if (!verified && alreadyMatched) feedback = 'The expected condition was already present before the action.';
@@ -1490,7 +1790,10 @@ class BrowserEngine {
         if (dialogClosed) feedback = 'The dialog closed. Continue the remaining task from the refreshed page.';
         if (blocker) feedback = 'A new modal opened before the expected page state could be verified.';
         const download = downloads.current;
-        return finish({ ok: true, verified, feedback, ...(download ? { download } : {}), ...(blocker ? { blocker } : {}),
+        const state = verified && !explicit ? (openedDetail ? 'opened_detail' : verifiedTab() ? 'opened_window' :
+          type === 'hover' ? 'pointer_moved' : type === 'press' ? 'key_sent' :
+            type === 'selectOption' && !dispatched ? 'already_satisfied' : undefined) : undefined;
+        return finish({ ok: true, verified, ...(state ? { state } : {}), feedback, ...(download ? { download } : {}), ...(blocker ? { blocker } : {}),
           ...(settingCheckbox && verified ? { changed: true, checked } : {}),
           ...(resolvedMatch ? { target: resolvedMatch } : {}),
           ...(dialogClosed ? { dialogClosed } : {}),

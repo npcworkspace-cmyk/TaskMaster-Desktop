@@ -328,6 +328,33 @@ test('named clicks use the existing single-action route and require exact target
   assert.deepEqual(calls, [{ action: 'act', args }, { action: 'act', args: disclosure }, { action: 'act', args }]);
 });
 
+test('CLI forwards field-bound clicks and the new single-control actions', async t => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'taskmaster-field-gateway-'));
+  const endpoint = path.join(dir, 'endpoint.json');
+  const calls = [];
+  const gateway = await startGateway({ endpointFile: endpoint, dispatch(action, args) {
+    calls.push({ action, args });
+    return { ok: true, verified: true };
+  } });
+  t.after(async () => { await gateway.close(); await fs.rmdir(dir); });
+  const waitFor = { targetText: '已暂停', targetField: '活动状态', recordId: 'A-821' };
+  for (const argv of [
+    ['click-match', 'w1', '暂停', '--role', 'button', '--context', '活动 A-821', '--wait-for', JSON.stringify(waitFor)],
+    ['press', 'w1', 'Enter', '--ref', 'e1', '--revision', 'r1'],
+    ['select-option', 'w1', 'e2', '投放中', '--label', '--revision', 'r1'],
+    ['hover', 'w1', 'e3', '--revision', 'r1'],
+    ['find', 'w1', '暂停活动 A-821', '--task'],
+  ]) {
+    const result = await runCli(endpoint, argv);
+    assert.equal(result.code, 0, result.stderr);
+  }
+  assert.deepEqual(calls[0].args.waitFor, waitFor);
+  assert.deepEqual(calls[1].args, { id: 'w1', type: 'press', key: 'Enter', ref: 'e1', revision: 'r1' });
+  assert.deepEqual(calls[2].args.option, { label: '投放中' });
+  assert.deepEqual(calls[3].args, { id: 'w1', type: 'hover', ref: 'e3', revision: 'r1' });
+  assert.equal(calls[4].args.task, true);
+});
+
 test('single named checkbox actions forward the desired boolean through CLI and MCP', async t => {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'taskmaster-checked-gateway-'));
   const endpoint = path.join(dir, 'endpoint.json');
@@ -501,7 +528,10 @@ test('MCP toolsets advertise and accept only their own tools, with a full defaul
     assert.equal(byName.get(name).frameId.type, 'string');
   }
   assert.equal(byName.get('browser_wait').condition.anyOf[1].properties.frameId.type, 'string');
-  assert.equal(byName.get('browser_act').frameId, undefined);
+  assert.equal(byName.get('browser_act').frameId.type, 'string');
+  assert.deepEqual(byName.get('browser_act').key.enum, ['Enter', 'Escape']);
+  assert.ok(byName.get('browser_act').type.enum.includes('selectOption'));
+  assert.equal(byName.get('browser_act').waitFor.anyOf[1].properties.targetField.type, 'string');
   assert.equal(byName.get('browser_find').exact.type, 'boolean');
   assert.equal(byName.get('browser_find').context.maxLength, 200);
   const tools = JSON.parse(interactive.line).result.tools;

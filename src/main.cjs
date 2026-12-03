@@ -1,6 +1,7 @@
 const { app, BrowserWindow, WebContentsView, Menu, Tray, clipboard, ipcMain, nativeImage, powerSaveBlocker, safeStorage, session, shell } = require('electron');
 const { randomUUID } = require('node:crypto');
 const { createServer } = require('node:http');
+const { once } = require('node:events');
 const { readFile, writeFile, mkdir, rename } = require('node:fs/promises');
 const path = require('node:path');
 const { BrowserEngine } = require('./browser.cjs');
@@ -312,8 +313,18 @@ async function createWindow({ id = randomUUID(), title = '新标签页', url = '
     else if (entry.navigation?.loading && entry.navigation.url === url) report(entry, { navigation: undefined });
   });
   page.setWindowOpenHandler(({ url: target }) => {
-    try { createWindow({ url: webUrl(target), profileId: profile.id, offscreen: entry.offscreen }).catch(error => emit('error', error.message)); }
-    catch {}
+    try {
+      const id = randomUUID();
+      const url = webUrl(target);
+      const loaded = createWindow({ id, url, profileId: profile.id, offscreen: entry.offscreen });
+      loaded.catch(error => emit('error', error.message));
+      const child = windows.get(id);
+      if (child) {
+        child.navigationReady = Promise.race([loaded, once(child.view.webContents, 'dom-ready',
+          { signal: AbortSignal.timeout(1700) })]).catch(() => undefined);
+        entry.engine.openedWindow({ id, url });
+      }
+    } catch {}
     return { action: 'deny' };
   });
   page.on('page-title-updated', (_event, value) => {
@@ -508,7 +519,7 @@ async function dispatch(action, args = {}, source = 'external') {
   }
   if (action === 'observe') return withWindow(entry, () => entry.engine.observe(args));
   if (action === 'checkActionOutcome' && source === 'agent') {
-    return withWindow(entry, () => entry.engine.checkActionOutcome(args.operationId, args.timeoutMs, args.expectedText));
+    return withWindow(entry, () => entry.engine.checkActionOutcome(args.operationId, args.timeoutMs, args.expectedText, args.expectedField));
   }
   if (action === 'find') return withWindow(entry, () => entry.engine.find(args, source === 'agent' ? args.emptyOverviewLimit : undefined));
   if (action === 'extract') return withWindow(entry, () => entry.engine.extract(args));
@@ -596,6 +607,8 @@ async function agentStart(entry, task) {
   const configured = modelConfigured();
   if (!demo && !configured) throw Error('请先在「模型设置」填写 API Key。');
   const controller = new AbortController();
+  const owned = new Set([entry]);
+  let active = entry;
   entry.agent = controller;
   updateSuspendBlocker();
   report(entry, { task, status: 'thinking', performance: undefined });
@@ -604,18 +617,36 @@ async function agentStart(entry, task) {
       task, signal: controller.signal, demo,
       settings: { ...(configured ? settings : {}), collectionMode: entry.collectionEnabled,
         key: configured && settings.secret ? safeStorage.decryptString(Buffer.from(settings.secret, 'base64')) : '' },
-      dispatch: (action, params) => dispatch(action, { ...params, id: entry.id }, 'agent'),
-      update: change => { report(entry, change); updateSuspendBlocker(); }
+      dispatch: async (action, params) => {
+        const result = await dispatch(action, { ...params, id: active.id }, 'agent');
+        const next = result?.outcome?.state === 'opened_window' && windows.get(result.openedWindowId);
+        if (next && next.profileId === entry.profileId && !next.agent && !next.manual && !backgroundOwns(next.id)) {
+          active = next;
+          active.agent = controller;
+          owned.add(active);
+          await next.navigationReady;
+          return { ...result, followedWindow: true };
+        }
+        return result;
+      },
+      update: change => {
+        report(entry, change);
+        if (active !== entry) report(active, change);
+        updateSuspendBlocker();
+      }
     });
   } catch (error) {
     report(entry, { status: entry.manual ? 'manual' : controller.signal.aborted ? 'ready' : 'failed',
       task: entry.manual ? '当前窗口由你操作。' : controller.signal.aborted ? '已停止 Agent' : error.message });
     return { ok: false, error: error.message };
   } finally {
-    entry.agent = undefined;
-    entry.waitingForCollection = false;
+    for (const window of owned) {
+      if (window.agent !== controller) continue;
+      window.agent = undefined;
+      window.waitingForCollection = false;
+      report(window);
+    }
     updateSuspendBlocker();
-    report(entry);
   }
 }
 async function surfaceInput(entry, input) {

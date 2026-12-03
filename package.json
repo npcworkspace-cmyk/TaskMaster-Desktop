@@ -1,6 +1,6 @@
 {
   "name": "taskmaster-desktop",
-  "version": "0.3.6",
+  "version": "0.3.7",
   "private": true,
   "description": "Task Master desktop browser for interactive agents",
   "main": "src/main.cjs",
@@ -30,6 +30,7 @@
       "tools/**/*",
       "test/desktop-smoke.cjs",
       "test/realtime-smoke.cjs",
+      "test/first-pass-smoke.cjs",
       "package.json"
     ],
     "win": {

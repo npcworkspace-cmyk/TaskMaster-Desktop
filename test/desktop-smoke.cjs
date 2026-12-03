@@ -7,6 +7,7 @@ const { setTimeout: sleep } = require('node:timers/promises');
 const path = require('node:path');
 const { app, nativeImage } = require('electron');
 const { checkRealtimeOutcomes } = require('./realtime-smoke.cjs');
+const { checkFirstPass } = require('./first-pass-smoke.cjs');
 
 async function until(callback, label, timeout = 7500) {
   const deadline = Date.now() + timeout;
@@ -502,12 +503,13 @@ async function smoke({ host, windows, dispatch, createWindow, shellRequest, demo
   await checkProfileWorkspaces({ execute, shellRequest, windows, dispatch, first, demoBase });
   const addressNavigation = await checkAddressNavigation({ execute, shellRequest, createWindow, windows, dispatch });
   const realtimeOutcomes = await checkRealtimeOutcomes({ dispatch, windows, shellRequest });
+  const firstPass = await checkFirstPass({ dispatch, windows, shellRequest });
   console.log(JSON.stringify({
     chromium: process.versions.chrome, desktopWindows: 2, sameLabelControls: candidates.length,
     snapshotMode: unchanged.mode, validatedDownloads: 2, mockedModelRequests: modelRequests,
     backgroundScope: 'manual-per-profile', jobStatus: completed.status, quietTrustedClick: true, directPageInput: true,
     scriptVersions: true, handoffNotification: true, automaticCheckpointResume: true, agentMonitoring: true,
-    profileWorkspaces: true, addressNavigation, deepSeekPreset: true, agentSidebar: true, realtimeOutcomes,
+    profileWorkspaces: true, addressNavigation, deepSeekPreset: true, agentSidebar: true, realtimeOutcomes, firstPass,
     snapshotBackend: original.source, rawAxBytes: original.metrics.rawAxBytes,
     compactSnapshotBytes: original.metrics.payloadBytes,
     unchangedSnapshotBytes: Buffer.byteLength(JSON.stringify(unchanged)), compactSnapshotMs: original.elapsedMs,

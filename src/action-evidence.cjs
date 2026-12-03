@@ -4,6 +4,21 @@ function normalized(value) {
   return typeof value === 'string' ? value.normalize('NFKC').replace(/\s+/gu, ' ').trim().toLowerCase() : '';
 }
 
+function recordIds(value) {
+  return [...new Set(normalized(value).match(/(?<![a-z\d_-])[a-z][a-z\d]{0,12}[-_]\d+(?:[-_]\d+)*(?![a-z\d_-])/gu) || [])];
+}
+
+function rowId(row) {
+  if (!row) return '';
+  if (row.recordId) return row.recordId;
+  const ids = recordIds(row.label);
+  return ids.length === 1 ? ids[0] : '';
+}
+
+function rowIdentity(row) {
+  return row?.label ? JSON.stringify([normalized(row.label), normalized(rowId(row))]) : '';
+}
+
 function includesIdentity(text, label) {
   const identity = normalized(label);
   if (!identity) return false;
@@ -29,10 +44,25 @@ function rowTextEvidence(page, target, expected) {
   if (status) return { record: row.label, source: 'linked_status', text: status.data.name };
 }
 
-function exactRowState(row, expected) {
+function stateField(row, name) {
+  if (!row?.label) return undefined;
+  const fields = row.namedFields || [];
+  const key = normalized(name);
+  const candidates = fields.filter(field => key ? normalized(field.name) === key : /状态|\b(?:status|state)\b/iu.test(field.name));
+  if (candidates.length) return candidates.length === 1 ? candidates[0] : undefined;
+  if (key && (fields.length || !/^(?:状态|status|state)$/iu.test(key))) return undefined;
+  const statuses = row.statusFields || [];
+  if (statuses.length) return statuses.length === 1 ? { value: statuses[0] } : undefined;
+  if (fields.length) return undefined;
+  const values = row.fields.filter(value => normalized(value) !== normalized(row.label));
+  return values.length === 1 ? { value: values[0] } : undefined;
+}
+
+function exactRowState(row, expected, name) {
   const text = normalized(expected);
   if (!row || !text || text === normalized(row.label)) return undefined;
-  return row.fields.find(value => normalized(value) === text);
+  const field = stateField(row, name);
+  return field && normalized(field.value) === text ? field.value : undefined;
 }
 
 function recordFields(record) {
@@ -50,22 +80,49 @@ function readLiveRow() {
   const clean = value => String(value || '').replace(/\s+/gu, ' ').trim().slice(0, 240);
   const controls = 'button,a[href],input,textarea,select,[role="button"],[role="link"],[role="checkbox"],[role="switch"],[contenteditable]';
   const cellSelector = 'th,td,[role="cell"],[role="gridcell"],[role="rowheader"]';
-  const candidates = row.querySelectorAll(cellSelector + ',[role="status"],[role="alert"]');
+  const statusSelector = '[role="status"],[role="alert"]';
+  const candidates = row.querySelectorAll(cellSelector + ',' + statusSelector);
   if (candidates.length > 48) return null;
-  const fields = [], cells = [];
+  const table = row.closest('table,[role="table"],[role="grid"],[role="treegrid"]');
+  const nativeHeaders = table?.tHead?.rows.length === 1 ? Array.from(table.tHead.rows[0].cells) : [];
+  const simpleColumns = nativeHeaders.length > 0 && Array.from(row.cells || []).length === nativeHeaders.length &&
+    [...nativeHeaders, ...row.cells].every(cell => cell.colSpan === 1 && cell.rowSpan === 1) &&
+    !table.querySelector('td[rowspan]:not([rowspan="1"]),th[rowspan]:not([rowspan="1"])');
+  const ariaHeaders = !simpleColumns && table?.matches('[role="table"],[role="grid"],[role="treegrid"]')
+    ? Array.from(table.querySelectorAll('[role="columnheader"][aria-colindex]')).slice(0, 64) : [];
+  const headerFor = node => {
+    const explicit = clean(node.getAttribute('headers')).split(' ').filter(Boolean)
+      .map(id => node.getRootNode().getElementById(id)).filter(header => header && table &&
+        header.closest('table,[role="table"],[role="grid"],[role="treegrid"]') === table &&
+        header.matches('th:not([scope="row"]):not([scope="rowgroup"]),[role="columnheader"]'));
+    if (explicit.length) return explicit.length === 1 ? explicit[0] : undefined;
+    if (simpleColumns && Number.isInteger(node.cellIndex)) return nativeHeaders[node.cellIndex];
+    const index = node.getAttribute('aria-colindex');
+    const matches = index ? ariaHeaders.filter(header => header.getAttribute('aria-colindex') === index) : [];
+    return matches.length === 1 ? matches[0] : undefined;
+  };
+  const fields = [], cells = [], namedFields = [], statusFields = [];
   for (const node of candidates) {
     if (node.closest(rowSelector) !== row || !visible(node) || node.closest(controls) || node.querySelector(controls)) continue;
     const text = clean(node.innerText);
-    if (!text) continue;
-    fields.push(text);
-    if (node.matches(cellSelector)) cells.push({ node, text });
+    if (text) fields.push(text);
+    if (text && node.matches(statusSelector)) statusFields.push(text);
+    if (node.matches(cellSelector)) {
+      if (text) cells.push({ node, text });
+      const header = headerFor(node);
+      const name = clean(header?.getAttribute('aria-label') || header?.textContent);
+      if (name) namedFields.push({ name, value: text });
+    }
   }
   const label = cells.find(({ node }) => node.matches('th[scope="row"],[role="rowheader"]'))?.text ||
     clean(row.getAttribute('aria-label')) || cells[0]?.text;
   if (!label) return null;
   const dialogs = row.ownerDocument.querySelectorAll('dialog[open],[role="dialog"],[role="alertdialog"],[aria-modal="true"]');
   const hasDialog = dialogs.length > 24 || Array.from(dialogs).some(visible);
-  return { label, fields: [...new Set(fields)].slice(0, 16), hasDialog };
+  const idFields = namedFields.filter(field => /^(?:id|(?:活动|订单|商品|记录)\s*(?:ID|编号)|(?:campaign|order|product|record)\s+(?:id|number))$/iu.test(field.name));
+  const recordId = idFields.length === 1 ? idFields[0].value : undefined;
+  return { label, recordId, fields: [...new Set(fields)].slice(0, 16), namedFields: namedFields.slice(0, 16),
+    statusFields: [...new Set(statusFields)], table: clean(table?.getAttribute('aria-label') || table?.caption?.textContent), hasDialog };
 }
 
-module.exports = { normalized, recordFields, rowTextEvidence, exactRowState, readLiveRow };
+module.exports = { normalized, includesIdentity, recordIds, recordFields, rowId, rowIdentity, rowTextEvidence, stateField, exactRowState, readLiveRow };

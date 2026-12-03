@@ -115,7 +115,7 @@ function validClickMatch(args) {
   const { type, match, waitFor } = args;
   if (type !== 'click' || Object.hasOwn(args, 'ref') || !validMatch(match, CLICK_MATCH_ROLES)) return false;
   return nonemptyText(waitFor) || Boolean(waitFor && typeof waitFor === 'object' &&
-    (nonemptyText(waitFor.text) || nonemptyText(waitFor.url) || nonemptyText(waitFor.selector) ||
+    (nonemptyText(waitFor.text) || nonemptyText(waitFor.targetText) || nonemptyText(waitFor.url) || nonemptyText(waitFor.selector) ||
       waitFor.download === true || nonemptyText(waitFor.download)));
 }
 
@@ -184,9 +184,10 @@ async function startGateway({ dispatch, endpointFile = defaultEndpointFile(), on
         return;
       }
       if (action === 'find' && ((browserArgs.exact !== undefined && typeof browserArgs.exact !== 'boolean') ||
+          (browserArgs.task !== undefined && typeof browserArgs.task !== 'boolean') ||
           (browserArgs.context !== undefined && (typeof browserArgs.context !== 'string' ||
             !browserArgs.context.trim() || browserArgs.context.length > 200)))) {
-        reply(response, 400, { error: 'find expects a boolean exact and a nonempty context of up to 200 characters' });
+        reply(response, 400, { error: 'find expects boolean exact and task flags and a nonempty context of up to 200 characters' });
         return;
       }
       if (action === 'act' && browserArgs.type === 'setChecked') {

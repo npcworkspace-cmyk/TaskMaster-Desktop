@@ -11,11 +11,11 @@ function candidate(backendId, role = 'button') {
   return { entry: { backendId, document: 'root:top:loader', data: { ref: `e${backendId}`, role, name: 'Open' } } };
 }
 
-test('only one complete primary viewport can use focused geometry', () => {
+test('the primary viewport can use focused geometry while unrelated frames exist', () => {
   const current = { frameId: 'top', framesById: new Map([['top', { id: 'top' }]]), elements: [], viewport };
   assert.equal(canFocus(current), true);
   assert.equal(canFocus({ ...current, truncated: true }), false);
-  assert.equal(canFocus({ ...current, framesById: new Map([...current.framesById, ['child', { id: 'child' }]]) }), false);
+  assert.equal(canFocus({ ...current, framesById: new Map([...current.framesById, ['child', { id: 'child', parentId: 'top' }]]) }), true);
   assert.equal(canFocus({ ...current, viewport: { ...viewport, scale: 2 } }), false);
   assert.equal(canFocus({ ...current, viewport: { ...viewport, offsetX: 25 } }), false);
   const dialog = candidate(1, 'alertdialog').entry;

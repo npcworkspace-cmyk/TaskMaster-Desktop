@@ -139,6 +139,35 @@ test('the initial agent overview reuses its search snapshot on a miss', async ()
   assert.deepEqual(regular.elements, []);
 });
 
+test('first task reads separate record IDs from exclusions and weak page words', async () => {
+  const { browser, nodes } = fixture();
+  nodes.push(ax(8, 'row', 'Order B-200', 1, { childIds: ['9'] }), ax(9, 'button', 'Details', 8), ax(10, 'link', '帮助页面', 1));
+  const goal = await browser.find({ query: '打开 Order B-200 的详情，别动 Order A-100', task: true });
+  assert.equal(goal.elements[0].record, 'Order B-200');
+  assert.deepEqual(goal.excludedRecordIds, ['a-100']);
+  assert.equal(goal.elements.some(item => item.record === 'Order A-100'), false);
+  const weak = await browser.find({ query: '打开页面，查看 B-502 的退款金额', task: true });
+  assert.equal(weak.matching, undefined);
+  assert.ok(weak.elements.some(item => item.name === 'Details'));
+  nodes.push(ax(11, 'button', 'Report 12', 1), ax(12, 'button', 'Report 1', 1));
+  const number = await browser.find({ query: '1' });
+  assert.deepEqual(number.elements.map(item => item.name), ['Report 1']);
+});
+
+test('a find cache key verifies the projected scene rather than unrelated content', async () => {
+  const { browser, nodes } = fixture();
+  const found = await browser.find({ query: 'Details', exact: true, role: 'button' });
+  assert.ok(found.cacheKey);
+  nodes.push(ax(8, 'heading', 'Unrelated notice', 1));
+  const unchanged = await browser.wait({ condition: { sceneChanged: true }, since: found.cacheKey, timeoutMs: 50 });
+  assert.equal(unchanged.verified, false);
+  assert.equal(unchanged.snapshot.mode, 'unchanged');
+  nodes[3].name.value = 'Moved details';
+  const changed = await browser.wait({ condition: { sceneChanged: true }, since: found.cacheKey, timeoutMs: 50 });
+  assert.equal(changed.verified, true);
+  assert.deepEqual(changed.snapshot.elements, []);
+});
+
 test('one exact interactive click refuses ties and prefixes but verifies the uniquely qualified target', async () => {
   const { browser, nodes, calls } = fixture();
   nodes.push(ax(8, 'row', 'Order B-200', 1, { childIds: ['9', '10'] }), ax(9, 'button', 'Details', 8), ax(10, 'status', 'Pending', 8));
@@ -228,6 +257,18 @@ test('stock frame tracking retries when a child document changes during capture'
   const read = await state.browser.observe();
   assert.equal(state.calls.filter(method => method === 'Accessibility.getFullAXTree').length, 4);
   assert.equal(read.elements.find(node => node.role === 'button').name, 'New generation');
+});
+
+test('an explicitly scoped read survives unrelated frame navigation without reading that frame', async () => {
+  const state = fixture();
+  let childLoader = 'old-child';
+  state.frameTree = () => ({ frame: { id: 'frame-a', loaderId: 'doc-a' }, childFrames: [
+    { frame: { id: 'inline', loaderId: childLoader, parentId: 'frame-a' } },
+  ] });
+  state.afterAX = () => { childLoader = 'new-child'; };
+  const read = await state.browser.observe({ frameId: 'frame-a' });
+  assert.equal(state.calls.filter(method => method === 'Accessibility.getFullAXTree').length, 1);
+  assert.equal(read.elements.find(node => node.role === 'button').name, 'Details');
 });
 
 test('the stock document check fences a navigation after hit proof and before input', async () => {
