@@ -1,8 +1,8 @@
 diff --git a/third_party/blink/public/devtools_protocol/domains/Accessibility.pdl b/third_party/blink/public/devtools_protocol/domains/Accessibility.pdl
-index 9efdcbd..b48f496 100644
+index 9efdcbd86da3f6cfb4fb4dd33629cab8ca7c8e4c..939c6c83bfb829eb653541919e6e5014fd148305 100644
 --- a/third_party/blink/public/devtools_protocol/domains/Accessibility.pdl
 +++ b/third_party/blink/public/devtools_protocol/domains/Accessibility.pdl
-@@ -175,6 +175,23 @@ experimental domain Accessibility
+@@ -175,6 +175,29 @@ experimental domain Accessibility
        uninteresting
        # LINT.ThenChange(//third_party/blink/renderer/modules/accessibility/ax_enums.cc:AXIgnoredReason)
 
@@ -23,19 +23,27 @@ index 9efdcbd..b48f496 100644
 +      # Actual hit node, when encountered in this renderer.
 +      optional DOM.BackendNodeId hitBackendDOMNodeId
 +
++  # Layout evidence equivalent to the top-level DOM snapshot projection.
++  experimental type AXLayoutEvidence extends object
++    properties
++      boolean inViewport
++      boolean password
++
    # A node in the accessibility tree.
    type AXNode extends object
      properties
-@@ -204,6 +221,8 @@ experimental domain Accessibility
+@@ -204,6 +227,10 @@ experimental domain Accessibility
        optional DOM.BackendNodeId backendDOMNodeId
        # The frame ID for the frame associated with this nodes document.
        optional Page.FrameId frameId
 +      # Present on controls sampled by getCompactAXTree.
 +      experimental optional AXVisualEvidence visualEvidence
++      # Present for DOM-backed nodes with layout when the layout projection is used.
++      experimental optional AXLayoutEvidence layoutEvidence
 
    # Disables the accessibility domain.
    command disable
-@@ -240,6 +259,58 @@ experimental domain Accessibility
+@@ -240,6 +267,64 @@ experimental domain Accessibility
      returns
        array of AXNode nodes
 
@@ -52,6 +60,8 @@ index 9efdcbd..b48f496 100644
 +      optional Page.FrameId frameId
 +      # Sample a bounded number of controls against the renderer's pre-paint data.
 +      optional boolean includeVisualEvidence
++      # Use layout-only evidence when visual sampling is disabled or exceeds its budget.
++      optional boolean includeLayoutEvidence
 +    returns
 +      array of AXNode nodes
 +      boolean truncated
@@ -60,6 +70,8 @@ index 9efdcbd..b48f496 100644
 +      optional boolean visualEvidenceAvailable
 +      # Whether additional eligible nodes exceeded the sample budget.
 +      optional boolean visualEvidenceTruncated
++      # Whether the current result carries a complete top-level layout projection.
++      optional boolean layoutEvidenceAvailable
 +
 +  # Observes a retained accessibility, layout, and hit scene in the local root.
 +  experimental command getTaskmasterScene
@@ -69,6 +81,7 @@ index 9efdcbd..b48f496 100644
 +      optional integer maxVisited
 +      optional Page.FrameId frameId
 +      optional string sinceRevision
++      optional boolean includeLayoutEvidence
 +    returns
 +      string revision
 +      enum mode
@@ -82,6 +95,7 @@ index 9efdcbd..b48f496 100644
 +      integer visited
 +      optional boolean visualEvidenceAvailable
 +      optional boolean visualEvidenceTruncated
++      optional boolean layoutEvidenceAvailable
 +      # True while an invalidated scene awaits its coalesced refresh.
 +      optional boolean refreshPending
 +
@@ -95,10 +109,10 @@ index 9efdcbd..b48f496 100644
    # Requires `enable()` to have been called previously.
    experimental command getRootAXNode
 diff --git a/third_party/blink/renderer/modules/accessibility/inspector_accessibility_agent.cc b/third_party/blink/renderer/modules/accessibility/inspector_accessibility_agent.cc
-index de15588..19adbf4 100644
+index de1558867828e47bad90c2c2986675245eb2f30a..f611b10333941ec45747359cc3a7e736d711e33c 100644
 --- a/third_party/blink/renderer/modules/accessibility/inspector_accessibility_agent.cc
 +++ b/third_party/blink/renderer/modules/accessibility/inspector_accessibility_agent.cc
-@@ -4,29 +4,42 @@
+@@ -4,29 +4,46 @@
 
  #include "third_party/blink/renderer/modules/accessibility/inspector_accessibility_agent.h"
 
@@ -116,21 +130,25 @@ index de15588..19adbf4 100644
  #include "third_party/blink/renderer/core/frame/local_frame.h"
 +#include "third_party/blink/renderer/core/frame/local_frame_view.h"
 +#include "third_party/blink/renderer/core/frame/visual_viewport.h"
++#include "third_party/blink/renderer/core/html/forms/html_input_element.h"
  #include "third_party/blink/renderer/core/html_names.h"
  #include "third_party/blink/renderer/core/inspector/identifiers_factory.h"
  #include "third_party/blink/renderer/core/inspector/inspected_frames.h"
  #include "third_party/blink/renderer/core/inspector/inspector_dom_agent.h"
++#include "third_party/blink/renderer/core/inspector/inspector_dom_snapshot_agent.h"
 +#include "third_party/blink/renderer/core/inspector/inspector_highlight.h"
 +#include "third_party/blink/renderer/core/layout/hit_test_location.h"
 +#include "third_party/blink/renderer/core/layout/hit_test_result.h"
 +#include "third_party/blink/renderer/core/layout/layout_view.h"
 +#include "third_party/blink/renderer/core/page/page.h"
++#include "third_party/blink/renderer/core/scroll/scrollable_area.h"
  #include "third_party/blink/renderer/modules/accessibility/ax_object-inl.h"
  #include "third_party/blink/renderer/modules/accessibility/ax_object.h"
  #include "third_party/blink/renderer/modules/accessibility/ax_object_cache_impl.h"
  #include "third_party/blink/renderer/modules/accessibility/inspector_type_builder_helper.h"
  #include "third_party/blink/renderer/platform/heap/disallow_new_wrapper.h"
  #include "third_party/blink/renderer/platform/wtf/deque.h"
++#include "third_party/blink/renderer/platform/wtf/hash_map.h"
 +#include "third_party/blink/renderer/platform/wtf/hash_set.h"
 +#include "third_party/blink/renderer/platform/wtf/text/strcat.h"
  #include "third_party/blink/renderer/platform/wtf/text/string_to_number.h"
@@ -141,7 +159,7 @@ index de15588..19adbf4 100644
 
  namespace blink {
 
-@@ -39,6 +52,95 @@ static const base::TimeDelta kNodeSyncThrottlePeriod = base::Milliseconds(250);
+@@ -39,6 +56,141 @@ static const base::TimeDelta kNodeSyncThrottlePeriod = base::Milliseconds(250);
  static const base::TimeDelta kVisualUpdateCheckInterval =
      kNodeSyncThrottlePeriod + base::Milliseconds(10);
 
@@ -234,10 +252,56 @@ index de15588..19adbf4 100644
 +  return evidence;
 +}
 +
++std::optional<gfx::RectF> TaskmasterLayoutViewport(LocalFrame& frame) {
++  if (!frame.IsOutermostMainFrame() || !frame.GetPage() || !frame.View() ||
++      !frame.View()->GetScrollableArea() ||
++      frame.GetDocument()->Lifecycle().GetState() <
++          DocumentLifecycle::kCompositingInputsClean ||
++      frame.LayoutZoomFactor() <= 0.f) {
++    return std::nullopt;
++  }
++  const auto& viewport = frame.GetPage()->GetVisualViewport();
++  const gfx::RectF visible = viewport.VisibleRect();
++  if (viewport.Scale() != 1.f || visible.IsEmpty()) {
++    return std::nullopt;
++  }
++  // Match the top-level legacy Page.getLayoutMetrics visual viewport consumed
++  // with DOMSnapshot RectInDocument. Its offsets and extents use different units.
++  const float physical_to_css = 1.f / frame.LayoutZoomFactor();
++  const ScrollOffset offset = frame.View()->GetScrollableArea()->GetScrollOffset();
++  return gfx::RectF(offset.x() * physical_to_css, offset.y() * physical_to_css,
++                    visible.width(), visible.height());
++}
++
++void AddTaskmasterLayoutEvidence(AXNode& ax_node,
++                                 Document& document,
++                                 const gfx::RectF& viewport) {
++  Node* node = DOMNodeIds::NodeForId(ax_node.getBackendDOMNodeId(0));
++  if (!node || &node->GetDocument() != &document ||
++      node->IsInUserAgentShadowRoot() || !node->GetLayoutObject()) {
++    return;
++  }
++  const PhysicalRect bounds =
++      InspectorDOMSnapshotAgent::RectInDocument(node->GetLayoutObject());
++  const double left = bounds.X().ToDouble() - viewport.x();
++  const double top = bounds.Y().ToDouble() - viewport.y();
++  const double width = bounds.Width().ToDouble();
++  const double height = bounds.Height().ToDouble();
++  const auto* input = DynamicTo<HTMLInputElement>(node);
++  ax_node.setLayoutEvidence(
++      protocol::Accessibility::AXLayoutEvidence::create()
++          .setInViewport(width > 0 && height > 0 && left + width > 0 &&
++                         top + height > 0 && left < viewport.width() &&
++                         top < viewport.height())
++          .setPassword(input && input->FormControlType() ==
++                                    mojom::blink::FormControlType::kInputPassword)
++          .build());
++}
++
  void AddChildren(AXObject& ax_object,
                   bool follow_ignored,
                   std::unique_ptr<protocol::Array<AXNode>>& nodes,
-@@ -143,6 +245,25 @@ EnabledAgentsMultimap& EnabledAgents() {
+@@ -143,6 +295,25 @@ EnabledAgentsMultimap& EnabledAgents() {
    return holder->Value();
  }
 
@@ -263,7 +327,7 @@ index de15588..19adbf4 100644
  InspectorAccessibilityAgent::InspectorAccessibilityAgent(
      InspectedFrames* inspected_frames,
      InspectorDOMAgent* dom_agent)
-@@ -248,6 +369,402 @@ protocol::Response InspectorAccessibilityAgent::getFullAXTree(
+@@ -248,6 +419,481 @@ protocol::Response InspectorAccessibilityAgent::getFullAXTree(
    return protocol::Response::Success();
  }
 
@@ -273,11 +337,13 @@ index de15588..19adbf4 100644
 +    std::optional<int> max_visited,
 +    std::optional<String> frame_id,
 +    std::optional<bool> include_visual_evidence,
++    std::optional<bool> include_layout_evidence,
 +    std::unique_ptr<protocol::Array<AXNode>>* nodes,
 +    bool* truncated,
 +    int* visited,
 +    std::optional<bool>* visual_evidence_available,
-+    std::optional<bool>* visual_evidence_truncated) {
++    std::optional<bool>* visual_evidence_truncated,
++    std::optional<bool>* layout_evidence_available) {
 +  if (!roles || roles->empty() || roles->size() > 64) {
 +    return protocol::Response::InvalidParams(
 +        "Specify between one and 64 accessibility roles.");
@@ -293,10 +359,16 @@ index de15588..19adbf4 100644
 +    return protocol::Response::InternalError();
 +  }
 +  const bool visual_requested = include_visual_evidence.value_or(false);
++  const bool layout_requested = include_layout_evidence.value_or(false);
 +  const bool prepaint_ready =
 +      visual_requested && frame == inspected_frames_->Root() &&
 +      document->View()->UpdateAllLifecyclePhasesExceptPaint(
 +          DocumentUpdateReason::kInspector);
++  const bool layout_ready =
++      layout_requested && frame->IsOutermostMainFrame() && document->View() &&
++      frame->GetDocument() == document &&
++      (prepaint_ready || document->View()->UpdateLifecycleToCompositingInputsClean(
++                             DocumentUpdateReason::kInspector));
 +  if (!document->View() || frame->GetDocument() != document) {
 +    return protocol::Response::InternalError();
 +  }
@@ -308,6 +380,8 @@ index de15588..19adbf4 100644
 +  cache.UpdateAXForAllDocuments();
 +  ScopedFreezeAXCache freeze(cache);
 +  const LayoutView* layout_view = frame->ContentLayoutObject();
++  const std::optional<gfx::RectF> layout_viewport =
++      layout_ready ? TaskmasterLayoutViewport(*frame) : std::nullopt;
 +  const bool sample_visual =
 +      prepaint_ready && frame->GetPage() && layout_view &&
 +      document->Lifecycle().GetState() >= DocumentLifecycle::kPrePaintClean &&
@@ -318,8 +392,14 @@ index de15588..19adbf4 100644
 +    *visual_evidence_available = sample_visual;
 +    *visual_evidence_truncated = false;
 +  }
++  if (layout_requested) {
++    *layout_evidence_available = false;
++  }
 +  constexpr int kVisualEvidenceLimit = 48;
 +  int sampled_controls = 0;
++  const bool require_complete_scene =
++      taskmaster_scene_refreshing_ || layout_viewport.has_value();
++  Vector<std::pair<AXID, size_t>, kVisualEvidenceLimit> deferred_visual_nodes;
 +
 +  const size_t node_limit =
 +      static_cast<size_t>(std::clamp(max_nodes.value_or(512), 1, 4096));
@@ -328,6 +408,17 @@ index de15588..19adbf4 100644
 +  for (const auto& role : *roles) {
 +    retained_roles.insert(role.ToAsciiLower());
 +  }
++  HashMap<ax::mojom::blink::Role, bool> role_matches;
++  const auto matches_role = [&](ax::mojom::blink::Role role) {
++    const auto found = role_matches.find(role);
++    if (found != role_matches.end()) {
++      return found->value;
++    }
++    const bool matches =
++        retained_roles.Contains(AXObject::RoleName(role).ToAsciiLower());
++    role_matches.insert(role, matches);
++    return matches;
++  };
 +
 +  *nodes = std::make_unique<protocol::Array<AXNode>>();
 +  *visited = 0;
@@ -354,10 +445,12 @@ index de15588..19adbf4 100644
 +    }
 +
 +    AXID next_parent = retained_parent;
++    // Unignored inspector nodes expose the serialized role. Preserve requests
++    // for raw role aliases, and also retain e.g. a named section as a region.
 +    if (id == root_id ||
 +        (!object->IsIgnored() &&
-+         retained_roles.Contains(AXObject::RoleName(object->RoleValue())
-+                                     .ToAsciiLower()))) {
++         (matches_role(object->RoleValue()) ||
++          matches_role(object->ComputeFinalRoleForSerialization())))) {
 +      auto node = BuildProtocolAXNodeForAXObject(*object);
 +      if (id != root_id) {
 +        node->setParentId(String::Number(retained_parent));
@@ -367,14 +460,18 @@ index de15588..19adbf4 100644
 +      if (object->IsPasswordField()) {
 +        node->setValue(nullptr);
 +      }
-+      if (sample_visual && (object->IsControl() || object->IsClickable()) &&
-+          object->GetNode()) {
++      if ((sample_visual || (visual_requested && layout_viewport)) &&
++          (object->IsControl() || object->IsClickable()) && object->GetNode()) {
 +        if (sampled_controls == kVisualEvidenceLimit) {
 +          *visual_evidence_truncated = true;
 +        } else {
 +          ++sampled_controls;
-+          if (auto evidence = SampleVisualEvidence(*object, *frame)) {
-+            node->setVisualEvidence(std::move(evidence));
++          if (sample_visual && require_complete_scene) {
++            deferred_visual_nodes.emplace_back(id, (*nodes)->size());
++          } else if (sample_visual) {
++            if (auto evidence = SampleVisualEvidence(*object, *frame)) {
++              node->setVisualEvidence(std::move(evidence));
++            }
 +          }
 +        }
 +      }
@@ -390,6 +487,26 @@ index de15588..19adbf4 100644
 +      }
 +      pending.emplace_back(child->AXObjectID(), next_parent);
 +    }
++  }
++  // Retained scenes fall back when incomplete. Sample only after traversal
++  // proves the projection fits both budgets, in the same frozen AX cache.
++  if (require_complete_scene && !*truncated &&
++      !visual_evidence_truncated->value_or(false)) {
++    for (const auto& [id, index] : deferred_visual_nodes) {
++      AXObject* object = cache.ObjectFromAXID(id);
++      if (object && !object->IsDetached()) {
++        if (auto evidence = SampleVisualEvidence(*object, *frame)) {
++          (*nodes)->at(index)->setVisualEvidence(std::move(evidence));
++        }
++      }
++    }
++  }
++  if (layout_viewport && !*truncated &&
++      (!visual_requested || visual_evidence_truncated->value_or(false))) {
++    for (const auto& node : **nodes) {
++      AddTaskmasterLayoutEvidence(*node, *document, *layout_viewport);
++    }
++    *layout_evidence_available = true;
 +  }
 +  return protocol::Response::Success();
 +}
@@ -473,7 +590,8 @@ index de15588..19adbf4 100644
 +  }
 +}
 +
-+protocol::Response InspectorAccessibilityAgent::RefreshTaskmasterScene() {
++protocol::Response InspectorAccessibilityAgent::RefreshTaskmasterScene(
++    std::unique_ptr<protocol::Array<AXNode>>* initial_nodes) {
 +  Document* document = taskmaster_scene_document_.Get();
 +  auto* root = inspected_frames_->Root();
 +  if (!document || !root || root->GetDocument() != document ||
@@ -489,8 +607,9 @@ index de15588..19adbf4 100644
 +  std::unique_ptr<protocol::Array<AXNode>> nodes;
 +  auto response = getCompactAXTree(
 +      std::move(roles), taskmaster_scene_max_nodes_, taskmaster_scene_max_visited_,
-+      std::nullopt, true, &nodes, &next.truncated, &next.visited,
-+      &next.visual_evidence_available, &next.visual_evidence_truncated);
++      std::nullopt, true, taskmaster_scene_include_layout_, &nodes,
++      &next.truncated, &next.visited, &next.visual_evidence_available,
++      &next.visual_evidence_truncated, &next.layout_evidence_available);
 +  if (!response.IsSuccess()) {
 +    return response;
 +  }
@@ -507,11 +626,20 @@ index de15588..19adbf4 100644
 +    auto serialized = node->Serialize();
 +    if (serialized.size() > kMaxSceneBytes - bytes) {
 +      next.truncated = true;
++      if (next.layout_evidence_available) {
++        next.layout_evidence_available = false;
++      }
 +      break;
 +    }
 +    bytes += serialized.size();
 +    next.nodes.push_back(
 +        TaskmasterSceneNode{node->getNodeId(), std::move(serialized)});
++  }
++  if (initial_nodes) {
++    // Reuse the freshly built protocol nodes for the first full reply. Keep
++    // exactly the same byte-bounded prefix as the retained scene.
++    nodes->resize(next.nodes.size());
++    *initial_nodes = std::move(nodes);
 +  }
 +  if (taskmaster_scene_current_ &&
 +      taskmaster_scene_current_->nodes == next.nodes &&
@@ -519,7 +647,9 @@ index de15588..19adbf4 100644
 +      taskmaster_scene_current_->visual_evidence_available ==
 +          next.visual_evidence_available &&
 +      taskmaster_scene_current_->visual_evidence_truncated ==
-+          next.visual_evidence_truncated) {
++          next.visual_evidence_truncated &&
++      taskmaster_scene_current_->layout_evidence_available ==
++          next.layout_evidence_available) {
 +    taskmaster_scene_current_->visited = next.visited;
 +    return protocol::Response::Success();
 +  }
@@ -540,6 +670,7 @@ index de15588..19adbf4 100644
 +    std::optional<int> max_visited,
 +    std::optional<String> frame_id,
 +    std::optional<String> since_revision,
++    std::optional<bool> include_layout_evidence,
 +    String* revision,
 +    String* mode,
 +    std::unique_ptr<protocol::Array<AXNode>>* nodes,
@@ -549,6 +680,7 @@ index de15588..19adbf4 100644
 +    int* visited,
 +    std::optional<bool>* visual_evidence_available,
 +    std::optional<bool>* visual_evidence_truncated,
++    std::optional<bool>* layout_evidence_available,
 +    std::optional<bool>* refresh_pending) {
 +  if (!roles || roles->empty() || roles->size() > 64) {
 +    return protocol::Response::InvalidParams(
@@ -574,12 +706,15 @@ index de15588..19adbf4 100644
 +  WatchTaskmasterScene(document);
 +  const int node_limit = std::clamp(max_nodes.value_or(512), 1, 1024);
 +  const int visit_limit = std::clamp(max_visited.value_or(12000), 1, 100000);
++  const bool include_layout = include_layout_evidence.value_or(false);
 +  if (!(taskmaster_scene_roles_ == normalized_roles) ||
 +      taskmaster_scene_max_nodes_ != node_limit ||
-+      taskmaster_scene_max_visited_ != visit_limit) {
++      taskmaster_scene_max_visited_ != visit_limit ||
++      taskmaster_scene_include_layout_ != include_layout) {
 +    taskmaster_scene_roles_ = std::move(normalized_roles);
 +    taskmaster_scene_max_nodes_ = node_limit;
 +    taskmaster_scene_max_visited_ = visit_limit;
++    taskmaster_scene_include_layout_ = include_layout;
 +    taskmaster_scene_current_.reset();
 +    taskmaster_scene_previous_.reset();
 +    if (taskmaster_scene_timer_) {
@@ -587,6 +722,7 @@ index de15588..19adbf4 100644
 +    }
 +  }
 +  bool lifecycle_pending = false;
++  std::unique_ptr<protocol::Array<AXNode>> initial_nodes;
 +  if (taskmaster_scene_current_) {
 +    // A synchronous read can arrive before Blink reports the invalidation.
 +    // Only require pre-paint if the retained scene contains visual evidence.
@@ -598,7 +734,8 @@ index de15588..19adbf4 100644
 +        !view->ShouldThrottleRendering()) {
 +      InvalidateTaskmasterScene(document);
 +    }
-+  } else if (auto response = RefreshTaskmasterScene(); !response.IsSuccess()) {
++  } else if (auto response = RefreshTaskmasterScene(&initial_nodes);
++             !response.IsSuccess()) {
 +    return response;
 +  }
 +
@@ -608,9 +745,15 @@ index de15588..19adbf4 100644
 +  *visited = current.visited;
 +  *visual_evidence_available = current.visual_evidence_available;
 +  *visual_evidence_truncated = current.visual_evidence_truncated;
++  *layout_evidence_available = current.layout_evidence_available;
 +  *refresh_pending =
 +      lifecycle_pending ||
 +      (taskmaster_scene_timer_ && taskmaster_scene_timer_->Value().IsActive());
++  if (initial_nodes) {
++    *mode = "full";
++    *nodes = std::move(initial_nodes);
++    return protocol::Response::Success();
++  }
 +  *nodes = std::make_unique<protocol::Array<AXNode>>();
 +  if (since_revision && *since_revision == current.revision) {
 +    *mode = "unchanged";
@@ -666,7 +809,7 @@ index de15588..19adbf4 100644
  protocol::Response InspectorAccessibilityAgent::getRootAXNode(
      std::optional<String> frame_id,
      std::unique_ptr<AXNode>* node) {
-@@ -565,6 +1082,9 @@ void InspectorAccessibilityAgent::ScheduleAXChangeNotification(
+@@ -565,6 +1211,9 @@ void InspectorAccessibilityAgent::ScheduleAXChangeNotification(
 
  void InspectorAccessibilityAgent::AXEventFired(AXObject* ax_object,
                                                 ax::mojom::blink::Event event) {
@@ -676,7 +819,7 @@ index de15588..19adbf4 100644
    if (!enabled_.Get())
      return;
    DCHECK(ax_object->IsIncludedInTree());
-@@ -598,6 +1118,9 @@ bool InspectorAccessibilityAgent::MarkAXObjectDirty(AXObject* ax_object) {
+@@ -598,6 +1247,9 @@ bool InspectorAccessibilityAgent::MarkAXObjectDirty(AXObject* ax_object) {
 
  void InspectorAccessibilityAgent::AXObjectModified(AXObject* ax_object,
                                                     bool subtree) {
@@ -686,7 +829,7 @@ index de15588..19adbf4 100644
    if (!enabled_.Get())
      return;
    DCHECK(ax_object->IsIncludedInTree());
-@@ -642,6 +1165,8 @@ protocol::Response InspectorAccessibilityAgent::enable() {
+@@ -642,6 +1294,8 @@ protocol::Response InspectorAccessibilityAgent::enable() {
  }
 
  protocol::Response InspectorAccessibilityAgent::disable() {
@@ -695,7 +838,7 @@ index de15588..19adbf4 100644
    if (!enabled_.Get())
      return protocol::Response::Success();
    enabled_.Set(false);
-@@ -706,6 +1231,10 @@ void InspectorAccessibilityAgent::Trace(Visitor* visitor) const {
+@@ -706,6 +1360,10 @@ void InspectorAccessibilityAgent::Trace(Visitor* visitor) const {
    visitor->Trace(timers_);
    visitor->Trace(last_sync_times_);
    visitor->Trace(load_complete_needs_processing_);
@@ -707,7 +850,7 @@ index de15588..19adbf4 100644
  }
 
 diff --git a/third_party/blink/renderer/modules/accessibility/inspector_accessibility_agent.h b/third_party/blink/renderer/modules/accessibility/inspector_accessibility_agent.h
-index f97e080..d2cee6e 100644
+index f97e080f1a63415f785cde23deffb909f5958424..41458f4af1a338d712500c1539efa5389f51cb3f 100644
 --- a/third_party/blink/renderer/modules/accessibility/inspector_accessibility_agent.h
 +++ b/third_party/blink/renderer/modules/accessibility/inspector_accessibility_agent.h
 @@ -5,13 +5,19 @@
@@ -746,7 +889,7 @@ index f97e080..d2cee6e 100644
 
    // Protocol methods.
    protocol::Response enable() override;
-@@ -58,6 +66,33 @@ class MODULES_EXPORT InspectorAccessibilityAgent
+@@ -58,6 +66,37 @@ class MODULES_EXPORT InspectorAccessibilityAgent
        std::optional<String> frame_id,
        std::unique_ptr<protocol::Array<protocol::Accessibility::AXNode>>*)
        override;
@@ -756,17 +899,20 @@ index f97e080..d2cee6e 100644
 +      std::optional<int> max_visited,
 +      std::optional<String> frame_id,
 +      std::optional<bool> include_visual_evidence,
++      std::optional<bool> include_layout_evidence,
 +      std::unique_ptr<protocol::Array<protocol::Accessibility::AXNode>>* nodes,
 +      bool* truncated,
 +      int* visited,
 +      std::optional<bool>* visual_evidence_available,
-+      std::optional<bool>* visual_evidence_truncated) override;
++      std::optional<bool>* visual_evidence_truncated,
++      std::optional<bool>* layout_evidence_available) override;
 +  protocol::Response getTaskmasterScene(
 +      std::unique_ptr<protocol::Array<String>> roles,
 +      std::optional<int> max_nodes,
 +      std::optional<int> max_visited,
 +      std::optional<String> frame_id,
 +      std::optional<String> since_revision,
++      std::optional<bool> include_layout_evidence,
 +      String* revision,
 +      String* mode,
 +      std::unique_ptr<protocol::Array<AXNode>>* nodes,
@@ -776,11 +922,12 @@ index f97e080..d2cee6e 100644
 +      int* visited,
 +      std::optional<bool>* visual_evidence_available,
 +      std::optional<bool>* visual_evidence_truncated,
++      std::optional<bool>* layout_evidence_available,
 +      std::optional<bool>* refresh_pending) override;
    protocol::Response getRootAXNode(
        std::optional<String> frame_id,
        std::unique_ptr<protocol::Accessibility::AXNode>* node) override;
-@@ -146,6 +181,28 @@ class MODULES_EXPORT InspectorAccessibilityAgent
+@@ -146,6 +185,30 @@ class MODULES_EXPORT InspectorAccessibilityAgent
      TimerFiredFunction function_;
    };
 
@@ -799,17 +946,19 @@ index f97e080..d2cee6e 100644
 +    int visited = 0;
 +    std::optional<bool> visual_evidence_available;
 +    std::optional<bool> visual_evidence_truncated;
++    std::optional<bool> layout_evidence_available;
 +  };
 +
 +  void WatchTaskmasterScene(Document*);
 +  void InvalidateTaskmasterScene(Document*);
 +  void RefreshTaskmasterSceneAfterDelay(TimerBase*, Document*);
-+  protocol::Response RefreshTaskmasterScene();
++  protocol::Response RefreshTaskmasterScene(
++      std::unique_ptr<protocol::Array<AXNode>>* initial_nodes = nullptr);
 +
    void CompleteQuery(Node* root_dom_node,
                       std::optional<String> accessible_name,
                       std::optional<String> role,
-@@ -179,6 +236,19 @@ class MODULES_EXPORT InspectorAccessibilityAgent
+@@ -179,6 +242,20 @@ class MODULES_EXPORT InspectorAccessibilityAgent
        timers_;
 
    HeapHashSet<WeakMember<Document>> load_complete_needs_processing_;
@@ -821,6 +970,7 @@ index f97e080..d2cee6e 100644
 +  HashSet<String> taskmaster_scene_roles_;
 +  int taskmaster_scene_max_nodes_ = 512;
 +  int taskmaster_scene_max_visited_ = 12000;
++  bool taskmaster_scene_include_layout_ = false;
 +  bool taskmaster_scene_refreshing_ = false;
 +  String taskmaster_scene_session_token_;
 +  uint64_t taskmaster_scene_generation_ = 0;

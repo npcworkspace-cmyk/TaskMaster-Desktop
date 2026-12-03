@@ -3,7 +3,7 @@
 const fs = require('node:fs');
 const files = require('node:fs/promises');
 const path = require('node:path');
-const { randomUUID } = require('node:crypto');
+const { createHash, randomUUID } = require('node:crypto');
 const { createJobWorker } = require('./job-worker.cjs');
 
 const MAX_SCRIPT_BYTES = 256 * 1024;
@@ -12,6 +12,21 @@ const DEFAULT_JOB_DURATION = 2 * 60 * 60 * 1000;
 const MAX_JOB_DURATION = 24 * 60 * 60 * 1000;
 const PROJECT_FIELDS = ['purpose', 'range', 'stop', 'output', 'recovery'];
 const ACTIVE_STATES = new Set(['running', 'stopping']);
+const RESUMABLE_STATES = new Set(['interrupted', 'stopped', 'failed']);
+const VERSION_STATES = new Set(['completed', ...RESUMABLE_STATES]);
+const MAX_SCRIPT_VERSIONS = 5;
+const SCRIPT_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
+
+function hashScript(value) { return createHash('sha256').update(value).digest('hex'); }
+
+function workflowId(project) {
+  const normalize = value => String(value ?? '').normalize('NFC').trim().replace(/\s+/g, ' ');
+  return hashScript(JSON.stringify([normalize(project?.purpose).toLowerCase(), normalize(project?.range)]));
+}
+
+function scriptExpiry(record) {
+  return (Date.parse(record.updatedAt) || Date.parse(record.createdAt)) + SCRIPT_RETENTION_MS;
+}
 
 function acceptedProject(project) {
   if (project?.background !== true || project.customLogic !== true) {
@@ -91,11 +106,17 @@ class JobManager {
     this.getWindow = getWindow;
     this.onChange = onChange;
     this.records = new Map();
+    this.scriptCopies = new Map();
     this.runs = new Map();
     this.pending = new Map();
     this.closing = false;
     fs.mkdirSync(this.root, { recursive: true });
+    this.managedRoot = fs.realpathSync(this.root);
     this.loadRecords();
+    this.loadScriptCopies();
+    this.pruneScripts();
+    this.scriptCleanup = setInterval(() => this.pruneScripts(), 60 * 60 * 1000);
+    this.scriptCleanup.unref();
   }
 
   list(id) {
@@ -109,20 +130,84 @@ class JobManager {
     return this.pending.has(id) || [...this.runs.values()].some(({ record }) => record.windowId === id);
   }
 
+  profileForWindow(id) {
+    const window = typeof id === 'string' && id ? this.getWindow(id) : null;
+    if (!window) throw new Error('找不到指定的浏览器窗口。');
+    return window.profileId || id;
+  }
+
+  versionGroups(now = Date.now(), profileId) {
+    const groups = new Map();
+    const candidates = [...this.scriptCopies.keys()].map(id => this.records.get(id))
+      .filter(record => VERSION_STATES.has(record.status) && scriptExpiry(record) > now &&
+        (profileId === undefined || (record.profileId || record.windowId) === profileId))
+      .sort((left, right) => right.createdAt.localeCompare(left.createdAt) ||
+        (right.updatedAt || '').localeCompare(left.updatedAt || '') || right.id.localeCompare(left.id));
+    for (const record of candidates) {
+      const workflow = workflowId(record.project);
+      const key = (record.profileId || record.windowId) + ':' + workflow;
+      let group = groups.get(key);
+      if (!group) {
+        group = { workflowId: workflow, purpose: record.project?.purpose, range: record.project?.range, versions: new Map() };
+        groups.set(key, group);
+      }
+      const hash = this.scriptCopies.get(record.id);
+      if (group.versions.size < MAX_SCRIPT_VERSIONS && !group.versions.has(hash) && fs.existsSync(this.scriptFile(record.id))) {
+        group.versions.set(hash, record);
+      }
+    }
+    return [...groups.values()].filter(group => group.versions.size);
+  }
+
+  scriptVersions(id) {
+    const profileId = this.profileForWindow(id);
+    const workflows = this.versionGroups(Date.now(), profileId).map(({ versions, ...group }) => ({
+      ...group, versions: [...versions].map(([hash, record]) => ({
+        jobId: record.id, filename: record.filename, hash, status: record.status,
+        createdAt: record.createdAt, expiresAt: new Date(scriptExpiry(record)).toISOString(),
+      })),
+    }));
+    return { profileId, workflows };
+  }
+
   async submit({ id, filename, project } = {}) {
+    return this.acceptScript({ id, filename, project, sourcePath: filename });
+  }
+
+  async rerunScript({ id, jobId } = {}) {
+    this.checkGate(id);
+    const { profileId, workflows } = this.scriptVersions(id);
+    const version = workflows.flatMap(group => group.versions).find(entry => entry.jobId === jobId);
+    if (!version) throw new Error('找不到此 Profile 可复用的脚本版本。');
+    const record = this.records.get(jobId);
+    return this.acceptScript({ id, filename: record.filename, project: record.project, profileId,
+      sourcePath: this.scriptFile(jobId), sourceHash: version.hash, reusedFrom: jobId });
+  }
+
+  async acceptScript({ id, filename, project, sourcePath, sourceHash, reusedFrom, profileId = this.profileForWindow(id) }) {
     this.checkGate(id);
     if (this.owns(id)) throw new Error('当前窗口已有后台任务。');
     const plan = acceptedProject(project);
+    const checkProfile = () => {
+      if (this.profileForWindow(id) !== profileId) throw new Error('当前窗口的 Profile 已切换，请重新指定脚本。');
+      return this.checkGate(id);
+    };
     const pending = Promise.withResolvers();
     this.pending.set(id, pending.promise);
+    let unacceptedCopy;
     try {
-      const source = await readScript(filename, () => this.checkGate(id));
-      this.checkGate(id);
+      const source = await readScript(sourcePath, checkProfile);
+      const scriptHash = hashScript(source);
+      if (sourceHash && scriptHash !== sourceHash) throw new Error('保存的脚本版本已发生变化。');
+      checkProfile();
       const time = new Date().toISOString();
       const record = {
         id: randomUUID(),
         windowId: id,
+        profileId,
         filename: path.basename(filename),
+        scriptHash,
+        ...(reusedFrom ? { reusedFrom } : {}),
         project: plan,
         status: 'running',
         createdAt: time,
@@ -133,14 +218,18 @@ class JobManager {
         resultFile: null,
       };
       await files.mkdir(this.directory(record.id), { mode: 0o700 });
-      await files.writeFile(path.join(this.directory(record.id), 'script.mjs'), source, { mode: 0o600 });
-      const engine = this.checkGate(id);
+      unacceptedCopy = this.scriptFile(record.id);
+      await files.writeFile(unacceptedCopy, source, { mode: 0o600 });
+      const engine = checkProfile();
       await this.save(record);
+      unacceptedCopy = undefined;
       this.records.set(record.id, record);
+      this.scriptCopies.set(record.id, scriptHash);
       this.start(record, engine, source);
       this.emit(record);
       return publicRecord(record);
     } finally {
+      if (unacceptedCopy) await files.unlink(unacceptedCopy).catch(() => {});
       this.pending.delete(id);
       pending.resolve();
     }
@@ -150,14 +239,16 @@ class JobManager {
     this.checkGate(id);
     if (this.owns(id)) throw new Error('当前窗口已有后台任务。');
     const record = this.records.get(jobId);
-    if (!record || record.windowId !== id || !['interrupted', 'stopped', 'failed'].includes(record.status)) {
+    if (!record || record.windowId !== id || !RESUMABLE_STATES.has(record.status)) {
       throw new Error('找不到此窗口可继续的后台任务。');
     }
     if (record.checkpoint === null) throw new Error('此任务没有已保存的断点。');
     const pending = Promise.withResolvers();
     this.pending.set(id, pending.promise);
     try {
-      const source = await readScript(path.join(this.directory(jobId), 'script.mjs'), () => this.checkGate(id));
+      const source = await readScript(this.scriptFile(jobId), () => this.checkGate(id));
+      const expectedHash = this.scriptCopies.get(jobId);
+      if (expectedHash && hashScript(source) !== expectedHash) throw new Error('保存的脚本版本已发生变化。');
       const engine = this.checkGate(id);
       record.status = 'running';
       record.error = null;
@@ -180,6 +271,7 @@ class JobManager {
 
   async close() {
     this.closing = true;
+    clearInterval(this.scriptCleanup);
     await Promise.all(this.pending.values());
     await Promise.all([...this.runs.values()].map((run) => this.finish(run, 'interrupted')));
   }
@@ -188,11 +280,13 @@ class JobManager {
     return path.join(this.root, id);
   }
 
+  scriptFile(id) { return path.join(this.directory(id), 'script.mjs'); }
+
   checkGate(id) {
     if (this.closing) throw new Error('任务大师正在关闭。');
     const window = typeof id === 'string' && id ? this.getWindow(id) : null;
     if (!window) throw new Error('找不到指定的浏览器窗口。');
-    if (window.batchEnabled !== true) throw new Error('请先在当前浏览器窗口点击「打开批量模式」。');
+    if (window.batchEnabled !== true) throw new Error('请先将此 Profile 切换到「批量采集」。');
     const engine = window.engine ?? window;
     if (typeof engine.observe !== 'function' || typeof engine.act !== 'function') {
       throw new Error('当前窗口的浏览器还没有准备好。');
@@ -216,6 +310,36 @@ class JobManager {
         this.records.set(record.id, record);
       } catch (error) {
         if (error.code !== 'ENOENT' && !(error instanceof SyntaxError)) throw error;
+      }
+    }
+  }
+
+  loadScriptCopies() {
+    for (const record of this.records.values()) {
+      const filename = this.scriptFile(record.id);
+      try {
+        const info = fs.lstatSync(filename);
+        if (!info.isFile() || info.size > MAX_SCRIPT_BYTES) continue;
+        const hash = /^[a-f0-9]{64}$/.test(record.scriptHash) ? record.scriptHash : hashScript(fs.readFileSync(filename, 'utf8'));
+        this.scriptCopies.set(record.id, hash);
+      } catch { /* Legacy and already-pruned jobs may no longer have a local script copy. */ }
+    }
+  }
+
+  pruneScripts() {
+    const retained = new Set(this.versionGroups().flatMap(group => [...group.versions.values()].map(record => record.id)));
+    for (const id of this.scriptCopies.keys()) {
+      const record = this.records.get(id);
+      if (retained.has(id) || !VERSION_STATES.has(record.status) || !Number.isFinite(scriptExpiry(record)) ||
+          (RESUMABLE_STATES.has(record.status) && record.checkpoint !== null && record.checkpoint !== undefined)) continue;
+      try {
+        const directory = fs.realpathSync(this.directory(id));
+        if (directory !== path.join(this.managedRoot, id)) continue;
+        fs.unlinkSync(path.join(directory, 'script.mjs'));
+        this.scriptCopies.delete(id);
+      } catch (error) {
+        if (error.code === 'ENOENT') this.scriptCopies.delete(id);
+        // A locked managed copy can be retried during the next cleanup pass.
       }
     }
   }
@@ -334,6 +458,7 @@ class JobManager {
         record.error = String(error.message).slice(0, 2000);
       } finally {
         this.runs.delete(record.id);
+        this.pruneScripts();
         this.emit(record);
       }
     });

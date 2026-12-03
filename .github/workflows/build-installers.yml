@@ -1,0 +1,76 @@
+name: Build installers
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Windows x64
+            runner: windows-2025
+            artifact: task-run-windows-x64
+            files: dist/*-x64-Setup.exe
+          - name: macOS Apple silicon
+            runner: macos-15
+            arch: arm64
+            artifact: task-run-macos-arm64
+            files: dist/*-mac-arm64.dmg
+          - name: macOS Intel
+            runner: macos-15-intel
+            arch: x64
+            artifact: task-run-macos-x64
+            files: dist/*-mac-x64.dmg
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '22'
+          cache: npm
+      - run: npm ci
+      - run: npm test
+      - name: Build the Windows installer
+        if: runner.os == 'Windows'
+        run: npm run dist -- --publish never
+      - name: Build the macOS disk image
+        if: runner.os == 'macOS'
+        run: npm run dist:mac -- --${{ matrix.arch }} --publish never
+      - name: Start the packaged Windows app
+        if: runner.os == 'Windows'
+        run: node test/packaged-startup.cjs 'dist/win-unpacked/TaskMaster Desktop.exe' 'dist/win-unpacked/resources/app.asar'
+      - name: Mount, verify and start the macOS app
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          TARGET_ARCH: ${{ matrix.arch }}
+        run: |
+          shopt -s nullglob
+          images=(dist/*-mac-"$TARGET_ARCH".dmg)
+          test "${#images[@]}" -eq 1
+          mountpoint=$(mktemp -d "$RUNNER_TEMP/task-run.XXXXXX")
+          hdiutil attach "${images[0]}" -nobrowse -readonly -mountpoint "$mountpoint"
+          trap 'hdiutil detach "$mountpoint" -quiet' EXIT
+          bundle="$mountpoint/TaskMaster Desktop.app"
+          binary="$bundle/Contents/MacOS/TaskMaster Desktop"
+          lipo -verify_arch "$(uname -m)" "$binary"
+          codesign --verify --deep --strict "$bundle"
+          node test/packaged-startup.cjs "$binary" "$bundle/Contents/Resources/app.asar"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ matrix.artifact }}
+          path: ${{ matrix.files }}
+          if-no-files-found: error
+          compression-level: 0

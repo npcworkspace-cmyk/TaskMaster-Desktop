@@ -12,13 +12,15 @@ function selectorValue(value) {
 function extractionOptions(options) {
   const selector = selectorValue(options.selector);
   const entries = Object.entries(options.fields || {});
-  if (!entries.length || entries.length > 16) throw Error('Declare 1 to 16 extraction fields.');
+  if (!entries.length || entries.length > 16) {
+    throw Object.assign(new Error('Declare 1 to 16 extraction fields.'), { code: 'invalid_fields' });
+  }
   const fields = entries.map(([name, spec]) => {
     if (!/^[\p{L}\p{N}_-]{1,48}$/u.test(name) || !spec || !fieldTypes.has(spec.type)) {
-      throw Error('Each field needs a valid name and type.');
+      throw Object.assign(new Error('Each field needs a valid name and type.'), { code: 'invalid_fields' });
     }
     if (spec.type === 'attribute' && !/^[a-z][a-z0-9:_-]{0,59}$/i.test(spec.attribute || '')) {
-      throw Error('Attribute fields require a valid HTML attribute name.');
+      throw Object.assign(new Error('Attribute fields require a valid HTML attribute name.'), { code: 'invalid_fields' });
     }
     return [name, { type: spec.type, selector: spec.selector ? selectorValue(spec.selector) : '', attribute: spec.attribute }];
   });

@@ -1,6 +1,6 @@
 {
   "name": "taskmaster-desktop",
-  "version": "0.2.5",
+  "version": "0.3.6",
   "private": true,
   "description": "Task Master desktop browser for interactive agents",
   "main": "src/main.cjs",
@@ -11,7 +11,8 @@
     "test:frames": "electron test/oopif-smoke.cjs",
     "test:semantic": "electron test/semantic-smoke.cjs",
     "test:focused": "electron test/focused-smoke.cjs",
-    "dist": "electron-builder --win nsis --x64"
+    "dist": "electron-builder --win nsis --x64",
+    "dist:mac": "electron-builder --mac dmg"
   },
   "devDependencies": {
     "electron": "45.5.0",
@@ -28,16 +29,25 @@
       "src/**/*",
       "tools/**/*",
       "test/desktop-smoke.cjs",
+      "test/realtime-smoke.cjs",
       "package.json"
     ],
-    "extraResources": [
-      {
-        "from": "tools/taskmaster.cmd",
-        "to": "taskmaster.cmd"
-      }
-    ],
     "win": {
-      "target": "nsis"
+      "target": "nsis",
+      "extraResources": [
+        {
+          "from": "tools/taskmaster.cmd",
+          "to": "taskmaster.cmd"
+        }
+      ]
+    },
+    "mac": {
+      "target": "dmg",
+      "category": "public.app-category.productivity",
+      "artifactName": "TaskMaster-Desktop-${version}-mac-${arch}.${ext}",
+      "identity": "-",
+      "entitlements": "build/entitlements.mac.plist",
+      "entitlementsInherit": "build/entitlements.mac.plist"
     },
     "nsis": {
       "oneClick": true,

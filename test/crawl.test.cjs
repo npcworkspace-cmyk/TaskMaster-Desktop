@@ -22,7 +22,7 @@ async function until(check, limit = 5000) {
 async function fixture(t, route, options) {
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'taskmaster-crawl-'));
   const root = path.join(directory, 'data');
-  const windows = { a: { batchEnabled: true }, b: { batchEnabled: false } };
+  const windows = { a: { collectionEnabled: true, batchEnabled: false }, b: { collectionEnabled: false, batchEnabled: true } };
   const counts = new Map();
   const server = http.createServer((req, res) => {
     counts.set(req.url, (counts.get(req.url) || 0) + 1);
@@ -76,10 +76,10 @@ test('manual per-window gate, streamed JSON and HTML, scoped links and redirects
   });
   const project = { seeds: [base + '/site', base + '/site#duplicates-removed'],
     followLinks: true, scope: [base + '/site'], maxPages: 10, maxBytes: 1024 };
-  await assert.rejects(crawler.submit({ id: 'b', project }), /打开批量模式/);
+  await assert.rejects(crawler.submit({ id: 'b', project }), /打开采集模式/);
   assert.equal(counts.size, 0);
   const job = await crawler.submit({ id: 'a', project });
-  windows.a.batchEnabled = false;
+  windows.a.collectionEnabled = false;
   const finished = await completed(crawler, job.id);
   assert.equal(finished.status, 'completed', finished.error);
   assert.equal(finished.progress.done, 5);
@@ -184,11 +184,11 @@ test('resume repairs an incomplete WAL tail and ignores stale metadata without c
   const recovered = create();
   t.after(() => recovered.close());
   assert.equal(recovered.list('a')[0].status, 'interrupted');
-  windows.b.batchEnabled = true;
+  windows.b.collectionEnabled = true;
   await assert.rejects(recovered.resume({ id: 'b', jobId: job.id }), /找不到此窗口/);
-  windows.a.batchEnabled = false;
-  await assert.rejects(recovered.resume({ id: 'a', jobId: job.id }), /打开批量模式/);
-  windows.a.batchEnabled = true;
+  windows.a.collectionEnabled = false;
+  await assert.rejects(recovered.resume({ id: 'a', jobId: job.id }), /打开采集模式/);
+  windows.a.collectionEnabled = true;
   await recovered.resume({ id: 'a', jobId: job.id });
   const finish = await completed(recovered, job.id);
   assert.equal(finish.status, 'completed', finish.error);
@@ -235,6 +235,7 @@ test('only invokes the explicitly selected Chromium bridge and checks the bridge
       calls.push(options);
       assert.equal(options.inScope(options.url), true);
       assert.equal(options.inScope(new URL('/outside', options.url).href), false);
+      assert.deepEqual(options.scope, [{ origin: new URL(options.url).origin, pathname: '/site' }]);
       return { url: options.url, status: 200, title: 'Rendered', text: 'Dynamically loaded result', links: [] };
     },
   });

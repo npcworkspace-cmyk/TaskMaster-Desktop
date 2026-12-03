@@ -66,3 +66,87 @@ test('capture retries oversized images within a bound and returns no image after
   roi.verify = () => { if (++checks === 2) throw Object.assign(Error('new revision'), { code: 'stale_ref' }); };
   await assert.rejects(captureRegion({ engine, options }), { code: 'stale_ref' });
 });
+
+test('parked capture copies only the viewport crop and scales the actual bitmap', async () => {
+  const calls = [];
+  const mockImage = (width, height) => ({
+    isEmpty: () => false,
+    getSize: () => ({ width, height }),
+    crop(bounds) {
+      calls.push({ crop: bounds });
+      return mockImage(bounds.width, bounds.height);
+    },
+    resize(size) {
+      calls.push({ resize: size });
+      return mockImage(size.width, size.height);
+    },
+    toJPEG(quality) {
+      calls.push({ quality });
+      return header(width, height);
+    },
+  });
+  const rect = { x: 5.25, y: 9.5, width: 24, height: 15.5 };
+  const engine = {
+    presented: false,
+    contents: {
+      getZoomFactor: () => 1.25,
+      capturePage(rect, options) {
+        calls.push({ rect, options });
+        return mockImage(62, 42);
+      },
+    },
+    resolveCaptureRegion: () => ({ revision: 'parked-1', rect, viewport: { width: 100, height: 100, scale: 1 },
+      scroll: { x: 180, y: 360 }, verify: () => { calls.push('verify'); } }),
+    command() { assert.fail('Parked native capture should complete without CDP pixel capture'); },
+  };
+  const result = await captureRegion({ engine, options: { rect, revision: 'parked-1', maxWidth: 30 } });
+  assert.deepEqual(calls, [
+    'verify',
+    { rect: { x: 6, y: 11, width: 31, height: 21 }, options: { stayHidden: true } },
+    { crop: { x: 1, y: 2, width: 60, height: 39 } },
+    { resize: { width: 30, height: 19 } },
+    { quality: 60 },
+    'verify',
+  ]);
+  assert.deepEqual(result.rect, rect);
+  assert.deepEqual(jpegDimensions(Buffer.from(result.data, 'base64')), { width: 30, height: 19 });
+
+  const resolve = engine.resolveCaptureRegion;
+  let checks = 0;
+  engine.resolveCaptureRegion = () => ({
+    ...resolve(),
+    verify: () => {
+      if (++checks === 2) throw Object.assign(Error('The target moved'), { code: 'stale_ref' });
+    },
+  });
+  await assert.rejects(captureRegion({ engine, options: { rect, revision: 'parked-1', maxWidth: 30 } }),
+    { code: 'stale_ref' });
+});
+
+test('parked copy failure falls back to CDP only after rechecking capture geometry', async () => {
+  const calls = [];
+  const rect = { x: 6, y: 11, width: 20, height: 16 };
+  const resolved = { revision: 'parked-2', rect, viewport: { width: 100, height: 100 },
+    scroll: { x: 0, y: 23 }, verify: () => { calls.push('verify'); } };
+  const engine = {
+    presented: false,
+    contents: { capturePage() { calls.push('native'); throw Error('Surface unavailable'); } },
+    resolveCaptureRegion: () => resolved,
+    command(method, { clip }) {
+      calls.push({ method, clip });
+      return { data: header(20, 16).toString('base64') };
+    },
+  };
+  const options = { rect, revision: resolved.revision };
+  assert.equal((await captureRegion({ engine, options })).width, 20);
+  assert.deepEqual(calls.splice(0), ['verify', 'native', 'verify',
+    { method: 'Page.captureScreenshot', clip: { x: 6, y: 34, width: 20, height: 16, scale: 1 } }, 'verify']);
+
+  let checks = 0;
+  resolved.verify = () => {
+    calls.push('verify');
+    if (++checks === 2) throw Object.assign(Error('The viewport changed'), { code: 'stale_ref' });
+  };
+  await assert.rejects(captureRegion({ engine, options }), { code: 'stale_ref' });
+  assert.deepEqual(calls, ['verify', 'native', 'verify']);
+});

@@ -1,19 +1,23 @@
 'use strict';
 
 const { BrowserWindow, session } = require('electron');
+const { cleanUrl, withinScope, SECRET } = require('./crawl-url.cjs');
 
-function readPage({ ready, textLimit }) {
+function readPage({ ready, textLimit, scope }) {
   function content() {
-    const links = [];
-    for (const link of document.querySelectorAll('a[href]')) {
-      const href = link.href;
-      if (/^https?:\/\//i.test(href)) links.push(href);
-      if (links.length === 240) break;
+    const links = new Set();
+    const base = document.baseURI;
+    for (const group of [document.querySelectorAll('link[rel~="next"][href]'), document.links]) {
+      for (const link of group) {
+        if (links.size >= 240) break;
+        const href = cleanUrl(link.getAttribute('href'), base);
+        if (href && withinScope(href, scope)) links.add(href);
+      }
     }
     return {
       title: document.title.slice(0, 300),
       text: (document.body?.innerText || '').replace(/\s+/g, ' ').trim().slice(0, textLimit),
-      links
+      links: [...links]
     };
   }
   if (!ready || document.querySelector(ready)) return content();
@@ -26,6 +30,29 @@ function readPage({ ready, textLimit }) {
     });
     observer.observe(document, { subtree: true, childList: true, attributes: true });
   });
+}
+
+function pageExpression(args) {
+  return `(() => {
+    const SECRET = ${SECRET};
+    const cleanUrl = ${cleanUrl};
+    const withinScope = ${withinScope};
+    return (${readPage})(${JSON.stringify(args)});
+  })()`;
+}
+
+async function readBeforeLoad(tab, expression) {
+  const protocol = tab.debugger;
+  if (!protocol.isAttached()) protocol.attach('1.3');
+  const { frameTree } = await protocol.sendCommand('Page.getFrameTree');
+  const { executionContextId } = await protocol.sendCommand('Page.createIsolatedWorld', {
+    frameId: frameTree.frame.id, worldName: 'TaskMaster.crawl',
+  });
+  const { result, exceptionDetails } = await protocol.sendCommand('Runtime.evaluate', {
+    contextId: executionContextId, expression, awaitPromise: true, returnByValue: true,
+  });
+  if (exceptionDetails || !result?.value) throw Error('Crawler could not read the document or readiness selector.');
+  return result.value;
 }
 
 class CrawlBrowserPool {
@@ -100,37 +127,71 @@ class CrawlBrowserPool {
     this.release(worker);
   }
 
-  async page({ jobId, url, inScope, signal, maxBytes, readySelector, requestTimeoutMs }) {
-    if (typeof inScope !== 'function' || !inScope(url) || !jobId) throw Error('Crawler browser scope is invalid.');
+  async page({ jobId, url, inScope, scope, signal, maxBytes, readySelector, requestTimeoutMs }) {
+    if (typeof inScope !== 'function' || !inScope(url) || !Array.isArray(scope) || !jobId) throw Error('Crawler browser scope is invalid.');
     const deadline = AbortSignal.timeout(Math.max(1000, Math.min(60000, requestTimeoutMs || 15000)));
     signal = signal ? AbortSignal.any([signal, deadline]) : deadline;
     const worker = await this.acquire(jobId, signal);
     worker.scope = inScope;
     const tab = worker.window.webContents;
     let status = 0;
-    const onNavigation = (_event, _url, code) => { status = code; };
+    let generation = 0;
+    let committedGeneration = -1;
+    let reusable = false;
+    const { promise: documentReady, resolve: ready } = Promise.withResolvers();
+    const onStart = ({ isMainFrame, isSameDocument }) => {
+      if (isMainFrame && !isSameDocument) generation += 1;
+    };
+    const onNavigation = (_event, _url, code) => {
+      status = code;
+      committedGeneration = generation;
+      if (code >= 300) ready();
+    };
+    const onDomReady = () => {
+      if (generation === committedGeneration) ready();
+    };
     const { promise: interrupted, reject } = Promise.withResolvers();
     const onAbort = () => reject(signal.reason);
     signal.addEventListener('abort', onAbort, { once: true });
+    tab.on('did-start-navigation', onStart);
     tab.on('did-navigate', onNavigation);
+    tab.on('dom-ready', onDomReady);
     try {
       signal.throwIfAborted();
-      await Promise.race([tab.loadURL(url), interrupted]);
+      const loaded = tab.loadURL(url);
+      await Promise.race(readySelector ? [loaded, documentReady, interrupted] : [loaded, interrupted]);
       const visited = tab.getURL();
       if (!inScope(visited)) throw Error('Crawler browser navigation left the requested scope.');
-      const args = { ready: readySelector || '', textLimit: Math.max(1, Math.floor(maxBytes / 4)) };
-      const result = await Promise.race([tab.executeJavaScriptInIsolatedWorld(1001, [{
-        code: `(${readPage.toString()})(${JSON.stringify(args)})`
-      }]), interrupted]);
-      if (tab.getURL() !== visited) throw Error('Crawler browser page navigated during extraction.');
-      this.release(worker);
+      const committed = committedGeneration;
+      const checkDocument = () => {
+        signal.throwIfAborted();
+        if (tab.getURL() !== visited || generation !== committed || committedGeneration !== committed) {
+          throw Error('Crawler browser page navigated during extraction.');
+        }
+      };
+      checkDocument();
+      let result;
+      if (!status || (status >= 200 && status < 300)) {
+        const expression = pageExpression({ ready: readySelector || '', scope, textLimit: Math.max(1, Math.floor(maxBytes / 4)) });
+        result = await Promise.race([readySelector ? readBeforeLoad(tab, expression) :
+          tab.executeJavaScriptInIsolatedWorld(1001, [{ code: expression }]), interrupted]);
+        checkDocument();
+      }
+      if (tab.isLoading()) {
+        tab.stop();
+        await Promise.race([loaded.catch(() => {}), interrupted]);
+      }
+      reusable = true;
       return { url: visited, status: status || 200, ...result };
-    } catch (error) {
-      this.destroy(worker);
-      throw error;
     } finally {
       signal.removeEventListener('abort', onAbort);
-      if (!tab.isDestroyed()) tab.off('did-navigate', onNavigation);
+      if (!tab.isDestroyed()) {
+        tab.off('did-start-navigation', onStart);
+        tab.off('did-navigate', onNavigation);
+        tab.off('dom-ready', onDomReady);
+      }
+      if (reusable) this.release(worker);
+      else this.destroy(worker);
     }
   }
 

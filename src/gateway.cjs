@@ -5,17 +5,25 @@ const path = require('node:path');
 const os = require('node:os');
 const fs = require('node:fs/promises');
 const { randomBytes, timingSafeEqual } = require('node:crypto');
+const { SNAPSHOT_ACTIONS, RECEIPT_ACTIONS, projectBrowserResponse } = require('./browser-response.cjs');
 
 const HOST = '127.0.0.1';
 const ROUTE = '/command';
+const HEALTH = '/health';
 const MAX_REQUEST = 128 * 1024;
 const MAX_RESPONSE = 768 * 1024;
-const ACTIONS = new Set(['list', 'observe', 'find', 'wait', 'capture', 'extract', 'feed', 'act', 'batch', 'status',
-  'crawl', 'crawlRows', 'jobs', 'submitJob', 'resumeJob', 'stopJob']);
+const CLICK_MATCH_ROLES = ['button', 'link', 'disclosuretriangle'];
+const PROFILE_VALUE_LIMIT = 80;
+const COLLECTION_REASON_LIMIT = 400;
+const AGENT_NAME_LIMIT = 64;
+const ACTIONS = new Set(['list', 'profiles', 'open', 'service', 'requestCollection', 'waitCollection',
+  'observe', 'find', 'wait', 'capture', 'extract', 'feed', 'act', 'batch', 'status', 'requestVerification', 'waitHandoff',
+  'crawl', 'crawlRows', 'jobs', 'submitJob', 'resumeJob', 'stopJob', 'scriptVersions', 'rerunScript']);
 
 function defaultEndpointFile(env = process.env) {
   if (env.TASKMASTER_ENDPOINT_FILE) return path.resolve(env.TASKMASTER_ENDPOINT_FILE);
-  const base = env.APPDATA || path.join(os.homedir(), '.config');
+  const base = process.platform === 'darwin' ? path.join(os.homedir(), 'Library', 'Application Support') :
+    env.APPDATA || path.join(os.homedir(), '.config');
   return path.join(base, 'TaskMaster Desktop', 'endpoint.json');
 }
 
@@ -41,7 +49,77 @@ function authorized(header, expected) {
   return actual.length === expected.length && timingSafeEqual(actual, expected);
 }
 
-async function startGateway({ dispatch, endpointFile = defaultEndpointFile() }) {
+function nonemptyText(value) {
+  return typeof value === 'string' && Boolean(value.trim());
+}
+
+function agentName(value) {
+  if (typeof value !== 'string') return '';
+  const clean = value.normalize('NFKC')
+    .replace(/\b(?:[a-z][a-z0-9+.-]*:\/\/|mailto:)[^\s]+/gi, '')
+    .replace(/\b(?:sk[-_]|pk[-_]|ghp_|github_pat_|xox[a-z]-)[\w-]{10,}/gi, '')
+    .replace(/[^\p{L}\p{N}\p{M}\s_.():·—–-]/gu, ' ')
+    .replace(/\s+/g, ' ').trim();
+  return Array.from(clean).slice(0, AGENT_NAME_LIMIT).join('');
+}
+
+function headerClient(headers) {
+  const id = headers['x-taskmaster-agent-id'];
+  const label = headers['x-taskmaster-agent-name'];
+  if (typeof id !== 'string' || !/^[a-z\d_-]{1,80}$/i.test(id) ||
+      typeof label !== 'string' || label.length > AGENT_NAME_LIMIT * 12) return null;
+  try {
+    const name = agentName(decodeURIComponent(label));
+    return name ? { id, name } : null;
+  } catch {
+    return null;
+  }
+}
+
+function activityWindow(value) {
+  return typeof value === 'string' && /^[a-z\d_-]{1,128}$/i.test(value) ? value : undefined;
+}
+
+function failedOutcome(result) {
+  return result?.ok === false || result?.verified === false;
+}
+
+function optionalText(value, max) {
+  return value === undefined || (nonemptyText(value) && value.length <= max);
+}
+
+function validateServiceAction(action, args) {
+  if ((action === 'profiles' || action === 'service') && Object.keys(args).length) {
+    return action + ' does not take any arguments';
+  }
+  if (action === 'open' && (Object.keys(args).some(key => !['url', 'profile', 'newProfile'].includes(key)) ||
+      !optionalText(args.url, 4096) || !optionalText(args.profile, PROFILE_VALUE_LIMIT) ||
+      !optionalText(args.newProfile, PROFILE_VALUE_LIMIT) || (args.profile !== undefined && args.newProfile !== undefined))) {
+    return 'open expects at most one existing profile or new profile name and an optional URL';
+  }
+  if (action === 'requestCollection' && (Object.keys(args).some(key => !['id', 'reason'].includes(key)) ||
+      !nonemptyText(args.id) || args.id.length > 128 || !nonemptyText(args.reason) || args.reason.length > COLLECTION_REASON_LIMIT)) {
+    return 'requestCollection expects a window ID and a reason of up to 400 characters';
+  }
+}
+
+function validMatch(match, roles) {
+  return Boolean(match && typeof match === 'object' &&
+    Object.keys(match).every(key => ['name', 'role', 'context', 'frameId'].includes(key)) &&
+    nonemptyText(match.name) && match.name.length <= 200 && roles.includes(match.role) &&
+    (match.context === undefined || (nonemptyText(match.context) && match.context.length <= 200)) &&
+    (match.frameId === undefined || (nonemptyText(match.frameId) && match.frameId.length <= 128)));
+}
+
+function validClickMatch(args) {
+  const { type, match, waitFor } = args;
+  if (type !== 'click' || Object.hasOwn(args, 'ref') || !validMatch(match, CLICK_MATCH_ROLES)) return false;
+  return nonemptyText(waitFor) || Boolean(waitFor && typeof waitFor === 'object' &&
+    (nonemptyText(waitFor.text) || nonemptyText(waitFor.url) || nonemptyText(waitFor.selector) ||
+      waitFor.download === true || nonemptyText(waitFor.download)));
+}
+
+async function startGateway({ dispatch, endpointFile = defaultEndpointFile(), onClientActivity }) {
   if (typeof dispatch !== 'function') throw new TypeError('dispatch must be a function');
   await fs.mkdir(path.dirname(endpointFile), { recursive: true, mode: 0o700 });
 
@@ -52,6 +130,10 @@ async function startGateway({ dispatch, endpointFile = defaultEndpointFile() }) 
     if (request.headers.host !== `${HOST}:${port}` || request.headers.origin ||
         !authorized(request.headers.authorization, authorization)) {
       reply(response, 403, { error: 'Local gateway authorization failed' });
+      return;
+    }
+    if (request.method === 'GET' && request.url === HEALTH) {
+      reply(response, 200, { ready: true });
       return;
     }
     if (request.method !== 'POST' || request.url !== ROUTE) {
@@ -87,10 +169,63 @@ async function startGateway({ dispatch, endpointFile = defaultEndpointFile() }) 
         reply(response, 400, { error: 'Unknown or invalid browser command' });
         return;
       }
+      const { geometry, receiptOnly, ...browserArgs } = args;
+      if (geometry !== undefined && (typeof geometry !== 'boolean' || !SNAPSHOT_ACTIONS.has(action))) {
+        reply(response, 400, { error: 'geometry must be a boolean on observe, find, act, wait, or batch' });
+        return;
+      }
+      if (receiptOnly !== undefined && (typeof receiptOnly !== 'boolean' || !RECEIPT_ACTIONS.has(action))) {
+        reply(response, 400, { error: 'receiptOnly must be a boolean on act or wait' });
+        return;
+      }
+      const serviceError = validateServiceAction(action, browserArgs);
+      if (serviceError) {
+        reply(response, 400, { error: serviceError });
+        return;
+      }
+      if (action === 'find' && ((browserArgs.exact !== undefined && typeof browserArgs.exact !== 'boolean') ||
+          (browserArgs.context !== undefined && (typeof browserArgs.context !== 'string' ||
+            !browserArgs.context.trim() || browserArgs.context.length > 200)))) {
+        reply(response, 400, { error: 'find expects a boolean exact and a nonempty context of up to 200 characters' });
+        return;
+      }
+      if (action === 'act' && browserArgs.type === 'setChecked') {
+        if (!validMatch(browserArgs.match, ['checkbox']) || typeof browserArgs.checked !== 'boolean' ||
+            Object.hasOwn(browserArgs, 'ref') || Object.hasOwn(browserArgs, 'waitFor')) {
+          reply(response, 400, { error: 'Use a named checkbox and a boolean checked value for setChecked. The action verifies its own outcome.' });
+          return;
+        }
+      } else if (Object.hasOwn(browserArgs, 'checked')) {
+        reply(response, 400, { error: 'Use checked with a single setChecked action' });
+        return;
+      } else if (Object.hasOwn(browserArgs, 'match') && (action !== 'act' || !validClickMatch(browserArgs))) {
+        reply(response, 400, { error: 'Use match with one named button, link, or disclosuretriangle and an explicit waitFor outcome. Supply exactly one target.' });
+        return;
+      }
+      if (action === 'batch' && Array.isArray(browserArgs.steps) &&
+          browserArgs.steps.some(step => step && (Object.hasOwn(step, 'match') || Object.hasOwn(step, 'checked') || step.type === 'setChecked'))) {
+        reply(response, 400, { error: 'Use match with a single click or setChecked action' });
+        return;
+      }
+      const client = typeof onClientActivity === 'function' ? headerClient(request.headers) : null;
+      const notify = (phase, openedId) => {
+        if (!client) return;
+        const windowId = activityWindow(browserArgs.id) || activityWindow(openedId);
+        try {
+          Promise.resolve(onClientActivity({ ...client, action, ...(windowId && { windowId }), phase })).catch(() => {});
+        } catch {
+          // Monitoring is independent of the browser command.
+        }
+      };
+      notify('running');
       try {
-        const result = await dispatch(action, args);
-        reply(response, 200, { result: result ?? null });
+        if (receiptOnly === true && geometry !== true) browserArgs.receiptOnly = true;
+        const result = await dispatch(action, browserArgs);
+        reply(response, 200, { result: projectBrowserResponse(action, result, geometry, receiptOnly) ?? null });
+        const failed = failedOutcome(result) || (Array.isArray(result?.results) && result.results.some(failedOutcome));
+        notify(failed ? 'failed' : 'completed', action === 'open' ? result?.id : undefined);
       } catch (error) {
+        notify('failed');
         reply(response, 409, { error: error.message, ...(typeof error.code === 'string' && { code: error.code }) });
       }
     });
@@ -129,4 +264,5 @@ async function startGateway({ dispatch, endpointFile = defaultEndpointFile() }) 
   return { close, endpointFile };
 }
 
-module.exports = { HOST, ROUTE, MAX_REQUEST, MAX_RESPONSE, defaultEndpointFile, startGateway };
+module.exports = { HOST, ROUTE, HEALTH, MAX_REQUEST, MAX_RESPONSE, CLICK_MATCH_ROLES,
+  PROFILE_VALUE_LIMIT, COLLECTION_REASON_LIMIT, agentName, defaultEndpointFile, startGateway };

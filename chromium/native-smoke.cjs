@@ -99,8 +99,104 @@ function waitForSceneChange(cdp, previous) {
   });
 }
 
+function verifyNamedSectionContext({ nodes }) {
+  const sections = ['Inbound reports', 'Outbound reports'].map(label =>
+    nodes.find(node => node.name?.value === label && node.role?.value === 'region'));
+  assert.ok(sections.every(Boolean), 'named HTML sections retained as regions');
+  const sameLabel = nodes.filter(node => node.name?.value === 'Open report' && node.role?.value === 'button');
+  assert.equal(sameLabel.length, 2);
+  assert.deepEqual(new Set(sameLabel.map(node => node.parentId)), new Set(sections.map(node => node.nodeId)));
+  return sections[0];
+}
+
+async function verifyVisualBudget(page, cdp, frameId) {
+  await page.executeJavaScript(`(() => {
+    const group = document.createElement('div');
+    group.id = 'visual-budget-fixture';
+    for (let index = 0; index < 52; ++index) {
+      const button = document.createElement('button');
+      button.textContent = 'Budget control ' + index;
+      group.append(button);
+    }
+    const status = document.createElement('div');
+    status.id = 'dense-layout-status';
+    status.setAttribute('role', 'status');
+    status.setAttribute('aria-label', 'Dense layout status');
+    status.style.cssText = 'position:fixed;top:24px;left:32px;width:80px;height:25px';
+    group.append(status);
+    const password = document.createElement('input');
+    password.type = 'password';
+    password.value = 'dummy-native-smoke-secret';
+    password.setAttribute('aria-label', 'Dense layout password');
+    password.style.cssText = 'position:fixed;top:56px;left:32px';
+    group.append(password);
+    document.body.append(group);
+  })()`);
+  try {
+    const options = { frameId, roles: ['button'], maxNodes: 96, maxVisited: 1024 };
+    const compact = await cdp.sendCommand('Accessibility.getCompactAXTree', {
+      ...options, includeVisualEvidence: true,
+    });
+    const retained = await cdp.sendCommand('Accessibility.getTaskmasterScene', options);
+    for (const result of [compact, retained]) {
+      assert.equal(result.truncated, false);
+      assert.equal(result.visualEvidenceAvailable, true);
+      assert.equal(result.visualEvidenceTruncated, true);
+    }
+    assert.equal(compact.nodes.filter(node => node.visualEvidence).length, 48);
+    assert.deepEqual(retained.nodes.map(node => node.nodeId), compact.nodes.map(node => node.nodeId));
+    assert.ok(retained.nodes.every(node => !node.visualEvidence));
+
+    const layoutOptions = { ...options, roles: ['button', 'status', 'textbox'], includeLayoutEvidence: true };
+    const dense = await cdp.sendCommand('Accessibility.getTaskmasterScene', layoutOptions);
+    const fresh = await cdp.sendCommand('Accessibility.getCompactAXTree', { ...layoutOptions, includeVisualEvidence: true });
+    const layoutOnly = await cdp.sendCommand('Accessibility.getCompactAXTree', layoutOptions);
+    const geometry = ({ nodes }) => nodes.filter(node => node.layoutEvidence)
+      .map(node => [node.backendDOMNodeId, node.layoutEvidence]);
+    const stock = await cdp.sendCommand('DOMSnapshot.captureSnapshot', { computedStyles: [] });
+    const { visualViewport } = await cdp.sendCommand('Page.getLayoutMetrics');
+    const root = stock.documents[0];
+    assert.equal(stock.strings[root.frameId], frameId);
+    const stockVisibility = new Map(root.layout.bounds.map(([x, y, width, height], index) => [
+      root.nodes.backendNodeId[root.layout.nodeIndex[index]],
+      width > 0 && height > 0 && x - visualViewport.pageX + width > 0 &&
+        y - visualViewport.pageY + height > 0 && x - visualViewport.pageX < visualViewport.clientWidth &&
+        y - visualViewport.pageY < visualViewport.clientHeight,
+    ]));
+    assert.ok(geometry(dense).length >= 54);
+    for (const result of [dense, fresh, layoutOnly]) {
+      assert.equal(result.truncated, false);
+      assert.equal(result.layoutEvidenceAvailable, true);
+      assert.ok(result.nodes.every(node => !node.visualEvidence));
+      assert.deepEqual(geometry(result), geometry(dense));
+      for (const [id, evidence] of geometry(result)) assert.equal(evidence.inViewport, stockVisibility.get(id));
+      const password = result.nodes.find(node => node.name?.value === 'Dense layout password');
+      assert.deepEqual(password?.layoutEvidence, { inViewport: true, password: true });
+      assert.equal(password.value, undefined);
+      assert.doesNotMatch(JSON.stringify(result), /dummy-native-smoke-secret/);
+    }
+    assert.equal(dense.visualEvidenceTruncated, true);
+    assert.equal(fresh.visualEvidenceTruncated, true);
+    assert.equal(layoutOnly.visualEvidenceAvailable, undefined);
+
+    const status = dense.nodes.find(node => node.name?.value === 'Dense layout status');
+    assert.deepEqual(status?.layoutEvidence, { inViewport: true, password: false });
+    const changed = waitForSceneChange(cdp, dense.revision);
+    await page.executeJavaScript("document.querySelector('#dense-layout-status').style.top = '10000px'");
+    const revision = await changed;
+    const delta = await cdp.sendCommand('Accessibility.getTaskmasterScene', { ...layoutOptions, sinceRevision: dense.revision });
+    assert.equal(delta.revision, revision);
+    assert.equal(delta.mode, 'delta');
+    assert.equal(delta.layoutEvidenceAvailable, true);
+    assert.deepEqual(delta.nodes.find(node => node.nodeId === status.nodeId)?.layoutEvidence,
+      { inViewport: false, password: false });
+  } finally {
+    await page.executeJavaScript("document.querySelector('#visual-budget-fixture').remove()");
+  }
+}
+
 async function verifyRetainedScene(page, cdp, expected) {
-  const options = { frameId: expected.frameId, roles: ['button', 'textbox'], maxNodes: 24, maxVisited: 512 };
+  const options = { frameId: expected.frameId, roles: ['button', 'textbox', 'region'], maxNodes: 24, maxVisited: 512 };
   const read = (sinceRevision) => cdp.sendCommand('Accessibility.getTaskmasterScene', {
     ...options, ...(sinceRevision ? { sinceRevision } : {}),
   });
@@ -116,6 +212,7 @@ async function verifyRetainedScene(page, cdp, expected) {
   assert.ok(initial.revision);
   assert.equal(initial.visualEvidenceAvailable, true, JSON.stringify(initial));
   const target = initial.nodes.find(({ backendDOMNodeId }) => backendDOMNodeId === expected.backendDOMNodeId);
+  const section = verifyNamedSectionContext(initial);
   assert.equal(target?.name?.value, 'Primary target');
   assert.equal(target.visualEvidence?.hit, 'target');
   assert.doesNotMatch(JSON.stringify(initial), /native-smoke-password-proof/);
@@ -137,6 +234,7 @@ async function verifyRetainedScene(page, cdp, expected) {
     const target = document.querySelector('#choose');
     target.setAttribute('aria-label', 'Renamed retained target');
     target.style.transform = 'translateX(200px)';
+    document.querySelector('#inbound-reports').setAttribute('aria-label', 'Inbound reports updated');
     const added = document.createElement('button');
     added.id = 'retained-scene-added';
     added.textContent = 'New retained control';
@@ -146,6 +244,9 @@ async function verifyRetainedScene(page, cdp, expected) {
   assert.equal(delta.mode, 'delta', JSON.stringify(delta));
   assert.equal(delta.revision, advanced);
   const changed = delta.nodes.find(({ nodeId }) => nodeId === target.nodeId);
+  const changedSection = delta.nodes.find(({ nodeId }) => nodeId === section.nodeId);
+  assert.equal(changedSection?.role?.value, 'region');
+  assert.equal(changedSection?.name?.value, 'Inbound reports updated');
   assert.equal(changed?.name?.value, 'Renamed retained target');
   assert.ok(Math.abs(changed.visualEvidence.viewportBounds.x - target.visualEvidence.viewportBounds.x - 200) <= 1);
   const added = delta.nodes.find(({ name }) => name?.value === 'New retained control');
@@ -158,6 +259,7 @@ async function verifyRetainedScene(page, cdp, expected) {
     const target = document.querySelector('#choose');
     target.setAttribute('aria-label', 'Primary target');
     target.style.transform = '';
+    document.querySelector('#inbound-reports').setAttribute('aria-label', 'Inbound reports');
   })()`)]);
   const removal = await read(delta.revision);
   assert.equal(removal.mode, 'delta', JSON.stringify(removal));
@@ -169,7 +271,7 @@ async function verifyRetainedScene(page, cdp, expected) {
   assert.ok(!resync.nodes.some(({ nodeId }) => nodeId === added.nodeId));
   assert.doesNotMatch(JSON.stringify(resync), /native-smoke-password-proof/);
   return { options, revision: resync.revision, eventWithoutPolling: true, paintOnlyChange: true,
-    unchanged: true, delta: true, removal: true, staleBaselineResync: true };
+    unchanged: true, delta: true, namedSectionDelta: true, removal: true, staleBaselineResync: true };
 }
 
 async function acceptance() {
@@ -192,7 +294,9 @@ async function acceptance() {
       <div id="paint-cover" aria-hidden="true"></div>
       <main style="margin-top:60px">Crawler text from the same document</main>
       <iframe src="http://127.0.0.1:${port}/child" style="width:400px;height:140px"></iframe>
-      <input type="password" aria-label="Private field" value="native-smoke-password-proof">`);
+      <input type="password" aria-label="Private field" value="native-smoke-password-proof">
+      <section id="inbound-reports" aria-label="Inbound reports"><button>Open report</button></section>
+      <section aria-label="Outbound reports"><button>Open report</button></section>`);
   });
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
   const browser = new BrowserWindow({ width: 900, height: 610, show: false, webPreferences: {
@@ -239,6 +343,14 @@ async function acceptance() {
     const hit = await cdp.sendCommand('DOM.validateTaskmasterTarget', args);
     assert.equal(hit.ready, true, JSON.stringify(hit));
     const axLayoutPaint = await verifyVisualEvidence(page, cdp, target);
+    const section = verifyNamedSectionContext(await cdp.sendCommand('Accessibility.getCompactAXTree', {
+      frameId: target.frameId, roles: ['button', 'region'], maxNodes: 24, maxVisited: 512,
+    }));
+    const rawAlias = await cdp.sendCommand('Accessibility.getCompactAXTree', {
+      frameId: target.frameId, roles: ['section'], maxNodes: 24, maxVisited: 512,
+    });
+    assert.ok(rawAlias.nodes.some(node => node.nodeId === section.nodeId && node.role?.value === 'region'), JSON.stringify(rawAlias));
+    await verifyVisualBudget(page, cdp, target.frameId);
     const { options: sceneOptions, revision: sceneRevision, ...retainedScene } = await verifyRetainedScene(page, cdp, target);
     await page.executeJavaScript(`(() => {
       const dialog = document.createElement('dialog');
@@ -282,7 +394,8 @@ async function acceptance() {
     assert.notEqual(afterNavigation.revision, sceneRevision);
     retainedScene.navigationReset = true;
     console.log(JSON.stringify({ source: content.source, crossSite: true, guardedInput: true,
-      nativeAx: true, nativeTopLayer: true, axLayoutPaint, retainedScene, frameDocumentGuard: true,
+      nativeAx: true, nativeTopLayer: true, namedSectionContext: true, denseSceneBudget: true, denseLayoutParity: true,
+      axLayoutPaint, retainedScene, frameDocumentGuard: true,
       emitted: content.elements.length, visited: content.visited }));
   } finally {
     browser.destroy();

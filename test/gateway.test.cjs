@@ -3,10 +3,14 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const { spawn } = require('node:child_process');
+const { createServer } = require('node:http');
+const { PassThrough, Readable } = require('node:stream');
 const fs = require('node:fs/promises');
 const os = require('node:os');
 const path = require('node:path');
 const { startGateway, MAX_RESPONSE } = require('../src/gateway.cjs');
+const { makeClient, serveMcp } = require('../tools/taskmaster.cjs');
+const { version } = require('../package.json');
 
 const cli = path.join(__dirname, '..', 'tools', 'taskmaster.cjs');
 
@@ -45,6 +49,9 @@ test('MCP and short CLI share authenticated dispatch, including the job gate', a
   assert.equal((await fetch(url, canDispatch)).status, 403);
   assert.equal((await fetch(url, { ...canDispatch, headers: { Authorization: `Bearer ${token}`,
     Origin: 'https://example.com' } })).status, 403);
+  const health = `http://127.0.0.1:${port}/health`;
+  assert.equal((await fetch(health)).status, 403);
+  assert.deepEqual(await (await fetch(health, { headers: { Authorization: `Bearer ${token}` } })).json(), { ready: true });
   assert.equal((await fetch(url, { method: 'POST', headers: { Authorization: `Bearer ${token}` },
     body: '{"action":"enableBatchMode","args":{"id":"w1"}}' })).status, 400);
   assert.equal(calls.length, 0);
@@ -79,10 +86,292 @@ test('MCP and short CLI share authenticated dispatch, including the job gate', a
     return [message.id, message.result];
   }));
   assert.equal(messages[1].protocolVersion, '2025-11-25');
+  assert.equal(messages[1].serverInfo.version, version);
   assert.ok(messages[2].tools.some(tool => tool.name === 'browser_act'));
   assert.deepEqual(JSON.parse(messages[3].content[0].text), { action: 'observe', args: { id: 'w1', since: 'scene-3' } });
   assert.equal(messages[4].isError, true);
   assert.match(messages[4].content[0].text, /BATCH_MODE_REQUIRED/);
+});
+
+test('the gateway compacts routine native geometry without changing references or response baselines', async t => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'taskmaster-geometry-gateway-'));
+  const endpoint = path.join(dir, 'endpoint.json');
+  const viewportBounds = { x: 130, y: 140, width: 150, height: 40 };
+  const target = { ref: 'r0', role: 'button', name: '批准', context: 'Treasury', contextPath: ['December'], frameId: 'billing',
+    matchedOn: ['name', 'context'], inView: true, actionable: true, visual: { viewportBounds, centerHit: 'target' } };
+  const { visual: _visual, ...semanticTarget } = target;
+  const archive = { ...target, ref: 'archive', context: 'Archive', visual: { viewportBounds, centerHit: 'occluded' } };
+  const hidden = { ...target, ref: 'hidden', inView: false, visual: { viewportBounds, centerHit: 'no_hit' } };
+  const extra = Array.from({ length: 20 }, (_, index) => ({ ...target, ref: 'routine-' + index }));
+  const snapshot = { source: 'chromium-scene', mode: 'full', revision: 'fresh-revision', cacheKey: 'cache-a',
+    visualSpace: 'renderer-css-viewport', ambiguous: true, elements: [target, archive, hidden, ...extra], removed: [] };
+  const delta = { ...snapshot, mode: 'delta', revision: 'next-revision', cacheKey: 'cache-b', elements: [target], removed: ['old'] };
+  const receipt = { ok: true, verified: true, blocker: archive, snapshot: delta };
+  const staleReceipt = { ok: false, verified: false, code: 'stale_ref', snapshot };
+  const calls = [];
+  const gateway = await startGateway({ endpointFile: endpoint, dispatch(action, args) {
+    calls.push([action, args]);
+    assert.equal(Object.hasOwn(args, 'geometry'), false);
+    if (action === 'act') {
+      assert.equal(args.ref, target.ref);
+      if (args.revision !== snapshot.revision) return staleReceipt;
+    }
+    if (action === 'wait') assert.equal(args.since, snapshot.cacheKey);
+    if (action === 'batch') return { results: [receipt, { ...receipt, snapshot }] };
+    if (action === 'wait' || action === 'act') return receipt;
+    return snapshot;
+  } });
+  t.after(async () => {
+    await gateway.close();
+    await fs.rmdir(dir);
+  });
+
+  const { port, token } = JSON.parse(await fs.readFile(endpoint, 'utf8'));
+  const post = async (action, args) => {
+    const response = await fetch(`http://127.0.0.1:${port}/command`, { method: 'POST', headers: {
+      Authorization: `Bearer ${token}`, 'Content-Type': 'application/json',
+    }, body: JSON.stringify({ action, args }) });
+    const raw = await response.text();
+    assert.equal(Number(response.headers.get('content-length')), Buffer.byteLength(raw));
+    return { status: response.status, data: JSON.parse(raw), bytes: Buffer.byteLength(raw) };
+  };
+  const compact = await post('observe', { id: 'window', since: 'earlier-cache' });
+  const full = await post('observe', { id: 'window', since: 'earlier-cache', geometry: true });
+  assert.equal(compact.status, 200);
+  assert.equal(full.status, 200);
+  assert.deepEqual(calls[0], calls[1]);
+  assert.deepEqual(full.data.result, snapshot);
+  assert.deepEqual(compact.data.result.elements.slice(0, 3), [semanticTarget, archive, hidden]);
+  assert.deepEqual(compact.data.result, { ...snapshot, elements: [semanticTarget, archive, hidden,
+    ...extra.map(({ ref }) => ({ ...semanticTarget, ref }))] });
+  assert.ok(full.bytes - compact.bytes > 1500, { full: full.bytes, compact: compact.bytes });
+  t.diagnostic(`HTTP UTF-8 response bytes: compact=${compact.bytes}, geometry=${full.bytes}`);
+
+  const stale = await post('act', { id: 'window', ref: compact.data.result.elements[0].ref, revision: 'old-revision' });
+  assert.deepEqual(stale.data.result, { ...staleReceipt, snapshot: compact.data.result });
+
+  const waited = await post('wait', { id: 'window', since: compact.data.result.cacheKey });
+  const compactDelta = { ...delta, elements: [semanticTarget] };
+  delete compactDelta.visualSpace;
+  assert.deepEqual(waited.data.result, { ...receipt, snapshot: compactDelta });
+
+  const actions = ['click', 'window', compact.data.result.elements[0].ref, '--revision', compact.data.result.revision];
+  const clicked = await runCli(endpoint, actions);
+  assert.equal(clicked.code, 0, clicked.stderr);
+  assert.deepEqual(JSON.parse(clicked.stdout), { ...receipt, snapshot: compactDelta });
+  const clickGeometry = await runCli(endpoint, [...actions, '--geometry']);
+  assert.equal(clickGeometry.code, 0, clickGeometry.stderr);
+  assert.deepEqual(JSON.parse(clickGeometry.stdout), receipt);
+
+  const requests = [
+    { id: 1, method: 'initialize', params: { protocolVersion: '2025-11-25' } },
+    { id: 2, method: 'tools/list' },
+    { id: 3, method: 'tools/call', params: { name: 'browser_find', arguments: { id: 'window', query: '批准' } } },
+    { id: 4, method: 'tools/call', params: { name: 'browser_batch', arguments: { id: 'window', steps: [{ type: 'reload' }] } } },
+    { id: 5, method: 'tools/call', params: { name: 'browser_batch', arguments: {
+      id: 'window', geometry: true, steps: [{ type: 'reload' }],
+    } } },
+  ];
+  const mcp = await runCli(endpoint, ['mcp', '--toolset', 'interactive'],
+    requests.map(request => JSON.stringify({ jsonrpc: '2.0', ...request })).join('\n') + '\n');
+  assert.equal(mcp.code, 0, mcp.stderr);
+  const replies = new Map(mcp.stdout.trim().split('\n').map(JSON.parse).map(message => [message.id, message.result]));
+  for (const tool of replies.get(2).tools) {
+    const expected = ['browser_observe', 'browser_find', 'browser_wait', 'browser_act', 'browser_batch'].includes(tool.name);
+    assert.equal(tool.inputSchema.properties.geometry?.type, expected ? 'boolean' : undefined);
+  }
+  const output = id => JSON.parse(replies.get(id).content[0].text);
+  assert.deepEqual(output(3), compact.data.result);
+  assert.deepEqual(output(4), { results: [{ ...receipt, snapshot: compactDelta }, { ...receipt, snapshot: compact.data.result }] });
+  assert.deepEqual(output(5), { results: [receipt, { ...receipt, snapshot }] });
+
+  const called = calls.length;
+  assert.equal((await post('observe', { id: 'window', geometry: 'true' })).status, 400);
+  assert.equal((await post('capture', { id: 'window', geometry: true })).status, 400);
+  assert.equal((await post('find', { id: 'window', query: '批准', exact: 'true' })).status, 400);
+  assert.equal((await post('find', { id: 'window', query: '批准', context: 'x'.repeat(201) })).status, 400);
+  const invalid = await runCli(endpoint, ['list', '--geometry']);
+  assert.equal(invalid.code, 1);
+  assert.match(invalid.stderr, /--geometry is only available/);
+  assert.equal(calls.length, called);
+  assert.equal(snapshot.elements[0].visual.centerHit, 'target');
+});
+
+test('compact action receipts shorten MCP results while preserving recovery evidence', async t => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'taskmaster-receipt-gateway-'));
+  const endpoint = path.join(dir, 'endpoint.json');
+  const snapshot = { url: 'https://example.com/orders', title: 'Orders', revision: 'after-1', cacheKey: 'order-delta',
+    source: 'chromium-scene', mode: 'delta', truncated: true,
+    elements: Array.from({ length: 30 }, (_, index) => ({ ref: `r${index}`, name: '打开订单', role: 'link',
+      context: `Order ${index}`, frameId: 'orders' })) };
+  const success = { ok: true, verified: true, download: { filename: 'orders.csv' }, snapshot };
+  const cases = {
+    stale: { ok: false, verified: false, code: 'stale_ref', snapshot },
+    blocked: { ...success, blocker: { ref: 'blocker', name: 'Choose account', frameId: 'orders' } },
+    unverified: { ...success, verified: false },
+    ambiguous: { ...success, snapshot: { ...snapshot, ambiguous: true } },
+    modal: { ...success, snapshot: { ...snapshot, dialogs: [{ ref: 'dialog', name: 'Confirm', actions: [{ ref: 'cancel' }] }] } },
+  };
+  const gateway = await startGateway({ endpointFile: endpoint, dispatch(action, args) {
+    assert.ok(['act', 'wait'].includes(action));
+    assert.equal(args.receiptOnly, args.operationId === 'geometry' ? undefined : true,
+      'Explicit geometry takes priority over compact engine receipts');
+    return cases[args.id] || success;
+  } });
+  t.after(async () => { await gateway.close(); await fs.rmdir(dir); });
+
+  const { url, title, revision, source, truncated } = snapshot;
+  const compact = { ok: true, verified: true, download: success.download, page: { url, title, revision, source, truncated } };
+  const cli = await runCli(endpoint, ['click', 'w1', 'r1', '--revision', 'before-1', '--receipt']);
+  assert.equal(cli.code, 0, cli.stderr);
+  assert.deepEqual(JSON.parse(cli.stdout), compact);
+  const invalid = await runCli(endpoint, ['observe', 'w1', '--receipt']);
+  assert.equal(invalid.code, 1);
+  assert.match(invalid.stderr, /--receipt is only available/);
+
+  const requests = [];
+  const add = (method, params) => requests.push({ jsonrpc: '2.0', id: requests.length + 1, method, params });
+  const call = (name, args) => add('tools/call', { name, arguments: args });
+  add('initialize', { protocolVersion: '2025-11-25' });
+  add('tools/list');
+  const args = { id: 'w1', type: 'click', ref: 'r1', revision: 'before-1' };
+  call('browser_act', { ...args, operationId: 'geometry' });
+  call('browser_act', { ...args, receiptOnly: true });
+  call('browser_act', { ...args, operationId: 'geometry', receiptOnly: true, geometry: true });
+  call('browser_wait', { id: 'w1', condition: 'Orders saved', receiptOnly: true });
+  for (const id of Object.keys(cases)) call('browser_act', { ...args, id, receiptOnly: true });
+  call('browser_act', { ...args, receiptOnly: 'yes' });
+  const result = await runCli(endpoint, ['mcp', '--toolset', 'interactive'], requests.map(request => JSON.stringify(request)).join('\n') + '\n');
+  assert.equal(result.code, 0, result.stderr);
+  const lines = new Map(result.stdout.trim().split('\n').map(line => [JSON.parse(line).id, line]));
+  const response = id => JSON.parse(lines.get(id)).result;
+  const checkText = id => JSON.parse(response(id).content[0].text);
+  for (const name of ['browser_act', 'browser_wait']) {
+    const tool = response(2).tools.find(entry => entry.name === name);
+    assert.equal(tool.inputSchema.properties.receiptOnly.type, 'boolean');
+  }
+  assert.deepEqual(checkText(3), success);
+  assert.deepEqual(checkText(4), compact);
+  assert.deepEqual(checkText(5), success);
+  assert.deepEqual(checkText(6), compact);
+  Object.values(cases).forEach((value, index) => assert.deepEqual(checkText(7 + index), value));
+  assert.equal(response(12).isError, true);
+  assert.match(response(12).content[0].text, /receiptOnly must be a boolean/);
+  const fullBytes = Buffer.byteLength(lines.get(3));
+  const compactBytes = Buffer.byteLength(lines.get(4));
+  assert.ok(compactBytes < fullBytes / 3);
+  t.diagnostic(`MCP stdio line bytes: full=${fullBytes}, receipt=${compactBytes}`);
+});
+
+test('named clicks use the existing single-action route and require exact target and outcome', async t => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'taskmaster-match-gateway-'));
+  const endpoint = path.join(dir, 'endpoint.json');
+  const calls = [];
+  const gateway = await startGateway({ endpointFile: endpoint, dispatch(action, args) {
+    calls.push({ action, args });
+    return { action, args };
+  } });
+  t.after(async () => { await gateway.close(); await fs.rmdir(dir); });
+  const match = { name: '查询', role: 'button', context: '12 月报表', frameId: 'result-frame' };
+  const waitFor = { selector: '#result', state: 'visible', frameId: match.frameId };
+  const args = { id: 'w1', type: 'click', match, operationId: 'order-12', waitFor };
+  const cli = await runCli(endpoint, ['click-match', 'w1', match.name, '--role', match.role,
+    '--context', match.context, '--frame', match.frameId, '--op', args.operationId, '--wait-for', JSON.stringify(waitFor)]);
+  assert.equal(cli.code, 0, cli.stderr);
+  assert.deepEqual(JSON.parse(cli.stdout), { action: 'act', args });
+  const disclosure = { id: args.id, type: 'click', match: { name: 'When to apply', role: 'disclosuretriangle' },
+    waitFor: 'Apply before you travel' };
+  const expanded = await runCli(endpoint, ['click-match', disclosure.id, disclosure.match.name,
+    '--role', disclosure.match.role, '--wait-for', disclosure.waitFor]);
+  assert.equal(expanded.code, 0, expanded.stderr);
+  assert.deepEqual(JSON.parse(expanded.stdout), { action: 'act', args: disclosure });
+  for (const command of [
+    ['click-match', 'w1', match.name, '--role', 'button'],
+    ['click-match', 'w1', match.name, '--wait-for', '查询完成'],
+  ]) {
+    const invalid = await runCli(endpoint, command);
+    assert.equal(invalid.code, 1);
+    assert.match(invalid.stderr, /click-match needs/);
+  }
+
+  const rejected = [
+    { ...args, ref: 'r1' }, { ...args, type: 'fill' }, { ...args, waitFor: undefined },
+    { ...args, waitFor: { timeoutMs: 1000 } }, { ...args, match: { ...match, context: ' ' } },
+    { ...args, match: { ...match, role: 'heading' } }, { ...args, match: { role: 'button' } },
+  ];
+  const requests = [
+    { method: 'initialize', params: { protocolVersion: '2025-11-25' } }, { method: 'tools/list' },
+    { method: 'tools/call', params: { name: 'browser_act', arguments: args } },
+    ...rejected.map(args => ({ method: 'tools/call', params: { name: 'browser_act', arguments: args } })),
+    { method: 'tools/call', params: { name: 'browser_batch', arguments: { id: 'w1', steps: [args] } } },
+  ];
+  const mcp = await runCli(endpoint, ['mcp', '--toolset', 'interactive'],
+    requests.map((request, index) => JSON.stringify({ jsonrpc: '2.0', id: index + 1, ...request })).join('\n') + '\n');
+  assert.equal(mcp.code, 0, mcp.stderr);
+  const messages = new Map(mcp.stdout.trim().split('\n').map(line => {
+    const { id, result } = JSON.parse(line);
+    return [id, result];
+  }));
+  const catalog = messages.get(2).tools;
+  const act = catalog.find(tool => tool.name === 'browser_act');
+  const batch = catalog.find(tool => tool.name === 'browser_batch');
+  assert.deepEqual(act.inputSchema.properties.match.required, ['name', 'role']);
+  assert.ok(act.inputSchema.properties.match.properties.role.enum.includes('disclosuretriangle'));
+  assert.equal(act.annotations?.readOnlyHint, undefined);
+  assert.equal(batch.inputSchema.properties.steps.items.properties.match, undefined);
+  assert.deepEqual(JSON.parse(messages.get(3).content[0].text), { action: 'act', args });
+  for (let id = 4; id <= requests.length; id++) {
+    const { isError, content } = messages.get(id);
+    assert.equal(isError, true);
+    assert.match(content[0].text, /Use match with/);
+  }
+  assert.deepEqual(calls, [{ action: 'act', args }, { action: 'act', args: disclosure }, { action: 'act', args }]);
+});
+
+test('single named checkbox actions forward the desired boolean through CLI and MCP', async t => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'taskmaster-checked-gateway-'));
+  const endpoint = path.join(dir, 'endpoint.json');
+  const calls = [];
+  const gateway = await startGateway({ endpointFile: endpoint, dispatch(action, args) {
+    calls.push([action, args]);
+    return { ok: true, verified: true, checked: args.checked };
+  } });
+  t.after(async () => { await gateway.close(); await fs.rmdir(dir); });
+  const args = { id: 'w1', type: 'setChecked', checked: false, receiptOnly: true,
+    match: { name: '只显示有库存', role: 'checkbox', context: '库存筛选', frameId: 'catalogue' } };
+  const cli = await runCli(endpoint, ['set-checked', args.id, '--name', args.match.name, '--checked', 'false',
+    '--context', args.match.context, '--frame', args.match.frameId, '--receipt']);
+  assert.equal(cli.code, 0, cli.stderr);
+  assert.deepEqual(JSON.parse(cli.stdout), { ok: true, verified: true, checked: false });
+  const invalid = await runCli(endpoint, ['set-checked', args.id, '--name', args.match.name, '--checked', 'no']);
+  assert.equal(invalid.code, 1);
+  assert.match(invalid.stderr, /--checked true or false/);
+
+  const requests = [{ method: 'initialize', params: { protocolVersion: '2025-11-25' } }, { method: 'tools/list' }];
+  const call = (name, args) => requests.push({ method: 'tools/call', params: { name, arguments: args } });
+  const set = { ...args, checked: true };
+  call('browser_act', set);
+  for (const invalid of [{ checked: 'false' }, { checked: undefined }, { match: { ...args.match, role: 'button' } },
+    { match: undefined }, { ref: 'r1' }, { waitFor: 'ready' }]) call('browser_act', { ...args, ...invalid });
+  call('browser_batch', { id: args.id, steps: [{ type: args.type, match: args.match, checked: true }] });
+  const mcp = await runCli(endpoint, ['mcp', '--toolset', 'interactive'], requests.map((request, index) =>
+    JSON.stringify({ jsonrpc: '2.0', id: index + 1, ...request })).join('\n') + '\n');
+  assert.equal(mcp.code, 0, mcp.stderr);
+  const replies = new Map(mcp.stdout.trim().split('\n').map(line => {
+    const { id, result } = JSON.parse(line);
+    return [id, result];
+  }));
+  const catalog = replies.get(2).tools;
+  const act = catalog.find(tool => tool.name === 'browser_act');
+  const batch = catalog.find(tool => tool.name === 'browser_batch');
+  assert.ok(act.inputSchema.properties.type.enum.includes('setChecked'));
+  assert.equal(act.inputSchema.properties.checked.type, 'boolean');
+  assert.ok(act.inputSchema.properties.match.properties.role.enum.includes('checkbox'));
+  assert.equal(act.annotations?.readOnlyHint, undefined);
+  assert.ok(!batch.inputSchema.properties.steps.items.properties.type.enum.includes('setChecked'));
+  assert.deepEqual(JSON.parse(replies.get(3).content[0].text), { ok: true, verified: true, checked: true });
+  for (let id = 4; id <= requests.length; id++) assert.equal(replies.get(id).isError, true);
+  assert.deepEqual(calls, [['act', args], ['act', set]]);
 });
 
 test('new commands share dispatch and MCP crops are images, not JSON-encoded pixels', async t => {
@@ -171,6 +460,12 @@ test('new commands share dispatch and MCP crops are images, not JSON-encoded pix
   const focused = await runCli(endpoint, ['find', 'w1', 'Download', '--role', 'button', '--focused']);
   assert.equal(focused.code, 0, focused.stderr);
   assert.deepEqual(JSON.parse(focused.stdout), { action: 'find', args: { id: 'w1', query: 'Download', role: 'button', focused: true } });
+  const exact = await runCli(endpoint, ['find', 'w1', '下载', '--role', 'button', '--exact', '--context', '12 月报表']);
+  assert.equal(exact.code, 0, exact.stderr);
+  assert.deepEqual(JSON.parse(exact.stdout), { action: 'find', args: { id: 'w1', query: '下载', role: 'button', exact: true, context: '12 月报表' } });
+  const invalidContext = await runCli(endpoint, ['find', 'w1', '下载', '--context', '   ']);
+  assert.equal(invalidContext.code, 1);
+  assert.match(invalidContext.stderr, /nonempty context/);
 });
 
 test('MCP toolsets advertise and accept only their own tools, with a full default', async t => {
@@ -195,15 +490,25 @@ test('MCP toolsets advertise and accept only their own tools, with a full defaul
     load('interactive', 'browser_submit_job'), load('crawl', 'browser_act'), load('full'), load(),
   ]);
   const prefix = names => names.split(' ').map(name => `browser_${name}`);
-  assert.deepEqual(interactive.names, prefix('list observe find wait capture extract feed act batch status'));
-  assert.deepEqual(crawl.names, prefix('list feed status crawl crawl_rows jobs resume_job stop_job'));
-  assert.deepEqual(full.names, prefix('list observe find wait capture extract feed act batch status crawl crawl_rows jobs submit_job resume_job stop_job'));
+  const service = 'list profiles open service request_collection wait_collection';
+  const handoff = ' status request_verification wait_handoff';
+  assert.deepEqual(interactive.names, prefix(service + ' observe find wait capture extract feed act batch' + handoff));
+  assert.deepEqual(crawl.names, prefix(service + ' feed' + handoff + ' crawl crawl_rows jobs resume_job stop_job'));
+  assert.deepEqual(full.names, prefix(service + ' observe find wait capture extract feed act batch' + handoff +
+    ' crawl crawl_rows jobs submit_job resume_job script_versions rerun_script stop_job'));
   const byName = new Map(JSON.parse(interactive.line).result.tools.map(entry => [entry.name, entry.inputSchema.properties]));
   for (const name of ['browser_observe', 'browser_find', 'browser_wait', 'browser_capture', 'browser_extract']) {
     assert.equal(byName.get(name).frameId.type, 'string');
   }
   assert.equal(byName.get('browser_wait').condition.anyOf[1].properties.frameId.type, 'string');
   assert.equal(byName.get('browser_act').frameId, undefined);
+  assert.equal(byName.get('browser_find').exact.type, 'boolean');
+  assert.equal(byName.get('browser_find').context.maxLength, 200);
+  const tools = JSON.parse(interactive.line).result.tools;
+  assert.equal(tools.find(entry => entry.name === 'browser_profiles').annotations.readOnlyHint, true);
+  for (const name of ['browser_open', 'browser_request_collection', 'browser_request_verification']) {
+    assert.equal(tools.find(entry => entry.name === name).annotations?.readOnlyHint, undefined);
+  }
   assert.equal(defaultSet.line, full.line);
   assert.ok(interactive.bytes < full.bytes);
   assert.ok(crawl.bytes < full.bytes);
@@ -213,4 +518,184 @@ test('MCP toolsets advertise and accept only their own tools, with a full defaul
   const invalid = await runCli(endpoint, ['mcp', '--toolset', 'typo'], input(requests));
   assert.equal(invalid.code, 1);
   assert.match(invalid.stderr, /--toolset must be interactive, crawl or full/);
+});
+
+test('short CLI provisions windows and sends only a collection advisory', async t => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'taskmaster-profile-gateway-'));
+  const endpoint = path.join(dir, 'endpoint.json');
+  const calls = [];
+  const gateway = await startGateway({ endpointFile: endpoint, dispatch(action, args) {
+    calls.push([action, args]);
+    return { action, args };
+  } });
+  t.after(async () => {
+    await gateway.close();
+    await fs.rmdir(dir);
+  });
+  for (const [input, expected] of [
+    [['profiles'], ['profiles', {}]],
+    [['service'], ['service', {}]],
+    [['wake'], ['service', {}]],
+    [['open', 'https://example.org/', '--profile', '已授权'], ['open', { url: 'https://example.org/', profile: '已授权' }]],
+    [['open', '--new-profile', '测试'], ['open', { newProfile: '测试' }]],
+    [['request-collection', 'w1', '收集当前网站上的公开目录'], ['requestCollection', { id: 'w1', reason: '收集当前网站上的公开目录' }]],
+  ]) {
+    const result = await runCli(endpoint, input);
+    assert.equal(result.code, 0, result.stderr);
+    assert.deepEqual(calls.at(-1), expected);
+  }
+  const count = calls.length;
+  const denied = await runCli(endpoint, ['open', '--profile', 'A', '--new-profile', 'B']);
+  assert.equal(denied.code, 1);
+  assert.match(denied.stderr, /Choose --profile or --new-profile/);
+  for (const [name, args] of [
+    ['browser_open', { profile: 'A', newProfile: 'B' }],
+    ['browser_request_collection', { id: 'w1', reason: 'An advisory', enableBatchMode: true }],
+  ]) {
+    const input = [
+      { jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-11-25' } },
+      { jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name, arguments: args } },
+    ];
+    const result = await runCli(endpoint, ['mcp'], input.map(message => JSON.stringify(message)).join('\n') + '\n');
+    assert.equal(result.code, 0, result.stderr);
+    assert.equal(result.stdout.trim().split('\n').map(JSON.parse).find(message => message.id === 2).result.isError, true);
+  }
+  assert.equal(calls.length, count);
+});
+
+test('MCP discovery stays passive and concurrent commands share one background startup', async t => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'taskmaster-wake-gateway-'));
+  const endpoint = path.join(dir, 'endpoint.json');
+  await fs.writeFile(endpoint, JSON.stringify({ port: 1, token: 'a'.repeat(64) }));
+  const actions = [];
+  let launches = 0;
+  let gateway;
+  const client = makeClient(endpoint, { async launch(file) {
+    assert.equal(file, endpoint);
+    launches += 1;
+    gateway = await startGateway({ endpointFile: endpoint, dispatch(action) {
+      actions.push(action);
+      return { ready: true, action };
+    } });
+  } });
+  t.after(async () => {
+    client.close();
+    await gateway?.close();
+    await fs.rm(endpoint, { force: true });
+    await fs.rmdir(dir);
+  });
+  const initialization = [
+    { jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-11-25' } },
+    { jsonrpc: '2.0', id: 2, method: 'tools/list' },
+  ];
+  const output = new PassThrough();
+  output.resume();
+  await serveMcp(client, Readable.from(initialization.map(message => JSON.stringify(message) + '\n')), output);
+  assert.equal(launches, 0);
+  assert.deepEqual(await Promise.all([client.send('profiles', {}), client.send('service', {})]), [
+    { ready: true, action: 'profiles' }, { ready: true, action: 'service' },
+  ]);
+  assert.equal(launches, 1);
+  assert.deepEqual(actions.sort(), ['profiles', 'service']);
+});
+
+test('a connection loss after receiving a mutation is never replayed', async t => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'taskmaster-no-retry-'));
+  const endpoint = path.join(dir, 'endpoint.json');
+  let commands = 0;
+  const server = createServer((request, response) => {
+    if (request.url === '/health') return response.end('{"ready":true}');
+    request.resume();
+    request.on('end', () => {
+      commands += 1;
+      response.destroy();
+    });
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  await fs.writeFile(endpoint, JSON.stringify({ port: server.address().port, token: 'a'.repeat(64) }));
+  const client = makeClient(endpoint, { launch() { assert.fail('Do not launch after an in-flight failure'); } });
+  t.after(async () => {
+    client.close();
+    await new Promise(resolve => server.close(resolve));
+    await fs.rm(endpoint);
+    await fs.rmdir(dir);
+  });
+  await assert.rejects(client.send('open', { newProfile: 'Open Once' }));
+  assert.equal(commands, 1);
+});
+
+test('agent activity labels authenticated commands without exposing request data', async t => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'taskmaster-agent-activity-'));
+  const endpoint = path.join(dir, 'endpoint.json');
+  const activity = [];
+  const gateway = await startGateway({
+    endpointFile: endpoint,
+    async onClientActivity(event) {
+      activity.push({ ...event });
+      throw Error('monitor is unavailable');
+    },
+    dispatch(action) {
+      if (action === 'status') return { running: true };
+      if (action === 'open') return { id: 'w-opened' };
+      if (action === 'act') return { ok: true, verified: false };
+      if (action === 'requestCollection') throw Error('collection unavailable');
+      throw Error('Unexpected QA action');
+    },
+  });
+  t.after(async () => {
+    await gateway.close();
+    await fs.rmdir(dir);
+  });
+  const encode = messages => messages.map(message => JSON.stringify({ jsonrpc: '2.0', ...message })).join('\n') + '\n';
+  const initial = [
+    { id: 1, method: 'initialize', params: { protocolVersion: '2025-11-25',
+      clientInfo: { name: ' Codex\u202e https://local.invalid/secret sk-privateExample1234 ' } } },
+    { id: 2, method: 'tools/list' },
+  ];
+  const passive = await runCli(endpoint, ['mcp'], encode(initial));
+  assert.equal(passive.code, 0);
+  assert.deepEqual(activity, []);
+  const { port, token } = JSON.parse(await fs.readFile(endpoint, 'utf8'));
+  const headers = { 'X-Taskmaster-Agent-Id': 'test-client', 'X-Taskmaster-Agent-Name': 'Untrusted' };
+  const base = `http://127.0.0.1:${port}`;
+  assert.equal((await fetch(base + '/command', { method: 'POST', headers, body: '{"action":"profiles"}' })).status, 403);
+  assert.equal((await fetch(base + '/health', { headers: { ...headers, Authorization: `Bearer ${token}` } })).status, 200);
+  assert.deepEqual(activity, []);
+  const first = await runCli(endpoint, ['mcp'], encode([...initial,
+    { id: 3, method: 'tools/call', params: { name: 'browser_status', arguments: { id: 'w-first' } } },
+    { id: 4, method: 'tools/call', params: { name: 'browser_act', arguments: {
+      id: 'w-second', type: 'fill', text: 'sk-from-private-payload', ref: 'r1',
+    } } },
+  ]));
+  assert.equal(first.code, 0, first.stderr);
+  const associated = activity.filter(event => event.name === 'Codex');
+  assert.equal(associated.length, 4);
+  assert.equal(new Set(associated.map(event => event.id)).size, 1);
+  assert.match(associated[0].id, /^[a-f\d-]{36}$/);
+  assert.ok(associated.some(event => event.action === 'act' && event.windowId === 'w-second' && event.phase === 'failed'));
+  assert.ok(!JSON.stringify(activity).includes('private'));
+  assert.ok(!JSON.stringify(activity).includes('invalid'));
+
+  const explicit = await runCli(endpoint, ['mcp', '--agent', '甲 Agent'], encode([...initial,
+    { id: 3, method: 'tools/call', params: { name: 'browser_open', arguments: { url: 'https://example.org/private' } } },
+    { id: 4, method: 'tools/call', params: { name: 'browser_request_collection', arguments: {
+      id: 'w-opened', reason: 'https://example.org/do-not-log',
+    } } },
+  ]));
+  assert.equal(explicit.code, 0, explicit.stderr);
+  const labelled = activity.filter(event => event.name === '甲 Agent');
+  assert.equal(new Set(labelled.map(event => event.id)).size, 1);
+  assert.notEqual(labelled[0].id, associated[0].id);
+  assert.ok(labelled.some(event => event.action === 'open' && event.phase === 'completed' && event.windowId === 'w-opened'));
+  assert.ok(labelled.some(event => event.action === 'requestCollection' && event.phase === 'failed'));
+  assert.ok(!JSON.stringify(activity).includes('example.org'));
+
+  for (const window of ['w-cli-a', 'w-cli-b']) {
+    const result = await runCli(endpoint, ['status', window, '--agent', 'QA CLI']);
+    assert.equal(result.code, 0, result.stderr);
+  }
+  const cliEvents = activity.filter(event => event.name === 'QA CLI');
+  assert.equal(cliEvents.length, 4);
+  assert.equal(new Set(cliEvents.map(event => event.id)).size, 1);
+  assert.deepEqual(new Set(cliEvents.map(event => event.windowId)), new Set(['w-cli-a', 'w-cli-b']));
 });

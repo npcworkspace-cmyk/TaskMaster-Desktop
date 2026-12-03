@@ -47,7 +47,6 @@ class PageSignals {
     }
     contents.debugger.on('message', (_event, method, params) => {
       if (method === 'Runtime.bindingCalled' && params?.name === binding) this.changed();
-      if (method === 'Accessibility.taskmasterSceneChanged' && typeof params?.revision === 'string') this.changed();
     });
     contents.debugger.on('detach', () => {
       this.ready = false;
@@ -86,16 +85,22 @@ class PageSignals {
     this.remoteStarts.delete(sessionId);
   }
 
-  wait(since, ms) {
+  wait(since, ms, signal) {
+    signal?.throwIfAborted();
     if (since !== this.version || ms <= 0) return Promise.resolve();
-    const { promise, resolve } = Promise.withResolvers();
-    const finish = () => {
+    const { promise, resolve, reject } = Promise.withResolvers();
+    const finish = (error) => {
       clearTimeout(timer);
-      this.events.off('change', finish);
-      resolve();
+      this.events.off('change', changed);
+      signal?.removeEventListener('abort', aborted);
+      if (error) reject(error);
+      else resolve();
     };
-    const timer = setTimeout(finish, ms);
-    this.events.once('change', finish);
+    const changed = () => finish();
+    const aborted = () => finish(signal.reason);
+    const timer = setTimeout(changed, ms);
+    this.events.once('change', changed);
+    signal?.addEventListener('abort', aborted, { once: true });
     return promise;
   }
 }

@@ -5,6 +5,7 @@ const MAX_IMAGE_SIDE = 1280;
 const DEFAULT_IMAGE_BYTES = 96 * 1024;
 const DEFAULT_IMAGE_SIDE = 768;
 const SCREENSHOT_TIMEOUT_MS = 3000;
+const PARKED_COPY_TIMEOUT_MS = 600;
 
 function captureError(code, message) {
   return Object.assign(Error(message), { code });
@@ -54,18 +55,40 @@ function jpegDimensions(buffer) {
   return null;
 }
 
-async function screenshot(send, params, deadline) {
+async function beforeDeadline(run, deadline) {
   const remaining = Math.ceil(deadline - performance.now());
   const timeoutError = () => captureError('capture_timeout', 'No rendered crop was available in time');
   if (remaining <= 0) throw timeoutError();
   let timer;
   try {
-    return await Promise.race([send('Page.captureScreenshot', params), new Promise((_, reject) => {
+    return await Promise.race([run(), new Promise((_, reject) => {
       timer = setTimeout(() => reject(timeoutError()), remaining);
     })]);
   } finally {
     clearTimeout(timer);
   }
+}
+
+async function copyParkedRegion(contents, rect, viewport, deadline) {
+  if ((viewport.scale ?? 1) !== 1 || (viewport.offsetX ?? 0) !== 0 || (viewport.offsetY ?? 0) !== 0) return null;
+  const zoom = contents.getZoomFactor?.() ?? viewport.zoom ?? 1;
+  if (!Number.isFinite(zoom) || zoom <= 0) return null;
+
+  // capturePage accepts viewport-local DIPs and returns a physical-pixel bitmap.
+  const left = rect.x * zoom, top = rect.y * zoom;
+  const right = (rect.x + rect.width) * zoom, bottom = (rect.y + rect.height) * zoom;
+  const x = Math.floor(left), y = Math.floor(top);
+  const dip = { x, y, width: Math.ceil(right) - x, height: Math.ceil(bottom) - y };
+  const image = await beforeDeadline(() => contents.capturePage(dip, { stayHidden: true }),
+    Math.min(deadline, performance.now() + PARKED_COPY_TIMEOUT_MS));
+  if (!image || image.isEmpty()) return null;
+
+  const { width, height } = image.getSize();
+  const px = Math.round((left - x) * width / dip.width), py = Math.round((top - y) * height / dip.height);
+  const w = Math.round((right - x) * width / dip.width) - px;
+  const h = Math.round((bottom - y) * height / dip.height) - py;
+  if (w <= 0 || h <= 0) return null;
+  return (w === width && h === height) ? image : image.crop({ x: px, y: py, width: w, height: h });
 }
 
 async function captureRegion({ engine, options = {} }) {
@@ -100,12 +123,34 @@ async function captureRegion({ engine, options = {} }) {
   const dpr = Number.isFinite(resolved.dpr) && resolved.dpr >= 1 ? resolved.dpr : 1;
   let scale = Math.min(1, maxWidth / (dpr * rect.width), maxHeight / (dpr * rect.height));
   const deadline = performance.now() + SCREENSHOT_TIMEOUT_MS;
+  let tryParked = engine.presented === false && typeof engine.contents?.capturePage === 'function';
+  let image;
   for (let attempt = 0; attempt < 3; attempt++) {
     await verify?.();
-    const { data } = await screenshot(send, {
-      format: 'jpeg', quality, fromSurface: true, captureBeyondViewport: false, optimizeForSpeed: true,
-      clip: { x, y, width: rect.width, height: rect.height, scale },
-    }, deadline);
+    if (tryParked) {
+      tryParked = false;
+      image = await copyParkedRegion(engine.contents, rect, viewport, deadline).catch(() => null);
+      if (image && !image.isEmpty()) {
+        const { width, height } = image.getSize();
+        scale = Math.min(1, maxWidth / width, maxHeight / height);
+      } else {
+        image = null;
+        await verify?.();
+      }
+    }
+    let data;
+    if (image) {
+      const { width, height } = image.getSize();
+      const raster = scale < 1 ? image.resize({
+        width: Math.max(1, Math.floor(width * scale)), height: Math.max(1, Math.floor(height * scale)),
+      }) : image;
+      data = raster.toJPEG(quality).toString('base64');
+    } else {
+      ({ data } = await beforeDeadline(() => send('Page.captureScreenshot', {
+        format: 'jpeg', quality, fromSurface: true, captureBeyondViewport: false, optimizeForSpeed: true,
+        clip: { x, y, width: rect.width, height: rect.height, scale },
+      }), deadline));
+    }
     await verify?.();
     if (typeof data !== 'string' || data.length > 8 * 1024 * 1024) {
       throw captureError('capture_limit', 'Chromium produced an invalid or excessively large crop');

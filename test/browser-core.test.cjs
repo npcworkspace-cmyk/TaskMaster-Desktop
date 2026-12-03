@@ -4,6 +4,22 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const { EventEmitter } = require('node:events');
 const { BrowserEngine } = require('../src/browser.cjs');
+const { PageSignals } = require('../src/page-signals.cjs');
+
+test('cancelling a long observation removes the event listener and timer', async () => {
+  const contents = Object.assign(new EventEmitter(), { debugger: new EventEmitter() });
+  const signals = new PageSignals(contents, async () => {});
+  const controller = new AbortController();
+  const pending = signals.wait(signals.version, 90000, controller.signal);
+  assert.equal(signals.events.listenerCount('change'), 1);
+  controller.abort();
+  await assert.rejects(pending, { name: 'AbortError' });
+  assert.equal(signals.events.listenerCount('change'), 0);
+  const change = signals.wait(signals.version, 90000);
+  signals.changed();
+  await change;
+  assert.equal(signals.events.listenerCount('change'), 0);
+});
 
 function ax(id, role, name, parent, options = {}) {
   const node = { nodeId: String(id), role: { value: role }, name: { value: name }, backendDOMNodeId: id, ...options };
@@ -11,8 +27,8 @@ function ax(id, role, name, parent, options = {}) {
   return node;
 }
 
-function fixture({ compact = false, scale = 1, nativeScene = false, nativeTopology = false } = {}) {
-  const state = { loaderId: 'doc-a', calls: [], sceneRequests: [], nodes: [
+function fixture({ scale = 1 } = {}) {
+  const state = { loaderId: 'doc-a', calls: [], nodes: [
     ax(1, 'RootWebArea', 'Fixture'),
     ax(2, 'row', '', 1, { childIds: ['3', '4'] }),
     ax(3, 'cell', 'Order A-100', 2),
@@ -26,25 +42,16 @@ function fixture({ compact = false, scale = 1, nativeScene = false, nativeTopolo
       state.calls.push(method);
       switch (method) {
         case 'Page.getFrameTree': return { frameTree: state.frameTree?.(sessionId) || { frame: { id: 'frame-a', loaderId: state.loaderId } } };
-        case 'Accessibility.getTaskmasterScene':
-          state.sceneRequests.push([sessionId, params.sinceRevision]);
-          if (!state.sceneReply) throw new Error("'Accessibility.getTaskmasterScene' wasn't found");
-          return structuredClone(state.sceneReply(params, sessionId));
-        case 'Accessibility.getCompactAXTree':
-          if (!compact) throw new Error("'Accessibility.getCompactAXTree' wasn't found");
-          if (nativeScene) {
-            assert.equal(params.includeVisualEvidence, true);
-            return { nodes: structuredClone(state.nodes).map(node => ({ ...node, childIds: [] })),
-              visualEvidenceAvailable: true, visualEvidenceTruncated: Boolean(state.sceneTruncated) };
-          }
-          return { nodes: structuredClone(state.nodes).map((node) => ({ ...node, childIds: [] })), truncated: true };
         case 'Accessibility.getFullAXTree': {
           const nodes = structuredClone(state.nodes);
           state.afterAX?.();
           return { nodes };
         }
         case 'DOM.scrollIntoViewIfNeeded': return {};
-        case 'DOM.validateTaskmasterTarget': return state.validateHit(params);
+        case 'DOM.getNodeForLocation': return state.hitTarget();
+        case 'Input.dispatchMouseEvent': state.onMouse(params); return {};
+        case 'Accessibility.getPartialAXTree': return { nodes: structuredClone(state.nodes.filter(node =>
+          node.backendDOMNodeId === params.backendNodeId)) };
         case 'DOMSnapshot.captureSnapshot': return { strings: ['frame-a', 'type', 'password'], documents: [{
           frameId: 0,
           nodes: { backendNodeId: [4, 5, 6, 40], attributes: [[], [1, 2], [], []] },
@@ -61,27 +68,9 @@ function fixture({ compact = false, scale = 1, nativeScene = false, nativeTopolo
   };
   state.browser = new BrowserEngine({ id: 'test-engine', view: {
     webContents: { debugger: debuggerApi, getURL: () => 'http://localhost/example', getTitle: () => 'Fixture',
-      ...(nativeTopology ? { getTaskmasterFrameTopology: () => JSON.stringify(state.frameLedger) } : {}),
-      ...(nativeScene ? { getTaskmasterPageContent: () => { state.calls.push('APC fallback'); return null; } } : {}) },
+    },
   } });
   return state;
-}
-
-function rendererScene(revision, mode, nodes, other = {}) {
-  return { revision, mode, nodes, visited: nodes.length, truncated: false, visualEvidenceAvailable: true, ...other };
-}
-
-function rendererNodes(nodes) {
-  return nodes.map(node => ({ ...node, childIds: [] }));
-}
-
-function addVisualEvidence(nodes) {
-  nodes[3].visualEvidence = { inViewport: true, password: false, hit: 'target', viewportBounds: { x: 0, y: 0, width: 50, height: 20 } };
-  nodes[4].visualEvidence = { inViewport: true, password: true, hit: 'target', viewportBounds: { x: 80, y: 0, width: 50, height: 20 } };
-}
-
-function frameLedger(...children) {
-  return { complete: true, frames: [{ frameId: 'frame-a', loaderId: 'doc-a' }, ...children] };
 }
 
 test('snapshots bind refs to current elements and return compact deltas without password values', async () => {
@@ -96,7 +85,7 @@ test('snapshots bind refs to current elements and return compact deltas without 
   const again = await browser.observe({ since: first.cacheKey });
   assert.equal(again.mode, 'unchanged');
   assert.deepEqual(again.elements, []);
-  assert.equal(calls.filter((name) => name === 'Accessibility.getCompactAXTree').length, 1);
+  assert.equal(calls.filter((name) => name === 'Accessibility.getFullAXTree').length, 2);
   const measured = await browser.observe({ metrics: true });
   assert.equal(measured.metrics.axNodes, nodes.length);
   assert.equal(measured.metrics.geometryNodes, 3);
@@ -122,79 +111,158 @@ test('a fresh document prevents a prior ref from dispatching any action', async 
   assert.ok(!state.calls.some((name) => name.startsWith('Input.')));
 });
 
-test('native topology fences a replacing frame even when the CDP primary tree is unchanged', async () => {
-  const state = fixture({ nativeTopology: true });
-  const child = { frameId: 'remote', loaderId: 'old-child', parentFrameId: 'frame-a' };
-  state.frameLedger = frameLedger(child);
+test('exact labels and named context disambiguate identical controls without broadening a miss', async () => {
+  const { browser, nodes } = fixture();
+  nodes.push(ax(8, 'row', 'Order B-200', 1), ax(9, 'button', 'Details', 8), ax(10, 'button', 'Details & export', 8));
+  const query = { query: 'Details', role: 'button', exact: true };
+  const named = await browser.find(query);
+  assert.equal(named.matching, 2);
+  const result = await browser.find({ ...query, context: 'order b-200' });
+  assert.equal(result.matching, 1);
+  assert.equal(result.elements[0].context, 'Order B-200');
+  assert.ok(result.elements[0].matchedOn.includes('context'));
+  const missing = await browser.find({ ...query, context: 'Other order' });
+  assert.equal(missing.matching, 0);
+});
+
+test('the initial agent overview reuses its search snapshot on a miss', async () => {
+  const { browser, calls } = fixture();
+  const request = { query: 'warehouse', scope: 'visible', limit: 8 };
+  const initial = await browser.find(request, 24);
+  assert.equal(initial.mode, 'full');
+  assert.ok(initial.cacheKey);
+  assert.equal(initial.elements.some(node => node.name === 'Details'), true);
+  assert.equal(initial.elements.some(node => node.name === 'Below the fold'), false);
+  assert.equal(calls.filter(method => method === 'Accessibility.getFullAXTree').length, 1);
+  const regular = await browser.find(request);
+  assert.equal(regular.matching, 0);
+  assert.deepEqual(regular.elements, []);
+});
+
+test('one exact interactive click refuses ties and prefixes but verifies the uniquely qualified target', async () => {
+  const { browser, nodes, calls } = fixture();
+  nodes.push(ax(8, 'row', 'Order B-200', 1, { childIds: ['9', '10'] }), ax(9, 'button', 'Details', 8), ax(10, 'status', 'Pending', 8));
+  nodes.push(ax(11, 'button', 'A'.repeat(120) + ' different action', 1));
+  const clicked = [];
+  browser.click = async target => { clicked.push(target.backendId); nodes.find(node => node.backendDOMNodeId === 10).name.value = 'Verified receipt B-200'; };
+  const run = (name, context) => browser.act({ type: 'click', match: { name, role: 'button', context },
+    waitFor: { text: 'Verified receipt B-200', timeoutMs: 200 } });
+  const tie = await run('Details');
+  assert.equal(tie.code, 'ambiguous_target');
+  assert.equal(tie.matching, 2);
+  assert.equal((await run('A'.repeat(120))).code, 'target_not_found');
+  assert.deepEqual(clicked, []);
+  const reads = calls.filter(method => method === 'Accessibility.getFullAXTree').length;
+  const exact = await run('Details', 'Order B-200');
+  assert.equal(exact.verified, true);
+  assert.equal(exact.target.context, 'Order B-200');
+  assert.deepEqual(clicked, [9]);
+  assert.equal(calls.filter(method => method === 'Accessibility.getFullAXTree').length, reads + 2);
+  assert.equal((await run('Details', 'Order B-200')).code, 'condition_already_present');
+  assert.deepEqual(clicked, [9]);
+});
+
+test('an exact interactive click fails closed when not all candidates could be read', async () => {
+  const { browser } = fixture();
+  const readTopology = browser.frameSessions.read.bind(browser.frameSessions);
+  browser.frameSessions.read = async () => ({ ...await readTopology(), incomplete: true });
+  browser.click = async () => assert.fail('an incomplete candidate set must not dispatch');
+  const result = await browser.act({ type: 'click', match: { name: 'Details', role: 'button' }, waitFor: { text: 'Result' } });
+  assert.equal(result.code, 'incomplete_snapshot');
+  assert.equal(result.verified, false);
+});
+
+test('setting one exact checkbox changes it once and safely confirms repeated requests', async () => {
+  const state = fixture();
+  const { browser, nodes, calls } = state;
+  const checked = { name: 'checked', value: { value: 'false' } };
+  nodes.push(ax(8, 'group', 'Filters', 1), ax(9, 'checkbox', 'Guidance', 8, { properties: [checked] }),
+    ax(10, 'checkbox', 'Guidance', 1, { properties: [{ name: 'checked', value: { value: 'false' } }] }));
+  browser.withNode = (_target, run) => run(async () => ({ x: 15, y: 10 }));
+  state.hitTarget = () => ({ frameId: 'frame-a', backendNodeId: 9 });
+  state.onMouse = ({ type }) => {
+    if (type === 'mouseReleased') checked.value.value = checked.value.value === 'false' ? 'true' : 'false';
+  };
+  const input = { type: 'setChecked', checked: true, match: { name: 'Guidance', role: 'checkbox' } };
+  assert.equal((await browser.act(input)).code, 'ambiguous_target');
+  input.match.context = 'Filters';
+  const selected = await browser.act({ ...input, operationId: 'guidance-checkbox' });
+  assert.equal(selected.verified, true);
+  assert.equal(selected.checked, true);
+  assert.equal(selected.changed, true);
+  assert.equal((await browser.act(input)).changed, false);
+  assert.equal((await browser.act({ ...input, operationId: 'guidance-checkbox', checked: false })).code, 'operation_id_conflict');
+  assert.equal(calls.filter(method => method === 'Input.dispatchMouseEvent').length, 2);
+  const cleared = await browser.act({ ...input, checked: false });
+  assert.deepEqual([cleared.verified, cleared.changed, cleared.checked], [true, true, false]);
+});
+
+test('a checkbox state change during hit validation stops the click before dispatch', async () => {
+  const state = fixture();
+  const checked = { name: 'checked', value: { value: false } };
+  state.nodes.push(ax(9, 'checkbox', 'Guidance', 1, { properties: [checked] }));
+  state.browser.withNode = (_target, run) => run(async () => ({ x: 15, y: 10 }));
+  state.hitTarget = () => {
+    checked.value.value = true;
+    return { frameId: 'frame-a', backendNodeId: 9 };
+  };
+  const options = { type: 'setChecked', checked: true, match: { name: 'Guidance', role: 'checkbox' } };
+  const result = await state.browser.act(options);
+  assert.equal(result.code, 'state_changed');
+  assert.ok(!state.calls.includes('Input.dispatchMouseEvent'));
+  checked.value.value = 'mixed';
+  assert.equal((await state.browser.act(options)).code, 'not_actionable');
+});
+
+test('stock frame tracking retries when a child document changes during capture', async () => {
+  const state = fixture();
+  let childLoader = 'old-child';
+  state.frameTree = () => ({ frame: { id: 'frame-a', loaderId: 'doc-a' }, childFrames: [
+    { frame: { id: 'inline', loaderId: childLoader, parentId: 'frame-a' } },
+  ] });
   state.afterAX = () => {
     state.afterAX = undefined;
-    state.frameLedger = frameLedger({ ...child, loaderId: 'new-child' });
+    childLoader = 'new-child';
     state.nodes[3].name.value = 'New generation';
   };
   const read = await state.browser.observe();
-  assert.equal(state.calls.filter(method => method === 'Accessibility.getFullAXTree').length, 2);
+  assert.equal(state.calls.filter(method => method === 'Accessibility.getFullAXTree').length, 4);
   assert.equal(read.elements.find(node => node.role === 'button').name, 'New generation');
-  assert.equal(read.truncated, true, 'Unmapped authoritative child must be accounted for.');
 });
 
-test('native topology rejects a wrong initial CDP child generation and falls back for incomplete ledgers', async () => {
-  const state = fixture({ nativeTopology: true });
-  state.frameLedger = frameLedger({ frameId: 'inline', loaderId: 'new', parentFrameId: 'frame-a' });
-  state.frameTree = () => ({ frame: { id: 'frame-a', loaderId: 'doc-a' }, childFrames: [
-    { frame: { id: 'inline', loaderId: 'old', parentId: 'frame-a' } },
-  ] });
-  await assert.rejects(state.browser.observe(), { code: 'page_changed' });
-  assert.ok(!state.calls.includes('Accessibility.getFullAXTree'));
-
-  state.frameLedger.complete = false;
-  const read = await state.browser.observe({ frameId: 'inline' });
-  assert.equal(read.elements.find(node => node.role === 'button').frameId, 'inline');
-  await state.browser.checkTargetDocument({ document: 'root:inline:old', frameId: 'inline' });
-  await assert.rejects(state.browser.checkTargetDocument({ document: 'root:inline:new', frameId: 'inline' }), { code: 'stale_ref' });
-});
-
-test('the current native topology cancels a click after hit proof and before input', async () => {
-  const state = fixture({ compact: true, nativeScene: true, nativeTopology: true });
-  state.frameLedger = frameLedger();
-  addVisualEvidence(state.nodes);
+test('the stock document check fences a navigation after hit proof and before input', async () => {
+  const state = fixture();
   const { browser, calls } = state;
   browser.withNode = (_target, run) => run(async () => ({ x: 15, y: 10 }));
-  state.validateHit = params => {
-    assert.deepEqual(params, { backendDOMNodeId: 4, frameId: 'frame-a', loaderId: 'doc-a', x: 15, y: 10 });
-    state.frameLedger.frames[0].loaderId = 'replacement';
-    return { ready: true };
+  state.hitTarget = () => {
+    state.loaderId = 'replacement';
+    return { backendNodeId: 4, frameId: 'frame-a' };
   };
   const first = await browser.observe();
   const target = first.elements.find(node => node.role === 'button');
   const clicked = await browser.act({ type: 'click', ref: target.ref, revision: first.revision });
-  assert.ok(calls.includes('DOM.validateTaskmasterTarget'));
+  assert.ok(calls.includes('DOM.getNodeForLocation'));
   assert.equal(clicked.code, 'stale_ref');
   assert.ok(!calls.some(method => method.startsWith('Input.')));
 });
 
-test('the native topology and CDP both guard a routed frame before input', async () => {
-  const state = fixture({ nativeTopology: true });
+test('the stock document check requires the current routed frame session and loader', async () => {
+  const state = fixture();
   const target = { document: 'remote-session:remote:child', sessionId: 'remote-session', frameId: 'remote' };
-  const primary = { document: 'root:frame-a:doc-a', frameId: 'frame-a' };
   state.browser.frameSessions.sessions.set(target.sessionId, {});
-  state.frameLedger = frameLedger({ frameId: 'remote', loaderId: 'child', parentFrameId: 'frame-a' });
   state.frameTree = (sessionId) => {
     assert.equal(sessionId, target.sessionId);
     return { frame: { id: 'remote', loaderId: 'child' } };
   };
-  await state.browser.checkTargetDocument(primary);
-  assert.ok(!state.calls.includes('Page.getFrameTree'));
   await state.browser.checkTargetDocument(target);
-  assert.equal(state.calls.filter(method => method === 'Page.getFrameTree').length, 1);
-
   state.frameTree = () => {
-    state.frameLedger = frameLedger();
+    state.browser.frameSessions.sessions.delete(target.sessionId);
     return { frame: { id: 'remote', loaderId: 'child' } };
   };
   await assert.rejects(state.browser.checkTargetDocument(target), { code: 'stale_ref' });
-  const cdpReads = state.calls.length;
+  const reads = state.calls.filter(method => method === 'Page.getFrameTree').length;
   await assert.rejects(state.browser.checkTargetDocument(target), { code: 'stale_ref' });
-  assert.equal(state.calls.length, cdpReads, 'An authoritative missing frame should fail before the routing read.');
+  assert.equal(state.calls.filter(method => method === 'Page.getFrameTree').length, reads);
 });
 
 test('visible snapshots keep controls on a high-DPI viewport', async () => {
@@ -204,183 +272,20 @@ test('visible snapshots keep controls on a high-DPI viewport', async () => {
   assert.ok(!snapshot.elements.some(element => element.name === 'Below the fold'));
 });
 
-test('patched protocol retains row context and communicates a traversal limit', async () => {
-  const state = fixture({ compact: true });
-  const snapshot = await state.browser.observe();
-  assert.equal(snapshot.source, 'chromium-compact');
-  assert.equal(snapshot.truncated, true);
-  assert.equal(snapshot.elements.find((node) => node.name === 'Details').context, 'Order A-100');
-  assert.ok(!state.calls.includes('Accessibility.getFullAXTree'));
-});
-
-test('a complete renderer scene supplies semantics, layout, and changing hit evidence without a second geometry read', async () => {
-  const { browser, nodes, calls } = fixture({ compact: true, nativeScene: true });
-  addVisualEvidence(nodes);
-  const first = await browser.observe();
-  const details = first.elements.find(node => node.name === 'Details');
-  assert.equal(first.source, 'chromium-scene');
-  assert.equal(first.visualSpace, 'renderer-css-viewport');
-  assert.equal(details.context, 'Order A-100');
-  assert.deepEqual(details.visual, { viewportBounds: { x: 0, y: 0, width: 50, height: 20 }, centerHit: 'target' });
-  assert.doesNotMatch(JSON.stringify(first), /should-not-be-in-snapshot/);
-  assert.ok(!calls.includes('APC fallback') && !calls.includes('DOMSnapshot.captureSnapshot'));
-
-  const watching = browser.wait({ condition: { sceneChanged: true }, since: first.cacheKey, timeoutMs: 400 });
-  const mutation = setTimeout(() => {
-    nodes[3].visualEvidence.hit = 'occluded';
-    browser.signals.changed();
-  }, 25);
-  const result = await watching.finally(() => clearTimeout(mutation));
-  assert.equal(result.verified, true);
-  const next = result.snapshot;
-  assert.equal(next.mode, 'delta');
-  assert.deepEqual(next.elements.map(node => [node.ref, node.visual?.centerHit]), [[details.ref, 'occluded']]);
-  assert.equal(calls.filter(method => method === 'Accessibility.getTaskmasterScene').length, 1);
-});
-
-test('revisioned renderer scenes rebuild AX context, measure deltas, and retain canonical order', async () => {
-  const state = fixture({ compact: true, nativeScene: true });
-  const { browser, calls, nodes, sceneRequests } = state;
-  addVisualEvidence(nodes);
-  let reply = rendererScene('native-1', 'full', rendererNodes(nodes));
-  state.sceneReply = () => reply;
-
-  const first = await browser.observe({ scope: 'all', metrics: true });
-  assert.equal(first.source, 'chromium-scene');
-  assert.notEqual(first.revision, 'native-1');
-  const details = first.elements.find(node => node.name === 'Details');
-  assert.equal(details.context, 'Order A-100');
-  assert.doesNotMatch(JSON.stringify(first), /should-not-be-in-snapshot/);
-
-  reply = rendererScene('native-1', 'unchanged', []);
-  const same = await browser.observe({ scope: 'all', since: first.cacheKey, metrics: true });
-  assert.equal(same.revision, first.revision);
-  assert.equal(same.mode, 'unchanged');
-  assert.equal(same.metrics.axNodes, nodes.length);
-  assert.ok(same.metrics.rawAxBytes < first.metrics.rawAxBytes);
-
-  nodes[3].name.value = 'View details';
-  nodes[3].visualEvidence.hit = 'occluded';
-  reply = rendererScene('native-2', 'delta', rendererNodes([nodes[3]]));
-  const next = await browser.observe({ scope: 'all', since: same.cacheKey });
-  assert.equal(next.mode, 'delta');
-  assert.deepEqual(next.elements.map(({ ref, name, context, visual }) => [ref, name, context, visual.centerHit]),
-    [[details.ref, 'View details', 'Order A-100', 'occluded']]);
-
-  reply = rendererScene('native-3', 'delta', [], { nodeOrder: ['1', '6', '2', '3', '4', '5'] });
-  const reordered = await browser.observe({ scope: 'all', since: next.cacheKey });
-  assert.equal(reordered.mode, 'full');
-  assert.deepEqual(reordered.elements.map(node => node.ref), [first.elements[2].ref, details.ref, first.elements[1].ref]);
-  assert.deepEqual(reordered.removed, []);
-
-  const added = ax(8, 'heading', 'New first heading', 1);
-  reply = rendererScene('native-4', 'delta', [added], {
-    removedNodeIds: ['6'], nodeOrder: ['1', '8', '2', '3', '4', '5'],
-  });
-  const ordered = await browser.observe({ scope: 'all', since: reordered.cacheKey });
-  assert.equal(ordered.mode, 'full');
-  assert.deepEqual(ordered.elements.map(node => node.name), ['New first heading', 'View details', 'Password']);
-
-  reply = rendererScene('native-5', 'delta', [ax(9, 'heading', 'New last heading', 1)], {
-    nodeOrder: ['1', '8', '2', '3', '4', '5', '9'],
-  });
-  const appended = await browser.observe({ scope: 'all', since: ordered.cacheKey });
-  assert.equal(appended.mode, 'delta');
-  assert.deepEqual(appended.elements.map(node => node.name), ['New last heading']);
-  assert.deepEqual(appended.removed, []);
-  assert.deepEqual(sceneRequests, [[undefined, undefined], [undefined, 'native-1'],
-    [undefined, 'native-1'], [undefined, 'native-2'], [undefined, 'native-3'], [undefined, 'native-4']]);
-  assert.ok(!calls.includes('Accessibility.getCompactAXTree') && !calls.includes('DOMSnapshot.captureSnapshot'));
-});
-
-test('pending, rejected, and outgoing renderer scenes never authorize stale input', async () => {
-  const state = fixture({ compact: true, nativeScene: true });
-  const { browser, calls, nodes, sceneRequests } = state;
-  addVisualEvidence(nodes);
-  let reply = rendererScene('native-1', 'full', rendererNodes(nodes));
-  state.sceneReply = () => reply;
-  const first = await browser.observe();
-
-  nodes[3].name.value = 'Fresh target';
-  reply = rendererScene('native-1', 'unchanged', [], { refreshPending: true });
-  const fresh = await browser.observe();
-  assert.ok(fresh.elements.some(node => node.name === 'Fresh target'));
-  assert.equal(calls.filter(method => method === 'Accessibility.getCompactAXTree').length, 1);
-  const action = await browser.act({ type: 'click', ref: first.elements[0].ref, revision: first.revision });
-  assert.equal(action.code, 'stale_ref');
-  assert.equal(sceneRequests.length, 2);
-  assert.ok(!calls.some(method => method.startsWith('Input.')));
-
-  const full = rendererScene('native-2', 'full', rendererNodes(nodes));
-  state.sceneReply = ({ sinceRevision }) => sinceRevision
-    ? rendererScene('native-2', 'delta', [], { removedNodeIds: ['missing'] }) : full;
-  const recovered = await browser.observe();
-  assert.deepEqual(recovered.elements, fresh.elements);
-  assert.deepEqual(sceneRequests.slice(-2), [[undefined, 'native-1'], [undefined, undefined]]);
-
-  state.loaderId = 'doc-b';
-  const afterNavigation = await browser.observe();
-  assert.deepEqual(sceneRequests.at(-1), [undefined, undefined]);
-  assert.notEqual(afterNavigation.elements[0].ref, recovered.elements[0].ref);
-});
-
-test('a capped renderer scene falls back to the same projection used by fresh action validation', async () => {
-  const state = fixture({ compact: true, nativeScene: true });
-  const { browser, calls, nodes } = state;
-  addVisualEvidence(nodes);
-  nodes.push(ax(7, 'status', 'Pending', 1));
-  state.sceneReply = () => rendererScene('capped', 'full', [nodes[0]], { truncated: true });
-  const read = await browser.observe();
-  assert.equal(read.truncated, false);
-  assert.ok(read.elements.some(node => node.name === 'Pending'));
-
-  browser.click = async () => { nodes[6].name.value = 'Confirmed'; };
-  const clicked = await browser.act({ type: 'click', ref: read.elements.find(node => node.name === 'Details').ref,
-    revision: read.revision, waitFor: { text: 'Confirmed' } });
-  assert.equal(clicked.verified, true, JSON.stringify(clicked));
-  assert.equal(calls.filter(method => method === 'Accessibility.getTaskmasterScene').length, 1);
-  assert.equal(calls.filter(method => method === 'Accessibility.getCompactAXTree').length, 3);
-});
-
-test('native scene baselines are independent for inspected renderer roots', async () => {
-  const state = fixture({ compact: true, nativeScene: true });
-  const { browser, calls, nodes, sceneRequests } = state;
-  addVisualEvidence(nodes);
-  const roots = [
-    { id: 'top', rootFrameId: 'top', loaderId: 'top-doc' },
-    { id: 'inline', rootFrameId: 'top', parentId: 'top', loaderId: 'inline-doc' },
-    { id: 'remote', rootFrameId: 'remote', parentId: 'top', loaderId: 'remote-doc', sessionId: 'oopif' },
-  ];
-  browser.frameSessions.read = async () => ({ frames: roots });
-  state.sceneReply = ({ sinceRevision }, sessionId) => sinceRevision
-    ? rendererScene(sinceRevision, 'unchanged', [])
-    : rendererScene(sessionId ? 'remote-1' : 'top-1', 'full', rendererNodes(nodes));
-  const first = await browser.observe({ scope: 'all' });
-  const found = await browser.find({ query: 'Details', role: 'button', frameId: 'remote' });
-  assert.equal(found.elements[0].ref, first.elements.find(node => node.name === 'Details' && node.frameId === 'remote').ref);
-  assert.deepEqual(sceneRequests, [[undefined, undefined], ['oopif', undefined], [undefined, 'top-1'], ['oopif', 'remote-1']]);
-  assert.equal(calls.filter(method => method === 'Accessibility.getCompactAXTree').length, 2);
-});
-
-test('the renderer budget triggers the existing geometry fallback', async () => {
-  const state = fixture({ compact: true, nativeScene: true });
-  state.sceneTruncated = true;
-  const snapshot = await state.browser.observe();
-  assert.equal(snapshot.source, 'chromium-compact');
-  assert.ok(state.calls.includes('APC fallback') && state.calls.includes('DOMSnapshot.captureSnapshot'));
-  assert.doesNotMatch(JSON.stringify(snapshot), /should-not-be-in-snapshot/);
-});
-
 test('a status that was already visible does not verify another click', async () => {
   const { browser, nodes } = fixture();
-  nodes.push(ax(7, 'status', 'Completed', 1));
+  nodes.push(ax(7, 'status', 'Completed', 2));
+  nodes[1].childIds.push('7');
   const before = await browser.observe();
   browser.click = async () => false;
+  let waits = 0;
+  browser.signals.wait = async () => { waits += 1; };
   const response = await browser.act({ type: 'click', ref: before.elements[0].ref, revision: before.revision,
     waitFor: { text: 'Completed', timeoutMs: 100 } });
   assert.equal(response.ok, true);
   assert.equal(response.verified, false);
   assert.match(response.feedback, /already present/);
+  assert.equal(waits, 0);
 });
 
 test('the explicit selector condition is read once for each before and after snapshot', async () => {
@@ -398,7 +303,7 @@ test('the explicit selector condition is read once for each before and after sna
 });
 
 test('a requested download is verified from the matching browser view only', async () => {
-  const { browser } = fixture();
+  const { browser, calls } = fixture();
   const session = new EventEmitter();
   browser.contents.session = session;
   const before = await browser.observe();
@@ -414,9 +319,53 @@ test('a requested download is verified from the matching browser view only', asy
     report.emit('done', {}, 'completed');
     return false;
   };
+  const initialReads = calls.filter(method => method === 'Accessibility.getFullAXTree').length;
   const response = await browser.act({ type: 'click', ref: before.elements[0].ref, revision: before.revision,
-    waitFor: { download: 'requested.csv' } });
+    waitFor: { download: 'requested.csv' }, receiptOnly: true });
   assert.equal(response.verified, true);
   assert.deepEqual(response.download, { name: 'requested.csv', state: 'completed' });
+  assert.equal(response.snapshot, undefined);
+  assert.equal(calls.filter(method => method === 'Accessibility.getFullAXTree').length, initialReads + 1);
   assert.equal(session.listenerCount('will-download'), 0);
+});
+
+test('focused stock exact find keeps the scoped context and refuses changed duplicates', async () => {
+  const { browser, nodes, calls } = fixture();
+  nodes[1].parentId = '70';
+  nodes.push(ax(70, 'region', 'General information', 1), ax(71, 'region', 'Other tables', 1),
+    ax(40, 'button', 'Ｄｅｔａｉｌｓ', 71));
+  const debuggerApi = browser.contents.debugger;
+  const fallbackCommand = debuggerApi.sendCommand.bind(debuggerApi);
+  debuggerApi.sendCommand = async (method, params, sessionId) => {
+    if (method === 'DOM.getContentQuads') return { quads: [[0, 0, 50, 0, 50, 20, 0, 20]] };
+    const result = await fallbackCommand(method, params, sessionId);
+    if (method === 'Page.getLayoutMetrics') Object.assign(result.cssVisualViewport, { scale: 1, offsetX: 0, offsetY: 0 });
+    return result;
+  };
+  const query = { query: 'Details', role: 'button', context: 'General information', focused: true, exact: true };
+  const focused = await browser.find(query);
+  assert.equal(focused.focused, true);
+  assert.equal(focused.source, 'chromium-standard');
+  assert.equal(focused.matching, 1);
+  assert.deepEqual(focused.elements.map(({ context, contextPath }) => [context, contextPath]), [
+    ['Order A-100', ['General information']],
+  ]);
+  assert.ok(!calls.includes('DOMSnapshot.captureSnapshot'));
+  let dispatched = 0;
+  browser.click = async target => {
+    assert.equal(target.backendId, 4);
+    dispatched += 1;
+    nodes.push(ax(72, 'status', 'Completed operation', 2));
+    nodes[1].childIds.push('72');
+    return true;
+  };
+  const click = await browser.act({ type: 'click', ref: focused.elements[0].ref, revision: focused.revision,
+    waitFor: { text: 'Completed operation' } });
+  assert.equal(click.verified, true, JSON.stringify(click));
+  assert.ok(calls.includes('DOMSnapshot.captureSnapshot'));
+  const next = await browser.find(query);
+  nodes.find(node => node.backendDOMNodeId === 71).name.value = 'General information';
+  const stale = await browser.act({ type: 'click', ref: next.elements[0].ref, revision: next.revision });
+  assert.equal(stale.code, 'stale_ref');
+  assert.equal(dispatched, 1);
 });

@@ -29,7 +29,7 @@ async function fixture(t, engine) {
     await jobs.close();
     await fs.rm(directory, { recursive: true, force: true });
   });
-  return { filename, windows, jobs, create };
+  return { filename, root, windows, jobs, create };
 }
 
 async function until(predicate) {
@@ -44,7 +44,7 @@ async function until(predicate) {
 test('requires manual authorization in the exact window before accepting a script', async (t) => {
   const { jobs, windows, filename } = await fixture(t, { observe() {}, act() {} });
   windows.a.batchEnabled = true;
-  await assert.rejects(jobs.submit({ id: 'b', filename, project }), /打开批量模式/);
+  await assert.rejects(jobs.submit({ id: 'b', filename, project }), /批量采集/);
   await assert.rejects(jobs.submit({ id: 'a', filename, project: { background: true } }), /自定义逻辑/);
   await assert.rejects(jobs.submit({ id: 'a', filename: '//foreign/remote.mjs', project }), /本机/);
   assert.deepEqual(jobs.list(), []);
@@ -97,7 +97,7 @@ test('persists a result and lets accepted work finish when the window turns off 
   });
   assert.equal(jobs.owns('a'), false);
   assert.deepEqual(jobs.list('b'), []);
-  await assert.rejects(jobs.submit({ id: 'a', filename, project }), /打开批量模式/);
+  await assert.rejects(jobs.submit({ id: 'a', filename, project }), /批量采集/);
   assert.equal(job.id, finished.id);
 });
 
@@ -122,7 +122,7 @@ test('resumes the accepted script from a durable checkpoint in its original wind
   assert.equal(replacement.list()[0].status, 'interrupted');
   await assert.rejects(replacement.resume({ id: 'b', jobId: first.id }), /找不到此窗口/);
   windows.a.batchEnabled = false;
-  await assert.rejects(replacement.resume({ id: 'a', jobId: first.id }), /打开批量模式/);
+  await assert.rejects(replacement.resume({ id: 'a', jobId: first.id }), /批量采集/);
   windows.a.batchEnabled = true;
   await replacement.resume({ id: 'a', jobId: first.id });
   const done = await until(() => replacement.list()[0].status !== 'running' && replacement.list()[0]);
@@ -137,4 +137,90 @@ test('fails jobs that try to import Node modules', async (t) => {
   await jobs.submit({ id: 'a', filename, project });
   const failed = await until(() => jobs.list()[0].status === 'failed' && jobs.list()[0]);
   assert.match(failed.error, /不能导入外部模块/);
+});
+
+test('retains the five newest distinct versions for the same Profile and workflow and rolls back with its original plan', async (t) => {
+  const { jobs, windows, filename, root } = await fixture(t, { observe() {}, act() {} });
+  windows.a.profileId = 'shared';
+  windows.b.profileId = 'shared';
+  windows.c = { ...windows.a, profileId: 'different', batchEnabled: true };
+  windows.a.batchEnabled = true;
+  const sourceFor = value => `export async function run({ recovered }) { return { value: ${value}, recovered }; }`;
+  const versionIds = [];
+  const finished = (id) => until(() => jobs.list().find(job => job.id === id && job.status === 'completed'));
+  const useVersion = async (value, plan = project) => {
+    await fs.writeFile(filename, sourceFor(value));
+    const job = await jobs.submit({ id: 'a', filename, project: plan });
+    await finished(job.id);
+    return job.id;
+  };
+  for (let index = 1; index <= 7; index += 1) versionIds.push(await useVersion(index));
+  let { profileId, workflows } = jobs.scriptVersions('b');
+  assert.equal(profileId, 'shared');
+  assert.equal(workflows.length, 1);
+  assert.deepEqual(workflows[0].versions.map(item => item.jobId), versionIds.slice(2).reverse());
+  assert.equal(new Set(workflows[0].versions.map(item => item.hash)).size, 5);
+  for (const id of versionIds.slice(0, 2)) {
+    await assert.rejects(fs.access(path.join(root, id, 'script.mjs')), { code: 'ENOENT' });
+    await fs.access(path.join(root, id, 'job.json'));
+    await fs.access(path.join(root, id, 'result.json'));
+  }
+  const duplicate = await useVersion(5, { ...project, purpose: '  EXPORT requested  rows  ' });
+  ({ workflows } = jobs.scriptVersions('a'));
+  assert.equal(workflows[0].versions.length, 5);
+  assert.equal(workflows[0].versions[0].jobId, duplicate);
+  await assert.rejects(fs.access(path.join(root, versionIds[4], 'script.mjs')), { code: 'ENOENT' });
+  const chosen = workflows[0].versions.find(entry => entry.jobId === versionIds[3]);
+  await assert.rejects(jobs.rerunScript({ id: 'b', jobId: chosen.jobId }), /批量采集/);
+  await assert.rejects(jobs.rerunScript({ id: 'c', jobId: chosen.jobId }), /此 Profile/);
+  windows.b.batchEnabled = true;
+  await assert.rejects(jobs.rerunScript({ id: 'b', jobId: versionIds[0] }), /可复用/);
+  const replay = await jobs.rerunScript({ id: 'b', jobId: chosen.jobId });
+  assert.equal(replay.profileId, 'shared');
+  assert.equal(replay.reusedFrom, chosen.jobId);
+  assert.equal(replay.hasCheckpoint, false);
+  assert.deepEqual(replay.project, jobs.list('a').find(job => job.id === chosen.jobId).project);
+  const complete = await finished(replay.id);
+  assert.deepEqual(JSON.parse(await fs.readFile(complete.resultFile, 'utf8')), { value: 4, recovered: null });
+  assert.equal(await fs.readFile(filename, 'utf8'), sourceFor(5));
+  const anotherWorkflow = await useVersion(8, { ...project, range: 'Another workspace' });
+  assert.equal(jobs.scriptVersions('a').workflows.length, 2);
+  assert.ok(jobs.scriptVersions('a').workflows.some(group => group.versions[0].jobId === anotherWorkflow));
+});
+
+test('expires finished copies at startup and keeps older scripts needed for a resumable checkpoint', async (t) => {
+  const { jobs, windows, filename, root, create } = await fixture(t, { observe() {}, act() {} });
+  windows.a.batchEnabled = true;
+  await fs.writeFile(filename, `
+    export async function run({ checkpoint, recovered }) {
+      if (recovered) return { recovered };
+      await checkpoint({ cursor: 39 });
+      await new Promise(() => {});
+    }
+  `);
+  const ongoing = await jobs.submit({ id: 'a', filename, project });
+  await until(() => jobs.list()[0].hasCheckpoint);
+  await jobs.stop(ongoing.id);
+  await fs.writeFile(filename, `export async function run({ checkpoint }) { await checkpoint({ marker: 7 }); return { complete: true }; }`);
+  const finished = await jobs.submit({ id: 'a', filename, project });
+  const result = await until(() => jobs.list().find(job => job.id === finished.id && job.status === 'completed'));
+  await jobs.close();
+  const older = new Date(Date.now() - 31 * 24 * 60 * 60 * 1000).toISOString();
+  for (const id of [ongoing.id, finished.id]) {
+    const file = path.join(root, id, 'job.json');
+    const record = JSON.parse(await fs.readFile(file, 'utf8'));
+    delete record.profileId;
+    delete record.scriptHash;
+    await fs.writeFile(file, JSON.stringify({ ...record, createdAt: older, updatedAt: older }));
+  }
+  const restored = create();
+  t.after(() => restored.close());
+  assert.deepEqual(restored.scriptVersions('a'), { profileId: 'a', workflows: [] });
+  await assert.rejects(fs.access(path.join(root, finished.id, 'script.mjs')), { code: 'ENOENT' });
+  assert.deepEqual(JSON.parse(await fs.readFile(result.resultFile, 'utf8')), { complete: true });
+  assert.deepEqual(JSON.parse(await fs.readFile(path.join(root, finished.id, 'job.json'), 'utf8')).checkpoint, { marker: 7 });
+  await fs.access(path.join(root, ongoing.id, 'script.mjs'));
+  await restored.resume({ id: 'a', jobId: ongoing.id });
+  const recovered = await until(() => restored.list().find(job => job.id === ongoing.id && job.status === 'completed'));
+  assert.deepEqual(JSON.parse(await fs.readFile(recovered.resultFile, 'utf8')), { recovered: { cursor: 39 } });
 });

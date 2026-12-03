@@ -5,7 +5,8 @@ const { promisify } = require('node:util');
 const { createServer } = require('node:http');
 const { setTimeout: sleep } = require('node:timers/promises');
 const path = require('node:path');
-const { app } = require('electron');
+const { app, nativeImage } = require('electron');
+const { checkRealtimeOutcomes } = require('./realtime-smoke.cjs');
 
 async function until(callback, label, timeout = 7500) {
   const deadline = Date.now() + timeout;
@@ -16,19 +17,246 @@ async function until(callback, label, timeout = 7500) {
   }
   throw Error('Timed out · ' + label);
 }
+function showsParkedPreviewMarker(thumbnail) {
+  if (!thumbnail) return false;
+  const image = nativeImage.createFromDataURL(thumbnail);
+  if (image.isEmpty()) return false;
+  const { width, height } = image.getSize();
+  const pixel = (Math.floor(height / 2) * width + Math.floor(width / 2)) * 4;
+  const bytes = image.toBitmap();
+  return bytes[pixel] > 150 && bytes[pixel + 1] < 70 && bytes[pixel + 2] > 150;
+}
+async function checkProfileWorkspaces({ execute, shellRequest, windows, dispatch, first, demoBase }) {
+  const before = await shellRequest('init', {});
+  const name = '独立工作区验收';
+  await execute('document.querySelector("#overviewLink").click()');
+  await until(() => execute('!document.querySelector("#overview").hidden && document.querySelector("#tabList").hidden'),
+    'overview shows Profile cards without a tab strip');
+  await execute('document.querySelector("#createProfile").click()');
+  await until(() => execute('document.activeElement.id === "newProfileName"'), 'new Profile form has input focus');
+  await execute(`document.querySelector("#newProfileName").value = ${JSON.stringify(name)};
+    document.querySelector("#newProfileForm").requestSubmit()`);
+  const created = await until(async () => {
+    const state = await shellRequest('init', {});
+    const profile = state.profiles.find(item => item.name === name);
+    const window = state.windows.find(item => item.id === state.activeId && item.profileId === profile?.id);
+    return window && { state, profile, window };
+  }, 'new Profile has its own active browser');
+  const { profile } = created;
+  assert.equal(created.state.profiles.length, before.profiles.length + 1);
+  assert.equal(created.state.windows.length, before.windows.length + 1);
+  assert.equal(created.state.defaultProfileId, before.defaultProfileId);
+  assert.notEqual(profile.id, first.profileId);
+  const page = windows.get(created.window.id).view.webContents;
+  assert.notEqual(page.session, first.view.webContents.session);
+  await page.loadURL(demoBase);
+  await page.executeJavaScript(`document.cookie = "taskmasterWorkspace=isolated; Path=/";
+    localStorage.setItem("taskmasterWorkspace", "isolated"); void 0`);
+  assert.equal(await first.view.webContents.executeJavaScript(`document.cookie.includes("taskmasterWorkspace=") ||
+    localStorage.getItem("taskmasterWorkspace") !== null`), false);
+  await until(() => execute(`document.querySelector("#activeProfile").textContent === ${JSON.stringify(name)} &&
+    document.querySelectorAll("#tabList .tab:not([hidden])").length === 1`), 'only current Profile tabs are visible');
+  await execute('document.querySelector("#tabNew").click()');
+  const tab = await until(async () => {
+    const state = await shellRequest('init', {});
+    return state.windows.find(item => item.id === state.activeId && item.id !== created.window.id && item.profileId === profile.id);
+  }, 'new tab belongs to the currently open Profile');
+  const sibling = windows.get(tab.id).view.webContents;
+  assert.equal(sibling.session, page.session);
+  await sibling.loadURL(demoBase);
+  assert.equal(await sibling.executeJavaScript(`document.cookie.includes("taskmasterWorkspace=isolated") &&
+    localStorage.getItem("taskmasterWorkspace") === "isolated"`), true);
+  assert.equal((await shellRequest('init', {})).profiles.length, before.profiles.length + 1);
+  const card = `#grid [data-profile-id="${profile.id}"]`;
+  await dispatch('requestVerification', { id: created.window.id, reason: '工作区验证验收' });
+  await execute('document.querySelector("#overviewLink").click()');
+  await until(() => execute(`document.querySelectorAll(${JSON.stringify(card)}).length === 1 &&
+    document.querySelector(${JSON.stringify(card)}).dataset.windowId === ${JSON.stringify(created.window.id)} &&
+    document.querySelector(${JSON.stringify(card)}).hasAttribute("data-verification") &&
+    document.querySelector(${JSON.stringify(card + ' p')}).textContent.includes("2 个标签页")`),
+    'one card groups both tabs and surfaces verification on the other tab');
+  await execute(`document.querySelector(${JSON.stringify(card + ' .open-card')}).click()`);
+  await until(async () => (await shellRequest('init', {})).activeId === created.window.id, 'card opens the tab awaiting verification');
+  await shellRequest('manual', { id: created.window.id });
+  await shellRequest('closeWindow', { id: created.window.id });
+  await shellRequest('closeWindow', { id: tab.id });
+  await until(() => execute(`document.querySelector(${JSON.stringify(card)})?.dataset.status === "closed"`),
+    'Profile card stays when its last tab closes');
+  await execute(`document.querySelector(${JSON.stringify(card + ' .open-card')}).click()`);
+  const reopened = await until(async () => {
+    const state = await shellRequest('init', {});
+    return state.windows.find(item => item.id === state.activeId && item.profileId === profile.id);
+  }, 'closed workspace reopens under the same Profile');
+  const reopenedPage = windows.get(reopened.id).view.webContents;
+  await reopenedPage.loadURL(demoBase);
+  assert.equal(await reopenedPage.executeJavaScript('document.cookie.includes("taskmasterWorkspace=isolated")'), true);
+}
+async function checkAddressNavigation({ execute, shellRequest, createWindow, windows, dispatch }) {
+  const fixture = createServer((request, response) => {
+    if (request.url === '/broken') return request.socket.destroy();
+    if (request.url === '/redirect') return response.writeHead(302, { location: '/linked' }).end();
+    response.setHeader('content-type', 'text/html; charset=utf-8');
+    response.end('<title>Navigation fixture</title><h1>Browser navigation</h1><a href="/linked">Open linked page</a>');
+  });
+  await new Promise(resolve => fixture.listen(0, '127.0.0.1', resolve));
+  try {
+    const address = '127.0.0.1:' + fixture.address().port;
+    const base = 'http://' + address;
+    const profile = await shellRequest('profileCreate', { name: '地址栏验收' });
+    const entry = await createWindow({ profileId: profile.id });
+    const page = windows.get(entry.id).view.webContents;
+    assert.equal(page.getURL(), 'about:blank');
+    await execute('document.querySelector("#overviewLink").click()');
+    const card = `#grid [data-window-id="${entry.id}"] .open-card`;
+    await until(() => execute(`Boolean(document.querySelector(${JSON.stringify(card)}))`), 'new blank browser card');
+    await execute(`document.querySelector(${JSON.stringify(card)}).click()`);
+    await until(async () => (await shellRequest('init', {})).activeId === entry.id, 'blank browser selected');
+    const submit = value => execute(`document.querySelector("#address").value = ${JSON.stringify(value)};
+      document.querySelector("#addressGo").click()`);
+    const landed = (url, timeout) => until(() => page.getURL() === url && !page.isLoading(), url, timeout);
+
+    await submit(base + '/first');
+    await landed(base + '/first');
+    await submit(address + '/bare');
+    await landed(base + '/bare');
+    await submit(base + '/redirect');
+    await landed(base + '/linked');
+    await submit(base + '/broken');
+    await until(() => execute('!document.querySelector("#navigationError").hidden && ' +
+      'document.querySelector("#navigationError").textContent.includes("ERR_EMPTY_RESPONSE")'), 'network error visible in the toolbar');
+    await submit(base + '/recovered');
+    await landed(base + '/recovered');
+    await until(() => execute('document.querySelector("#navigationError").hidden'), 'successful navigation clears the error');
+
+    let receivedQuery;
+    const query = '任务大师 浏览器搜索';
+    page.session.webRequest.onBeforeRequest({ urls: ['https://www.google.com/search*'] }, (details, callback) => {
+      receivedQuery = new URL(details.url).searchParams.get('q');
+      callback({ redirectURL: base + '/search-result' });
+    });
+    try {
+      await submit(query);
+      await landed(base + '/search-result');
+      assert.equal(receivedQuery, query);
+    } finally { page.session.webRequest.onBeforeRequest(null); }
+    assert.equal((await shellRequest('init', {})).windows.find(item => item.id === entry.id).manual, false);
+
+    const blank = await dispatch('open', { newProfile: 'Agent 首次导航验收' });
+    const result = await dispatch('act', { id: blank.id, type: 'navigate', url: base + '/agent' });
+    assert.equal(result.ok && result.verified, true, JSON.stringify(result));
+    assert.equal(windows.get(blank.id).view.webContents.getURL(), base + '/agent');
+
+    if (process.env.TASKMASTER_SMOKE_PUBLIC_NETWORK !== '1') return { localAddressNavigation: true };
+    await submit('example.com');
+    await landed('https://example.com/', 16000);
+    assert.equal(page.getTitle(), 'Example Domain');
+    const publicQuery = 'Chromium browser documentation';
+    await submit(publicQuery);
+    await until(() => {
+      const url = new URL(page.getURL());
+      return url.origin === 'https://www.google.com' && url.pathname === '/search' &&
+        url.searchParams.get('q') === publicQuery && !page.isLoading();
+    }, 'public Google search', 20000);
+    const resultsVisible = await page.executeJavaScript('Boolean(document.querySelector("#search, #rso"))');
+    assert.equal(resultsVisible, true, 'The public search page should contain results');
+    return { localAddressNavigation: true, publicDomain: 'example.com', publicSearch: 'Google' };
+  } finally {
+    fixture.closeAllConnections();
+    fixture.close();
+  }
+}
+async function checkVisibleBrowserInput(host, page, execute) {
+  const point = await page.executeJavaScript(`(() => {
+    const input = document.createElement('input');
+    input.id = 'surface-input-check';
+    Object.assign(input.style, { position: 'fixed', left: '16px', top: '16px', width: '120px',
+      height: '32px', zIndex: '1000' });
+    input.addEventListener('click', event => { input.dataset.trusted = String(event.isTrusted); });
+    document.body.append(input);
+    const bounds = input.getBoundingClientRect();
+    return { x: bounds.x + bounds.width / 2, y: bounds.y + bounds.height / 2 };
+  })()`);
+  const panel = await execute(`(() => {
+    const box = document.querySelector('#browserPanel').getBoundingClientRect();
+    return { x: box.x, y: box.y };
+  })()`);
+  const x = Math.round(panel.x + point.x);
+  const y = Math.round(panel.y + point.y);
+  const client = host.webContents.debugger;
+  client.attach('1.3');
+  try {
+    await client.sendCommand('Input.dispatchMouseEvent', { type: 'mousePressed', x, y, button: 'left', buttons: 1, clickCount: 1 });
+    await client.sendCommand('Input.dispatchMouseEvent', { type: 'mouseReleased', x, y, button: 'left', clickCount: 1 });
+    await until(() => page.executeJavaScript(`document.activeElement.id === 'surface-input-check' &&
+      document.activeElement.dataset.trusted === 'true'`), 'a real click reaches the visible offscreen page');
+    const key = { key: 'x', code: 'KeyX', windowsVirtualKeyCode: 88 };
+    await client.sendCommand('Input.dispatchKeyEvent', { ...key, type: 'keyDown', text: 'x' });
+    await client.sendCommand('Input.dispatchKeyEvent', { ...key, type: 'keyUp' });
+    await until(() => page.executeJavaScript(`document.querySelector('#surface-input-check').value === 'x'`),
+      'keyboard input reaches the page before any takeover');
+  } finally { client.detach(); }
+}
 async function smoke({ host, windows, dispatch, createWindow, shellRequest, demoBase, demoStats, gateway }) {
   const first = windows.values().next().value;
-  const second = await createWindow({ url: demoBase });
+  const secondProfile = await shellRequest('profileCreate', { name: '隔离测试资料' });
+  const second = await createWindow({ url: demoBase, profileId: secondProfile.id });
   const execute = expression => host.webContents.executeJavaScript(expression);
   await until(() => execute('document.querySelectorAll(".card").length === 2'), 'two cards');
   await execute('document.querySelector(".open-card").click()');
   await until(() => execute('!document.querySelector("#focused").hidden'), 'expanded browser');
   await until(() => first.view.getBounds().x === 0 && first.view.getBounds().y > 90, 'native browser bounds');
+  const sidebarLeft = await execute('document.querySelector("#agentSidebar").getBoundingClientRect().left');
+  assert.ok(sidebarLeft > 0 && first.view.getBounds().width <= Math.ceil(sidebarLeft), 'sidebar sits beside the native page');
+  await execute('document.querySelector("#closeAgentSidebar").click()');
+  await until(() => first.view.getBounds().width > sidebarLeft + 100, 'closing the sidebar restores page width');
+  await execute('document.querySelector("#agentLink").click()');
+  await until(() => first.view.getBounds().width <= Math.ceil(sidebarLeft), 'reopening reserves space for the sidebar');
   await execute('document.querySelector("#minimize").click()');
   await until(() => execute('!document.querySelector("#overview").hidden'), 'returned to grid');
+  const parked = [...windows.values()];
+  let overlap;
+  const sampleParking = () => {
+    if (overlap) return;
+    const { width, height } = host.getContentBounds();
+    for (const entry of parked) {
+      const bounds = entry.view.getBounds();
+      if (bounds.width > 0 && bounds.height > 0 && bounds.x < width && bounds.y < height &&
+          bounds.x + bounds.width > 0 && bounds.y + bounds.height > 0) {
+        overlap = { id: entry.id, bounds, hostClient: { width, height } };
+        break;
+      }
+    }
+  };
+  const checkParking = () => assert.ok(!overlap, `Parked view overlaps the visible host: ${JSON.stringify(overlap)}`);
+  const previewsReady = () => execute(`Array.from(document.querySelectorAll(".card .preview img"))
+    .filter(image => image.naturalWidth > 0).length === 2`);
+  sampleParking();
+  checkParking();
+  for (const { view } of parked) view.on('bounds-changed', sampleParking);
+  const parkingSampler = setInterval(sampleParking, 25);
   try {
-    await until(() => execute(`Array.from(document.querySelectorAll(".card .preview img"))
-      .filter(image => image.naturalWidth > 0).length === 2`), 'tile previews');
+    await until(previewsReady, 'tile previews');
+    // Let the startup captures finish so these changes depend on the periodic timer.
+    await sleep(400);
+    await until(() => parked.every(entry => !entry.previewing), 'startup previews settled');
+    const originalPreviews = parked.map(entry => entry.thumbnail);
+    await Promise.all(parked.map(({ view }) => view.webContents.executeJavaScript(`(() => {
+      const marker = document.createElement('div');
+      marker.id = 'taskmaster-parked-preview-marker';
+      marker.setAttribute('aria-hidden', 'true');
+      Object.assign(marker.style, { position: 'fixed', inset: '0', zIndex: '2147483647',
+        pointerEvents: 'none', background: '#d020d0' });
+      document.body.append(marker);
+    })()`)));
+    const markedAt = performance.now();
+    await until(() => parked.every((entry, index) => entry.thumbnail !== originalPreviews[index] &&
+      showsParkedPreviewMarker(entry.thumbnail)), 'both parked previews update after their documents change');
+    // The overview refresh timer ticks every 2200 ms.
+    await sleep(Math.max(0, 4600 - (performance.now() - markedAt)));
+    sampleParking();
+    checkParking();
+    assert.ok(await execute('!document.querySelector("#overview").hidden'), 'overview should remain open');
+    await until(previewsReady, 'tile previews after two overview refresh intervals');
   } catch (error) {
     console.error('Tile preview diagnostics', await execute(`Array.from(document.querySelectorAll(".card"))
       .map(card => { const img = card.querySelector(".preview img"); return {srcLength:img?.getAttribute("src")?.length,naturalWidth:img?.naturalWidth,complete:img?.complete}; })`),
@@ -36,8 +264,14 @@ async function smoke({ host, windows, dispatch, createWindow, shellRequest, demo
       bounds: view.getBounds(), visible: view.getVisible(), thumbnail: thumbnail?.length, raw: (await engine.preview()).length
     }))));
     throw error;
+  } finally {
+    clearInterval(parkingSampler);
+    for (const { view } of parked) view.removeListener('bounds-changed', sampleParking);
+    await Promise.all(parked.map(({ view }) => view.webContents.isDestroyed() ? undefined :
+      view.webContents.executeJavaScript("document.querySelector('#taskmaster-parked-preview-marker')?.remove()")));
   }
   if (process.env.TASKMASTER_SMOKE_SCREENSHOT) {
+    await until(() => parked.every(entry => !showsParkedPreviewMarker(entry.thumbnail)), 'unmarked tile previews');
     await execute('new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))');
     await writeFile(process.env.TASKMASTER_SMOKE_SCREENSHOT, (await host.webContents.capturePage()).toPNG());
   }
@@ -118,13 +352,22 @@ async function smoke({ host, windows, dispatch, createWindow, shellRequest, demo
   assert.match(first.download.name, /sales-11\.csv$/);
   assert.match(await readFile(first.download.path, 'utf8'), /11,Online,88000/);
   const program = path.join(__dirname, '..', 'tools', 'taskmaster.cjs');
-  const { stdout } = await promisify(execFile)(process.execPath, [program, 'observe', second.id], {
+  const { stdout } = await promisify(execFile)(process.execPath, [program, '--agent', '验收 Agent', 'observe', second.id], {
     env: { ...process.env, ELECTRON_RUN_AS_NODE: '1', TASKMASTER_ENDPOINT_FILE: gateway.endpointFile }
   });
   assert.match(stdout, /11 月销售报表/);
+  const monitor = await shellRequest('agentConnections', {});
+  assert.ok(monitor.some(event => event.name === '验收 Agent' && event.phase === 'completed' && event.profileName === '隔离测试资料'));
+  if (app.isPackaged) {
+    const connection = await shellRequest('agentConnection', { name: '验收 Agent' });
+    assert.equal(connection.available, true);
+    assert.equal(connection.spec.command, process.execPath);
+    assert.deepEqual(connection.spec.args.slice(-3), ['mcp', '--agent', '验收 Agent']);
+  }
 
-  let modelRequests = 0;
+  let modelRequests = 0, modelAuthorization = false;
   const fake = createServer(async (req, res) => {
+    modelAuthorization ||= Boolean(req.headers.authorization);
     let body = '';
     for await (const chunk of req) body += chunk;
     const payload = JSON.parse(body);
@@ -139,10 +382,34 @@ async function smoke({ host, windows, dispatch, createWindow, shellRequest, demo
   });
   await new Promise(resolve => fake.listen(0, '127.0.0.1', resolve));
   try {
+    assert.deepEqual(await shellRequest('settings', {}), {
+      endpoint: 'https://api.deepseek.com/v1', model: 'deepseek-flash', hasKey: false
+    });
+    await execute('document.querySelector("#settingsLink").click()');
+    await until(() => execute(`document.querySelector('#settingsDialog').open &&
+      !document.querySelector('#modelAdvanced').open && document.activeElement.id === 'modelKey' &&
+      document.querySelector('#modelEndpoint').value === 'https://api.deepseek.com/v1' &&
+      document.querySelector('#modelName').value === 'deepseek-flash'`), 'DeepSeek is prefilled and the key field is focused');
+    await execute(`document.querySelector('#modelKey').value = 'desktop-smoke-settings-only';
+      document.querySelector('#settingsForm').requestSubmit()`);
+    await until(async () => (await shellRequest('settings', {})).hasKey &&
+      await execute('!document.querySelector("#settingsDialog").open'), 'only the key is needed to configure DeepSeek');
     await shellRequest('saveSettings', { endpoint: `http://127.0.0.1:${fake.address().port}/v1`, model: 'desktop-smoke' });
-    reply = await shellRequest('agent', { id: second.id, task: '下载 12 月销售报表' });
-    assert.equal(reply.ok, true, JSON.stringify(reply));
-    assert.equal(reply.performance.tokens, 246);
+    await execute('document.querySelector("#overviewLink").click()');
+    await until(() => execute('!document.querySelector("#overview").hidden'), 'overview before selecting Agent target');
+    await execute(`document.querySelector('[data-window-id="${second.id}"] .open-card').click()`);
+    await until(() => execute('!document.querySelector("#agentSidebar").hidden && !document.querySelector("#runAgent").disabled'),
+      'sidebar ready for model task');
+    await execute(`document.querySelector('#task').value = '下载 12 月销售报表';
+      document.querySelector('#agentForm').requestSubmit()`);
+    await until(() => execute(`!document.querySelector('#focused').hidden &&
+      document.querySelector('#agentQuestion').textContent === '下载 12 月销售报表' &&
+      document.querySelector('#currentTask').textContent === '已下载 12 月销售报表'`), 'sidebar renders the task and its confirmed outcome');
+    assert.equal(windows.get(second.id).performance.tokens, 246);
+    assert.equal(modelAuthorization, false);
+    if (process.env.TASKMASTER_SMOKE_AGENT_SCREENSHOT) {
+      await writeFile(process.env.TASKMASTER_SMOKE_AGENT_SCREENSHOT, (await host.capturePage()).toPNG());
+    }
     await until(() => windows.get(second.id).download, 'model-controlled download');
     assert.match(windows.get(second.id).download.name, /sales-12\.csv$/);
   } finally { fake.close(); }
@@ -152,8 +419,16 @@ async function smoke({ host, windows, dispatch, createWindow, shellRequest, demo
   const jobFile = path.join(app.getPath('userData'), 'smoke-job.mjs');
   await writeFile(jobFile, 'export async function run({observe, checkpoint}) { const snap = await observe(); await checkpoint({title:snap.title}); return {title:snap.title}; }');
   await assert.rejects(dispatch('submitJob', { id: first.id, filename: jobFile, project }));
-  await execute('document.querySelector(".card footer button").click()');
-  await until(() => first.batchEnabled, 'manual per-window toggle');
+  const request = await dispatch('requestCollection', { id: first.id, reason: '需要采集多页样本' });
+  assert.equal(request.requested, true);
+  assert.match(request.instruction, /默认资料.*批量采集/);
+  assert.equal(first.collectionEnabled, false);
+  const waitingForCollection = dispatch('waitCollection', { id: first.id, after: request.after, timeoutMs: 3000 });
+  await execute(`document.querySelector('[data-window-id="${first.id}"] input[value="collection"]').click()`);
+  await until(() => first.collectionEnabled, 'manual profile collection mode');
+  assert.equal((await waitingForCollection).ready, true);
+  assert.equal(windows.get(second.id).collectionEnabled, false);
+  assert.equal(first.batchEnabled, true);
   assert.equal(windows.get(second.id).batchEnabled, false);
   await assert.rejects(dispatch('submitJob', { id: second.id, filename: jobFile, project }));
   const job = await dispatch('submitJob', { id: first.id, filename: jobFile, project });
@@ -162,6 +437,23 @@ async function smoke({ host, windows, dispatch, createWindow, shellRequest, demo
     if (['completed', 'failed'].includes(found?.status)) return found;
   }, 'sandboxed background job', 17000);
   assert.equal(completed.status, 'completed', JSON.stringify(completed));
+  const scripts = await dispatch('scriptVersions', { id: first.id });
+  assert.ok(scripts.workflows.some(workflow => workflow.versions.some(version => version.jobId === job.id)));
+  const resumableFile = path.join(app.getPath('userData'), 'smoke-resumable.mjs');
+  await writeFile(resumableFile, `export async function run({checkpoint,recovered}) {
+    if (recovered) return {next:recovered.next}; await checkpoint({next:24}); await new Promise(() => {});
+  }`);
+  const resumable = await dispatch('submitJob', { id: first.id, filename: resumableFile,
+    project: { ...project, purpose: '验证后继续采集测试' } });
+  await until(async () => (await dispatch('jobs', { id: first.id })).find(item => item.id === resumable.id)?.hasCheckpoint,
+    'checkpoint before verification');
+  const gate = await dispatch('requestVerification', { id: first.id, reason: '需要人工验证', jobId: resumable.id });
+  const resumed = dispatch('waitHandoff', { id: first.id, after: gate.after, timeoutMs: 3500 });
+  await shellRequest('manual', { id: first.id });
+  assert.equal((await resumed).resumedJobId, resumable.id);
+  const recovered = await until(async () => (await dispatch('jobs', { id: first.id }))
+    .find(item => item.id === resumable.id && item.status === 'completed'), 'job runs again after handback');
+  assert.deepEqual(JSON.parse(await readFile(recovered.resultFile, 'utf8')), { next: 24 });
   const readCrawl = async (project) => {
     const record = await dispatch('crawl', { id: first.id, project });
     const final = await until(async () => {
@@ -184,15 +476,44 @@ async function smoke({ host, windows, dispatch, createWindow, shellRequest, demo
     assert.ok(browserRows.some(row => JSON.stringify(row).includes('Chromium 生成记录 ' + index)));
   }
   assert.equal(demoStats.crawlerMediaRequests, 0);
+  host.hide();
+  const quiet = await dispatch('open', { url: demoBase, newProfile: '静默实控测试' });
+  assert.equal(quiet.offscreen, true);
+  assert.equal((await dispatch('service')).visible, false);
+  const quietFind = await dispatch('find', { id: quiet.id, query: '下载 10 月销售报表', role: 'button', limit: 1 });
+  const silentReceipt = await dispatch('act', { id: quiet.id, type: 'click', ref: quietFind.elements[0].ref,
+    revision: quietFind.revision, waitFor: { download: 'sales-10.csv', timeoutMs: 2500 } });
+  assert.equal(silentReceipt.verified, true, JSON.stringify(silentReceipt));
+  assert.equal(host.isVisible(), false);
+  host.showInactive();
+  await execute(`document.querySelector('[data-window-id="${quiet.id}"] .open-card').click()`);
+  await until(() => execute('document.querySelector("#browserPanel .surface-frame")?.naturalWidth > 0'), 'offscreen pixels in the visible browser panel');
+  assert.equal(windows.get(quiet.id).manual, false);
+  await checkVisibleBrowserInput(host, windows.get(quiet.id).view.webContents, execute);
+  const verification = await dispatch('requestVerification', { id: quiet.id, reason: '需要人工验证' });
+  await until(() => execute(`document.querySelector('[data-window-id="${quiet.id}"] .preview-verification')?.textContent === '需要人工验证'`),
+    'red verification overlay');
+  await until(() => execute('!document.querySelector("#verificationNotice").hidden && ' +
+    'document.querySelector("#manual").textContent === "交还 Agent"'), 'verification prompt above the page');
+  const handoff = dispatch('waitHandoff', { id: quiet.id, after: verification.after, timeoutMs: 2000 });
+  await execute('document.querySelector("#manual").click()');
+  const returned = await handoff;
+  assert.deepEqual([returned.ready, returned.after], [true, verification.after + 1]);
+  await checkProfileWorkspaces({ execute, shellRequest, windows, dispatch, first, demoBase });
+  const addressNavigation = await checkAddressNavigation({ execute, shellRequest, createWindow, windows, dispatch });
+  const realtimeOutcomes = await checkRealtimeOutcomes({ dispatch, windows, shellRequest });
   console.log(JSON.stringify({
     chromium: process.versions.chrome, desktopWindows: 2, sameLabelControls: candidates.length,
     snapshotMode: unchanged.mode, validatedDownloads: 2, mockedModelRequests: modelRequests,
-    backgroundScope: 'manual-per-window', jobStatus: completed.status,
+    backgroundScope: 'manual-per-profile', jobStatus: completed.status, quietTrustedClick: true, directPageInput: true,
+    scriptVersions: true, handoffNotification: true, automaticCheckpointResume: true, agentMonitoring: true,
+    profileWorkspaces: true, addressNavigation, deepSeekPreset: true, agentSidebar: true, realtimeOutcomes,
     snapshotBackend: original.source, rawAxBytes: original.metrics.rawAxBytes,
     compactSnapshotBytes: original.metrics.payloadBytes,
     unchangedSnapshotBytes: Buffer.byteLength(JSON.stringify(unchanged)), compactSnapshotMs: original.elapsedMs,
     localInteraction, candidateBytes: Buffer.byteLength(JSON.stringify(selected)),
-    scopedCropBytes: crop.bytes, eventWaitMs: reactive.elapsedMs, trustedParkedClick: true, crawlPaths: ['http', 'chromium'],
+    scopedCropBytes: crop.bytes, eventWaitMs: reactive.elapsedMs, parkedViewsStayedOffscreen: true,
+    trustedParkedClick: true, crawlPaths: ['http', 'chromium'],
     observedJsonBytes: Buffer.byteLength(JSON.stringify(liveFeed)), browserCrawler: {
       rows: browserRows.length, elapsedMs: browserCrawlMs, unwantedImageRequests: demoStats.crawlerMediaRequests
     },

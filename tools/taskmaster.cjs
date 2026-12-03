@@ -5,17 +5,26 @@ const http = require('node:http');
 const fs = require('node:fs/promises');
 const path = require('node:path');
 const readline = require('node:readline');
+const { createHash, randomUUID } = require('node:crypto');
 const { parseArgs } = require('node:util');
-const { HOST, ROUTE, MAX_REQUEST, MAX_RESPONSE, defaultEndpointFile } = require('../src/gateway.cjs');
+const { HOST, ROUTE, MAX_REQUEST, MAX_RESPONSE, CLICK_MATCH_ROLES, PROFILE_VALUE_LIMIT, COLLECTION_REASON_LIMIT,
+  agentName: sanitizeAgentName, defaultEndpointFile } = require('../src/gateway.cjs');
+const { createEndpointResolver, desktopLauncher } = require('../src/client-wake.cjs');
 const { MAX_IMAGE_BYTES, MAX_IMAGE_SIDE } = require('../src/visual.cjs');
+const { version } = require('../package.json');
 
 const PROTOCOLS = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05'];
-const MAX_BATCH_STEPS = 8;
+const MAX_BATCH_STEPS = 1;
+const RECEIPT_COMMANDS = new Set(['wait', 'click', 'click-match', 'set-checked', 'fill', 'navigate', 'back', 'reload', 'scroll']);
+const GEOMETRY_COMMANDS = new Set([...RECEIPT_COMMANDS, 'observe', 'find', 'batch']);
 const string = { type: 'string' };
 const number = { type: 'number' };
 const boolean = { type: 'boolean' };
 const id = { type: 'string', description: 'Window ID from browser_list' };
 const frameId = { type: 'string', minLength: 1, description: 'Frame ID from observe or find' };
+const groupName = { type: 'string', minLength: 1, maxLength: 200, description: 'Match a normalized group or parent name exactly' };
+const geometry = { type: 'boolean', description: 'Include routine snapshot coordinates where available' };
+const receiptOnly = { type: 'boolean', description: 'When only confirmation is needed, return page identity without a verified snapshot. Blockers and failures keep their evidence.' };
 const integer = (minimum, maximum) => ({ type: 'integer', minimum, maximum });
 const download = { anyOf: [string, { type: 'boolean', const: true }] };
 const waitCondition = { anyOf: [
@@ -46,8 +55,10 @@ const actionProperties = {
   scope: string,
   direction: { enum: ['up', 'down', 'left', 'right'] },
   amount: { type: 'number' },
-  waitFor: { description: 'Expected visible text, download, or combined text, URL and download conditions', anyOf: [
+  waitFor: { description: 'Expected outcome. For a business row use targetText on its visible state cell. Use URL, selector or download for other outcomes.', anyOf: [
     string, { type: 'object', properties: { text: string, url: string,
+      selector: string, state: { enum: ['visible', 'hidden', 'attached', 'detached'] }, frameId,
+      targetText: { type: 'string', minLength: 1, description: 'Exact visible state text in the same target row. Use alone with timeoutMs.' },
       download, timeoutMs: number },
       additionalProperties: false },
   ] },
@@ -70,15 +81,30 @@ function tool(name, action, description, properties, required = [], readOnly = f
 
 const tools = [
   tool('browser_list', 'list', 'List browser windows and their states.', {}, [], true),
+  tool('browser_profiles', 'profiles', 'List available browser profiles and the default profile.', {}, [], true),
+  tool('browser_open', 'open', 'Create a browser window. Optionally choose one existing profile or name one new profile.', {
+    url: string,
+    profile: { type: 'string', minLength: 1, maxLength: PROFILE_VALUE_LIMIT, description: 'Existing profile name or ID' },
+    newProfile: { type: 'string', minLength: 1, maxLength: PROFILE_VALUE_LIMIT, description: 'New profile name' },
+  }),
+  tool('browser_service', 'service', 'Read whether the local service is ready and its window is visible.', {}, [], true),
+  tool('browser_request_collection', 'requestCollection', 'Leave a reason for the user to review before manually setting this window’s profile to collection mode.', {
+    id, reason: { type: 'string', minLength: 1, maxLength: COLLECTION_REASON_LIMIT },
+  }, ['id', 'reason']),
+  tool('browser_wait_collection', 'waitCollection', 'Wait for the user to switch the named Profile to collection. Use the after cursor from the request, and continue when ready.', {
+    id, after: integer(0, Number.MAX_SAFE_INTEGER), timeoutMs: integer(50, 30000),
+  }, ['id'], true),
   tool('browser_observe', 'observe', 'Read page semantics and visible dialogs. Supply the last revision to get changes.', {
-    id, since: string, scope: string, frameId, limit: integer(1, 200),
+    id, since: string, scope: string, frameId, limit: integer(1, 200), geometry,
   }, ['id'], true),
   tool('browser_find', 'find', 'Find controls or text by name and context.', {
-    id, query: string, role: string, scope: string, frameId, limit: integer(1, 120),
+    id, query: string, role: string, scope: string, frameId, limit: integer(1, 120), geometry,
+    exact: { type: 'boolean', description: 'Match the full normalized accessible name' },
+    context: groupName,
     focused: { type: 'boolean', description: 'Read geometry only for matched button/link controls when preparing a click. Use observe for a whole-page revision.' },
   }, ['id', 'query'], true),
   tool('browser_wait', 'wait', 'Wait for visible text, a URL, selector state, a download, or a scene change since an observe cacheKey.', {
-    id, condition: waitCondition, frameId, timeoutMs: integer(1, 30000), since: string, scope: string, limit: integer(1, 120),
+    id, condition: waitCondition, frameId, timeoutMs: integer(1, 30000), since: string, scope: string, limit: integer(1, 120), geometry, receiptOnly,
   }, ['id', 'condition'], true),
   tool('browser_capture', 'capture', 'Capture one visible JPEG region with a ref or top-viewport CSS rect.', {
     id, ref: string, rect: crop, revision: string, quality: integer(35, 85), maxWidth: integer(16, MAX_IMAGE_SIDE),
@@ -93,35 +119,54 @@ const tools = [
     prefix: { type: 'string', description: 'Required on start. Same-origin path such as /api/items.' },
     after: integer(0, Number.MAX_SAFE_INTEGER), limit: integer(1, 20), maxBytes: integer(512, 65536),
   }, ['id', 'mode'], true),
-  tool('browser_act', 'act', 'Act on a window. Read the blocker and updated snapshot if a click is obstructed.', {
-    id, ...actionProperties,
+  tool('browser_act', 'act', 'Execute one action on a window, verify its outcome, then decide the next action from the receipt.', {
+    id, ...actionProperties, geometry, receiptOnly,
+    type: { enum: [...actionProperties.type.enum, 'setChecked'] },
+    match: { type: 'object', description: 'Match one exact target. A named click uses waitFor. setChecked uses checked.',
+      additionalProperties: false, required: ['name', 'role'], properties: {
+        name: { type: 'string', minLength: 1, maxLength: 200 }, role: { enum: [...CLICK_MATCH_ROLES, 'checkbox'] },
+        context: groupName, frameId: { ...frameId, maxLength: 128 },
+      } },
+    checked: { type: 'boolean', description: 'Desired checkbox state for setChecked' },
   }, ['id', 'type']),
-  tool('browser_batch', 'batch', 'Run a short, already-known sequence of browser actions.', {
-    id,
+  tool('browser_batch', 'batch', 'Compatibility wrapper for one real-time action. Read its outcome before sending another action.', {
+    id, geometry,
     steps: { type: 'array', minItems: 1, maxItems: MAX_BATCH_STEPS, items: {
       type: 'object', properties: actionProperties, required: ['type'], additionalProperties: false,
     } },
   }, ['id', 'steps']),
-  tool('browser_status', 'status', 'Check a window, including its manual batch-mode status.', { id }, ['id'], true),
-  tool('browser_crawl', 'crawl', 'Start a bounded crawl in a window with batch mode enabled.', {
+  tool('browser_status', 'status', 'Check a window, its Profile collection mode, and its jobs.', { id }, ['id'], true),
+  tool('browser_request_verification', 'requestVerification', 'Pause for human verification. Optionally attach an interruptible job ID so the app can resume its checkpoint on handback. Returns an after cursor.', {
+    id, reason: { type: 'string', maxLength: 400 }, jobId: string,
+  }, ['id', 'reason']),
+  tool('browser_wait_handoff', 'waitHandoff', 'Wait for the user to hand back control. Reuse after on a timeout. When ready, observe again. If resumedJobId is present the app already resumed that job.', {
+    id, after: integer(0, Number.MAX_SAFE_INTEGER), timeoutMs: integer(50, 30000),
+  }, ['id'], true),
+  tool('browser_crawl', 'crawl', 'Start bounded structured collection when collectionEnabled is true. The user sets collection mode on the Profile. Requires no script.', {
     id, project: crawlProject,
   }, ['id', 'project']),
   tool('browser_crawl_rows', 'crawlRows', 'Read a bounded page of crawl results after a row offset.', {
     id, jobId: string, after: integer(0, 5000), limit: integer(1, 100),
   }, ['id', 'jobId'], true),
   tool('browser_jobs', 'jobs', 'Check background jobs, optionally for a single window.', { id }, [], true),
-  tool('browser_submit_job', 'submitJob', 'Submit a scoped MJS job only after the user enables batch mode in that window.', {
+  tool('browser_submit_job', 'submitJob', 'Submit a scoped MJS job after the user switches the Profile to collection mode. Use browser_crawl for normal collection without a script.', {
     id, filename: string, project,
   }, ['id', 'filename', 'project']),
-  tool('browser_resume_job', 'resumeJob', 'Resume a job from its checkpoint in a window with batch mode enabled.', {
+  tool('browser_resume_job', 'resumeJob', 'Resume from a checkpoint after the user switches the Profile to collection mode.', {
+    id, jobId: string,
+  }, ['id', 'jobId']),
+  tool('browser_script_versions', 'scriptVersions', 'List retained reusable MJS versions for this window Profile.', { id }, ['id'], true),
+  tool('browser_rerun_script', 'rerunScript', 'Start one historical script version as a fresh job in the same Profile in collection mode.', {
     id, jobId: string,
   }, ['id', 'jobId']),
   tool('browser_stop_job', 'stopJob', 'Stop a background browser job.', { jobId: string }, ['jobId']),
 ];
 
 const toolsets = {
-  interactive: new Set(['list', 'observe', 'find', 'wait', 'capture', 'extract', 'feed', 'act', 'batch', 'status']),
-  crawl: new Set(['list', 'feed', 'status', 'crawl', 'crawlRows', 'jobs', 'resumeJob', 'stopJob']),
+  interactive: new Set(['list', 'profiles', 'open', 'service', 'requestCollection', 'waitCollection',
+    'observe', 'find', 'wait', 'capture', 'extract', 'feed', 'act', 'batch', 'status', 'requestVerification', 'waitHandoff']),
+  crawl: new Set(['list', 'profiles', 'open', 'service', 'requestCollection', 'waitCollection',
+    'feed', 'status', 'crawl', 'crawlRows', 'jobs', 'resumeJob', 'stopJob', 'requestVerification', 'waitHandoff']),
   full: null,
 };
 
@@ -149,23 +194,14 @@ function mcpContent(action, data) {
   return [{ type: 'text', text: JSON.stringify(data) }];
 }
 
-function makeClient(endpointFile) {
+function makeClient(endpointFile, { launch, identity: defaultIdentity } = {}) {
   const connection = new http.Agent({ keepAlive: true });
-  let cachedEndpoint;
+  const resolveEndpoint = createEndpointResolver({ endpointFile, agent: connection, launch });
 
-  async function send(action, args) {
-    let endpoint;
-    try {
-      endpoint = await (cachedEndpoint ??= fs.readFile(endpointFile, 'utf8').then(JSON.parse));
-      if (!endpoint || !Number.isInteger(endpoint.port) || endpoint.port < 1 || endpoint.port > 65535 ||
-          !/^[a-f0-9]{64}$/.test(endpoint.token)) throw Error('invalid endpoint');
-    } catch {
-      cachedEndpoint = null;
-      throw Error('Start TaskMaster Desktop first or check TASKMASTER_ENDPOINT_FILE');
-    }
-
+  async function send(action, args, identity = defaultIdentity) {
     const body = JSON.stringify({ action, args });
     if (Buffer.byteLength(body) > MAX_REQUEST) throw Error('Command exceeds the input limit');
+    const endpoint = await resolveEndpoint();
     return new Promise((resolve, reject) => {
       const request = http.request({
         host: HOST,
@@ -174,7 +210,9 @@ function makeClient(endpointFile) {
         method: 'POST',
         agent: connection,
         headers: { Authorization: `Bearer ${endpoint.token}`, 'Content-Type': 'application/json',
-          'Content-Length': Buffer.byteLength(body) },
+          'Content-Length': Buffer.byteLength(body), ...(identity && {
+            'X-Taskmaster-Agent-Id': identity.id, 'X-Taskmaster-Agent-Name': encodeURIComponent(identity.name),
+          }) },
       }, response => {
         const chunks = [];
         let bytes = 0;
@@ -185,7 +223,6 @@ function makeClient(endpointFile) {
         });
         response.on('error', reject);
         response.on('end', () => {
-          if (response.statusCode === 403) cachedEndpoint = null;
           try {
             const data = JSON.parse(Buffer.concat(chunks, bytes).toString('utf8'));
             if (response.statusCode !== 200) {
@@ -200,7 +237,6 @@ function makeClient(endpointFile) {
       });
       request.setTimeout(60_000, () => request.destroy(Error('Timed out waiting for TaskMaster Desktop')));
       request.on('error', error => {
-        cachedEndpoint = null;
         reject(error.code === 'ECONNREFUSED' ? Error('TaskMaster Desktop is not reachable') : error);
       });
       request.end(body);
@@ -210,11 +246,12 @@ function makeClient(endpointFile) {
   return { send, close: () => connection.destroy() };
 }
 
-async function serveMcp(client, input = process.stdin, output = process.stdout, { toolset = 'full' } = {}) {
+async function serveMcp(client, input = process.stdin, output = process.stdout, { toolset = 'full', agentName } = {}) {
   const available = new Map(toolsFor(toolset).map(entry => [entry.tool.name, entry]));
   const catalog = [...available.values()].map(entry => entry.tool);
   const lines = readline.createInterface({ input, crlfDelay: Infinity, terminal: false });
   const pending = new Set();
+  const identity = { id: randomUUID(), name: agentName || 'MCP Agent' };
   let initialized = false;
   const send = (id, value) => output.write(`${JSON.stringify({ jsonrpc: '2.0', id, ...value })}\n`);
 
@@ -240,13 +277,14 @@ async function serveMcp(client, input = process.stdin, output = process.stdout, 
     const result = value => send(requestId, { result: value });
     const error = (code, message) => send(requestId, { error: { code, message } });
     if (method === 'initialize') {
-      const version = params?.protocolVersion;
-      if (typeof version !== 'string') return error(-32602, 'Expected protocolVersion');
+      const protocolVersion = params?.protocolVersion;
+      if (typeof protocolVersion !== 'string') return error(-32602, 'Expected protocolVersion');
+      if (!initialized && !agentName) identity.name = sanitizeAgentName(params?.clientInfo?.name) || identity.name;
       initialized = true;
       return result({
-        protocolVersion: PROTOCOLS.includes(version) ? version : PROTOCOLS[0],
+        protocolVersion: PROTOCOLS.includes(protocolVersion) ? protocolVersion : PROTOCOLS[0],
         capabilities: { tools: {} },
-        serverInfo: { name: 'taskmaster-desktop', version: '0.1.0' },
+        serverInfo: { name: 'taskmaster-desktop', version },
       });
     }
     if (method === 'ping') return result({});
@@ -257,7 +295,7 @@ async function serveMcp(client, input = process.stdin, output = process.stdout, 
     const entry = available.get(params?.name);
     if (!entry) return error(-32602, 'Unknown browser tool');
     try {
-      const data = await client.send(entry.action, params.arguments ?? {});
+      const data = await client.send(entry.action, params.arguments ?? {}, identity);
       return result({ content: mcpContent(entry.action, data) });
     } catch (cause) {
       const text = cause.code ? `${cause.code}: ${cause.message}` : cause.message;
@@ -277,30 +315,47 @@ async function serveMcp(client, input = process.stdin, output = process.stdout, 
 const usage = `TaskMaster Desktop browser commands
 
   list
+  profiles
+  open [<url>] [--profile <name-or-id> | --new-profile <name>]
+  service
+  wake
+  request-collection <id> <reason>
+  wait-collection <id> [--after <revision>] [--timeout <milliseconds>]
   observe <id> [--since <revision>] [--scope <text>] [--frame <frame-id>] [--limit <count>]
-  find <id> <query> [--role <role>] [--scope <text>] [--frame <frame-id>] [--limit <count>] [--focused]
+  find <id> <query> [--role <role>] [--scope <text>] [--frame <frame-id>] [--limit <count>] [--focused] [--exact] [--context <name>]
   wait <id> <text-or-json> [--frame <frame-id>] [--timeout <milliseconds>] [--since <revision>] [--scope <text>] [--limit <count>]
   capture <id> [<ref> | --rect '<json>'] --revision <revision> [--frame <top-frame-id>] [--output <file>]
     [--quality <number>] [--max-width <pixels>] [--max-height <pixels>] [--max-bytes <bytes>]
   extract <id> <selector> --fields '<json>' [--frame <frame-id>] [--limit <rows>] [--revision <revision>]
   feed <id> <start|read|stop> [--prefix <path>] [--after <cursor>] [--limit <rows>] [--max-bytes <bytes>]
   click <id> <ref> [--revision <revision>] [--wait-for <text-or-json>] [--scope <text>]
+  click-match <id> <name> --role <${CLICK_MATCH_ROLES.join('|')}> [--context <name>] [--frame <frame-id>] --wait-for <text-or-json>
+  set-checked <id> --name <name> --checked <true|false> [--context <name>] [--frame <frame-id>] [--receipt]
   fill <id> <ref> <text> [--revision <revision>]
   navigate <id> <url>
   back|reload <id>
   scroll <id> [--direction <direction>] [--amount <pixels>]
   batch <id> '<json-array>'
   status <id>
+  request-verification <id> <reason> [--job <job-id>]
+  wait-handoff <id> [--after <revision>] [--timeout <milliseconds>]
   crawl <id> '<project-json>'
   crawl-rows <id> <job-id> [--after <rows>] [--limit <rows>]
   jobs [id]
   submit-job <id> <filename> --project '<json-object>'
   resume-job <id> <job-id>
+  script-versions <id>
+  rerun-script <id> <job-id>
   stop-job <job-id>
   mcp [--toolset interactive|crawl|full]
 
 Supply --op <id> for replay safety on a direct action.
+Use --geometry on observe, find, wait, batch, or a direct action to include available snapshot coordinates.
+Structured crawl requires collection mode on the window’s profile. MJS submission uses its separate batch permission.
+Use --receipt on wait or a direct action when confirmation alone suffices. Blockers and failures keep their evidence.
 Use --endpoint <file> or TASKMASTER_ENDPOINT_FILE to select a local desktop endpoint.
+Supply --agent <name> to label local browser activity.
+The installed client wakes the desktop service on the first command when needed.
 `;
 
 function jsonValue(value, label) {
@@ -330,10 +385,28 @@ function getCommand(command, positionals, values) {
   const [window, arg, text] = positionals;
   const withWindow = {
     observe: 1, find: 2, wait: 2, extract: 2, feed: 2, crawl: 2, 'crawl-rows': 2,
-    click: 2, fill: 3, navigate: 2, back: 1,
+    click: 2, 'click-match': 2, 'set-checked': 1, fill: 3, navigate: 2, back: 1,
     reload: 1, scroll: 1, batch: 2, status: 1, 'submit-job': 2, 'resume-job': 2, 'stop-job': 1,
+    'request-verification': 2, 'wait-handoff': 1, 'wait-collection': 1, 'script-versions': 1, 'rerun-script': 2,
   };
   if (command === 'list' && !positionals.length) return ['list', {}];
+  if (command === 'profiles' && !positionals.length) return ['profiles', {}];
+  if (['service', 'wake'].includes(command) && !positionals.length) return ['service', {}];
+  if (command === 'open' && positionals.length <= 1) {
+    const profile = values.profile;
+    const newProfile = values['new-profile'];
+    if (profile !== undefined && newProfile !== undefined) throw Error('Choose --profile or --new-profile');
+    if ([profile, newProfile].some(value => value !== undefined && (!value.trim() || value.length > PROFILE_VALUE_LIMIT))) {
+      throw Error('A profile name or ID must be 1 to ' + PROFILE_VALUE_LIMIT + ' characters');
+    }
+    return ['open', { url: window, profile, newProfile }];
+  }
+  if (command === 'request-collection' && positionals.length === 2) {
+    if (!window.trim() || !arg.trim() || arg.length > COLLECTION_REASON_LIMIT) {
+      throw Error('Provide a window ID and a collection reason of up to ' + COLLECTION_REASON_LIMIT + ' characters');
+    }
+    return ['requestCollection', { id: window, reason: arg }];
+  }
   if (command === 'jobs' && positionals.length < 2) return ['jobs', window ? { id: window } : {}];
   if (command === 'capture') {
     if (positionals.length < 1 || positionals.length > 2 || arg === '' ||
@@ -350,13 +423,14 @@ function getCommand(command, positionals, values) {
     throw Error(`Invalid command or arguments: ${command}`);
   }
 
-  const args = { id: window };
+  const args = { id: window, ...(values.geometry && { geometry: true }), ...(values.receipt && { receiptOnly: true }) };
   if (command === 'observe') {
     const { since, scope } = values;
     return [command, { ...args, since, scope, frameId: values.frame, limit: optionInteger(values.limit, '--limit', 1, 200) }];
   }
   if (command === 'find') return [command, { ...args, query: arg, scope: values.scope, role: values.role,
-    frameId: values.frame, limit: optionInteger(values.limit, '--limit', 1, 120), ...(values.focused ? { focused: true } : {}) }];
+    frameId: values.frame, limit: optionInteger(values.limit, '--limit', 1, 120), ...(values.focused && { focused: true }),
+    ...(values.exact && { exact: true }), context: values.context }];
   if (command === 'wait') return [command, { ...args, condition: conditionValue(arg, 'wait condition'), frameId: values.frame,
     timeoutMs: optionInteger(values.timeout, '--timeout', 1, 30000), since: values.since, scope: values.scope,
     limit: optionInteger(values.limit, '--limit', 1, 120) }];
@@ -374,6 +448,13 @@ function getCommand(command, positionals, values) {
   if (command === 'crawl-rows') return ['crawlRows', { ...args, jobId: arg,
     after: optionInteger(values.after, '--after', 0, 5000), limit: optionInteger(values.limit, '--limit', 1, 100) }];
   if (command === 'status') return [command, args];
+  if (command === 'request-verification') return ['requestVerification', { id: window, reason: arg, jobId: values.job }];
+  if (command === 'wait-handoff') return ['waitHandoff', { id: window, after: optionInteger(values.after, '--after', 0, Number.MAX_SAFE_INTEGER),
+    timeoutMs: optionInteger(values.timeout, '--timeout', 50, 30000) }];
+  if (command === 'wait-collection') return ['waitCollection', { id: window, after: optionInteger(values.after, '--after', 0, Number.MAX_SAFE_INTEGER),
+    timeoutMs: optionInteger(values.timeout, '--timeout', 50, 30000) }];
+  if (command === 'script-versions') return ['scriptVersions', { id: window }];
+  if (command === 'rerun-script') return ['rerunScript', { id: window, jobId: arg }];
   if (command === 'batch') {
     const steps = jsonValue(arg, 'actions');
     if (!Array.isArray(steps) || !steps.length || steps.length > MAX_BATCH_STEPS) throw Error(`Supply 1 to ${MAX_BATCH_STEPS} actions`);
@@ -385,7 +466,22 @@ function getCommand(command, positionals, values) {
   if (command === 'resume-job') return ['resumeJob', { ...args, jobId: arg }];
   if (command === 'stop-job') return ['stopJob', { jobId: window }];
 
+  if (command === 'set-checked') {
+    if (!values.name?.trim() || !['true', 'false'].includes(values.checked)) {
+      throw Error('set-checked needs --name and --checked true or false');
+    }
+    if (values['wait-for'] !== undefined) throw Error('set-checked verifies the requested checkbox state');
+    return ['act', { ...args, type: 'setChecked', match: { name: values.name, role: 'checkbox', context: values.context, frameId: values.frame },
+      checked: values.checked === 'true', operationId: values.op, scope: values.scope }];
+  }
   const waitFor = conditionValue(values['wait-for'], '--wait-for');
+  if (command === 'click-match') {
+    if (!arg.trim() || !CLICK_MATCH_ROLES.includes(values.role) || !values['wait-for']?.trim()) {
+      throw Error(`click-match needs a control name, --role (${CLICK_MATCH_ROLES.join(', ')}), and --wait-for`);
+    }
+    return ['act', { ...args, type: 'click', match: { name: arg, role: values.role, context: values.context, frameId: values.frame },
+      revision: values.revision, operationId: values.op, scope: values.scope, waitFor }];
+  }
   const amount = values.amount === undefined ? undefined : Number(values.amount);
   if (amount !== undefined && (!Number.isFinite(amount) || amount <= 0)) throw Error('--amount must be positive');
   if (values.direction && !['up', 'down', 'left', 'right'].includes(values.direction)) {
@@ -403,14 +499,17 @@ async function runCli(argv = process.argv.slice(2)) {
   let client;
   try {
     const { positionals, values } = parseArgs({ args: argv, allowPositionals: true, options: {
-      help: { type: 'boolean', short: 'h' }, endpoint: { type: 'string' },
+      help: { type: 'boolean', short: 'h' }, endpoint: { type: 'string' }, agent: { type: 'string' },
       since: { type: 'string' }, scope: { type: 'string' }, limit: { type: 'string' },
       revision: { type: 'string' }, 'wait-for': { type: 'string' }, project: { type: 'string' },
       direction: { type: 'string' }, amount: { type: 'string' }, op: { type: 'string' },
       role: { type: 'string' }, timeout: { type: 'string' }, rect: { type: 'string' }, quality: { type: 'string' },
       'max-width': { type: 'string' }, 'max-height': { type: 'string' }, 'max-bytes': { type: 'string' },
       fields: { type: 'string' }, after: { type: 'string' }, prefix: { type: 'string' }, output: { type: 'string' }, toolset: { type: 'string' },
-      frame: { type: 'string' }, focused: { type: 'boolean' },
+      frame: { type: 'string' }, focused: { type: 'boolean' }, geometry: { type: 'boolean' }, receipt: { type: 'boolean' },
+      exact: { type: 'boolean' }, context: { type: 'string' }, name: { type: 'string' }, checked: { type: 'string' },
+      job: { type: 'string' },
+      profile: { type: 'string' }, 'new-profile': { type: 'string' },
     } });
     const [command, ...args] = positionals;
     if (values.help || !command || command === 'help') {
@@ -418,16 +517,40 @@ async function runCli(argv = process.argv.slice(2)) {
       return 0;
     }
     if (values.output && command !== 'capture') throw Error('--output is only available for capture');
+    if ((values.profile !== undefined || values['new-profile'] !== undefined) && command !== 'open') {
+      throw Error('--profile and --new-profile are only available for open');
+    }
     if (values.focused !== undefined && command !== 'find') throw Error('--focused is only available for find');
+    if (values.exact !== undefined && command !== 'find') throw Error('--exact is only available for find');
+    if (values.context !== undefined && !['find', 'click-match', 'set-checked'].includes(command)) {
+      throw Error('--context is only available for find, click-match and set-checked');
+    }
+    if ((values.name !== undefined || values.checked !== undefined) && command !== 'set-checked') {
+      throw Error('--name and --checked are only available for set-checked');
+    }
+    if (values.geometry !== undefined && !GEOMETRY_COMMANDS.has(command)) {
+      throw Error('--geometry is only available for observe, find, wait, batch and direct browser actions');
+    }
+    if (values.receipt !== undefined && !RECEIPT_COMMANDS.has(command)) {
+      throw Error('--receipt is only available for wait and direct browser actions');
+    }
     if (values.toolset !== undefined && command !== 'mcp') throw Error('--toolset is only available for mcp');
     if (values.frame !== undefined) {
-      if (!['capture', 'extract', 'find', 'observe', 'wait'].includes(command)) throw Error('--frame is only available for capture, extract, find, observe and wait');
+      if (!['capture', 'click-match', 'extract', 'find', 'observe', 'set-checked', 'wait'].includes(command)) {
+        throw Error('--frame is only available for capture, click-match, extract, find, observe, set-checked and wait');
+      }
       if (!values.frame.trim()) throw Error('--frame requires a frame ID');
     }
-    client = makeClient(values.endpoint || defaultEndpointFile());
+    if (values.endpoint !== undefined && !values.endpoint.trim()) throw Error('--endpoint requires a file');
+    const launch = desktopLauncher({ explicitEndpoint: values.endpoint !== undefined });
+    const explicitName = sanitizeAgentName(values.agent);
+    if (values.agent !== undefined && !explicitName) throw Error('--agent requires a readable name');
+    const cliName = explicitName || 'TaskMaster CLI';
+    const identity = { id: 'cli-' + createHash('sha256').update(cliName).digest('hex').slice(0, 24), name: cliName };
+    client = makeClient(values.endpoint ?? defaultEndpointFile(), { launch, identity });
     if (command === 'mcp') {
       if (args.length) throw Error('mcp does not accept positional arguments');
-      await serveMcp(client, process.stdin, process.stdout, { toolset: values.toolset });
+      await serveMcp(client, process.stdin, process.stdout, { toolset: values.toolset, agentName: explicitName });
     } else {
       let data = await client.send(...getCommand(command, args, values));
       if (values.output) {
@@ -449,4 +572,4 @@ async function runCli(argv = process.argv.slice(2)) {
 
 if (require.main === module) runCli().then(code => { process.exitCode = code; });
 
-module.exports = { runCli, serveMcp };
+module.exports = { runCli, serveMcp, makeClient };

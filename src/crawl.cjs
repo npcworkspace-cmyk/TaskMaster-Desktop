@@ -6,11 +6,11 @@ const path = require('node:path');
 const { randomUUID } = require('node:crypto');
 const { setTimeout: delay } = require('node:timers/promises');
 const { Parser } = require('htmlparser2');
+const { cleanUrl, withinScope, SECRET } = require('./crawl-url.cjs');
 
 const ACTIVE = new Set(['running', 'stopping']);
 const RETRYABLE = new Set([408, 425, 429, 500, 502, 503, 504]);
 const REDIRECT = new Set([301, 302, 303, 307, 308]);
-const SECRET = /^(?:password|passwd|authorization|cookie|set-cookie|(?:access|refresh|id|auth)[_-]?token|api[_-]?key|client[_-]?secret)$/i;
 const OMIT_ELEMENTS = new Set(['script', 'style', 'template', 'noscript', 'svg', 'iframe']);
 const TEXT_BOUNDARIES = new Set(['article', 'aside', 'br', 'div', 'h1', 'h2', 'h3', 'h4', 'header', 'li', 'main', 'p', 'section', 'td', 'th', 'tr']);
 const MAX_LINKS = 240;
@@ -30,25 +30,6 @@ function integer(value, fallback, minimum, maximum, name) {
     throw new Error(name + ' 必须在 ' + minimum + ' 到 ' + maximum + ' 之间。');
   }
   return value;
-}
-
-function cleanUrl(raw, base) {
-  if (typeof raw !== 'string' || raw.length < 1 || raw.length > 2048) return null;
-  try {
-    const url = new URL(raw, base);
-    if (!['https:', 'http:'].includes(url.protocol) || url.username || url.password) return null;
-    if ([...url.searchParams.keys()].some((key) => SECRET.test(key))) return null;
-    url.hash = '';
-    return url.href;
-  } catch {
-    return null;
-  }
-}
-
-function withinScope(url, scope) {
-  const { origin, pathname } = new URL(url);
-  return scope.some((prefix) => prefix.origin === origin && (pathname === prefix.pathname
-    || pathname.startsWith(prefix.pathname.endsWith('/') ? prefix.pathname : prefix.pathname + '/')));
 }
 
 function normalizeProject(project, browserAvailable) {
@@ -383,8 +364,8 @@ class CrawlManager {
 
   assertGate(id) {
     if (this.closing) throw new Error('任务大师正在关闭。');
-    if (typeof id !== 'string' || !id || this.getWindow(id)?.batchEnabled !== true) {
-      throw new Error('请先在当前浏览器窗口点击「打开批量模式」。');
+    if (typeof id !== 'string' || !id || this.getWindow(id)?.collectionEnabled !== true) {
+      throw new Error('请先在当前浏览器窗口点击「打开采集模式」。');
     }
     if (this.owns(id)) throw new Error('当前窗口已有采集任务。');
   }
@@ -431,8 +412,8 @@ class CrawlManager {
   }
 
   async accept(record) {
-    if (this.closing || this.getWindow(record.windowId)?.batchEnabled !== true) {
-      throw new Error('请确认当前窗口仍已打开批量模式。');
+    if (this.closing || this.getWindow(record.windowId)?.collectionEnabled !== true) {
+      throw new Error('请确认当前窗口仍已打开采集模式。');
     }
     if (record.project.render === 'browser' && typeof this.browserPage !== 'function') {
       throw new Error('此环境未配置 Chromium 采集。');
@@ -627,7 +608,7 @@ class CrawlManager {
       };
       const response = await this.browserPage({
         url, signal: AbortSignal.any([signal, AbortSignal.timeout(project.requestTimeoutMs)]),
-        maxBytes: project.maxBytes, inScope, jobId,
+        maxBytes: project.maxBytes, inScope, scope: project.scope, jobId,
         requestTimeoutMs: project.requestTimeoutMs, readySelector: project.readySelector,
       });
       const final = cleanUrl(response?.url || url);

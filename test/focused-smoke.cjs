@@ -7,7 +7,6 @@ const { app, BrowserWindow } = require('electron');
 const { BrowserEngine } = require('../src/browser.cjs');
 
 if (process.env.TASKMASTER_DATA_DIR) app.setPath('userData', process.env.TASKMASTER_DATA_DIR);
-process.env.TASKMASTER_AX_BACKEND = 'standard';
 app.commandLine.appendSwitch('no-proxy-server');
 
 const decorations = 10000;
@@ -147,7 +146,7 @@ async function acceptance() {
       const action = await record(() => runClick(focused));
       assert.equal(action.result.ok, true, JSON.stringify(action.result));
       assert.equal(action.result.verified, true, JSON.stringify(action.result));
-      assert.equal(action.commands['DOMSnapshot.captureSnapshot'], focused ? 2 : 3);
+      assert.equal(action.commands['DOMSnapshot.captureSnapshot'], focused ? 1 : 3);
       assert.equal(action.commands['Input.dispatchMouseEvent'], 2);
       serial[focused ? 'focused' : 'full'].push(action);
     }

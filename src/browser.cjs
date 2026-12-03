@@ -7,6 +7,7 @@ const { FrameSessions, flattenFrames } = require('./frame-sessions.cjs');
 const { extractionOptions, readRows, checkSelector, selectorValue } = require('./dom-read.cjs');
 const { classifyPageResource, RESOURCE_EVIDENCE_ATTRIBUTES } = require('./page-resources.cjs');
 const { canFocus, measureFocusedCandidates, focusSignature } = require('./focused-find.cjs');
+const { normalized, recordFields, rowTextEvidence, exactRowState, readLiveRow } = require('./action-evidence.cjs');
 
 const ACTIONABLE = new Set([
   'button', 'link', 'textbox', 'searchbox', 'combobox', 'checkbox', 'radio', 'switch',
@@ -18,8 +19,8 @@ const FIELDS = new Set(['textbox', 'searchbox', 'combobox', 'spinbutton']);
 const CONTEXT = new Set(['row', 'listitem', 'group', 'menu', 'dialog', 'alertdialog', 'form',
   'region', 'tabpanel', 'table', 'grid', 'treegrid', 'article', 'complementary', 'navigation']);
 const STATES = new Set(['disabled', 'readonly', 'checked', 'pressed', 'selected', 'expanded', 'required', 'focused', 'modal']);
-const COMPACT_ROLES = [...new Set([...ACTIONABLE, ...READABLE, ...CONTEXT, 'statictext', 'cell', 'rowheader', 'columnheader'])];
 const segmenter = new Intl.Segmenter('zh', { granularity: 'word' });
+const WATCH_MAX_MS = 30 * 60 * 1000;
 const DISMISS_LABEL = /\b(?:close|dismiss|cancel|not now)\b|关闭|取消|稍后/i;
 
 function compact(value, max = 120) {
@@ -61,71 +62,6 @@ function documentKey(frame) {
   return `${frame.sessionId || 'root'}:${frame.id}:${frame.loaderId || ''}`;
 }
 
-function topologyMatchesCDP(ledger, frames) {
-  return frames[0]?.id === ledger.keys().next().value && frames.every(({ id, loaderId, parentId }) => {
-    const frame = ledger.get(id);
-    return frame && (!loaderId || frame.loaderId === loaderId) && (!parentId || frame.parentId === parentId);
-  });
-}
-
-function sameFrameTopology(before, after) {
-  if (before.size !== after.size) return false;
-  const next = after.values();
-  for (const frame of before.values()) {
-    const current = next.next().value;
-    if (frame.id !== current.id || frame.loaderId !== current.loaderId || frame.parentId !== current.parentId) return false;
-  }
-  return true;
-}
-
-function topologyHasDocument(ledger, target) {
-  const { sessionId } = target;
-  if (target.frameId) {
-    const frame = ledger.get(target.frameId);
-    return frame && documentKey({ ...frame, sessionId }) === target.document;
-  }
-  for (const frame of ledger.values()) {
-    if (documentKey({ ...frame, sessionId }) === target.document) return true;
-  }
-  return false;
-}
-
-function linkCompactNodes(nodes) {
-  const byId = new Map(nodes.map(node => [node.nodeId, node]));
-  for (const node of nodes) {
-    const parent = byId.get(node.parentId);
-    if (parent) (parent.childIds ||= []).push(node.nodeId);
-  }
-  return nodes;
-}
-
-function materializeNativeScene(reply, baseline) {
-  if (typeof reply?.revision !== 'string' || !reply.revision || !Array.isArray(reply.nodes) ||
-      typeof reply.truncated !== 'boolean' || !reply.nodes.every(node => typeof node?.nodeId === 'string' && node.nodeId)) return null;
-  const changes = new Map(reply.nodes.map(node => [node.nodeId, node]));
-  if (changes.size !== reply.nodes.length) return null;
-  if (reply.mode === 'full') return reply.nodes;
-  if (!baseline) return null;
-
-  const { removedNodeIds = [], nodeOrder } = reply;
-  if (!Array.isArray(removedNodeIds)) return null;
-  if (reply.mode === 'unchanged') {
-    return baseline.revision === reply.revision && !changes.size && !removedNodeIds.length && !nodeOrder
-      ? baseline.nodes : null;
-  }
-  if (reply.mode !== 'delta' || baseline.revision === reply.revision) return null;
-  const byId = new Map(baseline.nodes.map(node => [node.nodeId, node]));
-  for (const nodeId of removedNodeIds) if (changes.has(nodeId) || !byId.delete(nodeId)) return null;
-  for (const [nodeId, node] of changes) {
-    if (!byId.has(nodeId) && !nodeOrder) return null;
-    byId.set(nodeId, node);
-  }
-  if (nodeOrder === undefined) return [...byId.values()];
-  if (!Array.isArray(nodeOrder) || nodeOrder.length !== byId.size || new Set(nodeOrder).size !== byId.size ||
-      !nodeOrder.every(nodeId => byId.has(nodeId))) return null;
-  return nodeOrder.map(nodeId => byId.get(nodeId));
-}
-
 function nodeLocationKey(sessionId, frameId, backendId) {
   return `${sessionId || 'root'}:${frameId}:${backendId}`;
 }
@@ -151,13 +87,16 @@ function layoutIndex(response, viewport, sessionId, wantedByFrame) {
     if (!wanted?.size) continue;
     const positions = document.layout || {};
     for (const [nodeIndex, backendId] of (document.nodes?.backendNodeId || []).entries()) {
-      if (!wanted.has(backendId)) continue;
+      if (!wanted.get(backendId)) continue;
       const attributes = document.nodes.attributes?.[nodeIndex] || [];
+      let password = false;
       for (let index = 0; index + 1 < attributes.length; index += 2) {
         if (strings[attributes[index]] === 'type' && strings[attributes[index + 1]]?.toLowerCase() === 'password') {
-          result.set(nodeLocationKey(sessionId, frameId, backendId), { password: true });
+          password = true;
+          break;
         }
       }
+      result.set(nodeLocationKey(sessionId, frameId, backendId), { password });
     }
     // Child-frame bounds are relative to their own document and may be outside the parent viewport.
     if (document !== root) continue;
@@ -182,16 +121,38 @@ function supportedRole(node) {
   return ACTIONABLE.has(role) || READABLE.has(role) ? role : undefined;
 }
 
+function liveRegionText(node, byId) {
+  const pending = (node.childIds || []).slice(0, 24);
+  const parts = [];
+  for (let index = 0; index < pending.length && index < 24; index += 1) {
+    const child = byId.get(pending[index]);
+    if (!child || ACTIONABLE.has(child.role?.value?.toLowerCase())) continue;
+    if (!child.ignored && child.role?.value === 'StaticText') {
+      const text = compact(child.name?.value);
+      if (text) parts.push(text);
+    } else if (child.childIds && pending.length < 24) {
+      pending.push(...child.childIds.slice(0, 24 - pending.length));
+    }
+  }
+  return compact(parts.join(' '), 160);
+}
+
 function axContext(node, byId) {
   const ancestors = [];
   const labels = [];
+  const namedAncestors = [];
   const name = compact(node.name?.value);
+  let row = node.role?.value?.toLowerCase() === 'row' ? node : undefined;
+  let form;
   let parent = byId.get(node.parentId);
   for (let depth = 0; parent && depth < 32; depth += 1) {
     if (parent.backendDOMNodeId !== undefined) ancestors.push(parent.backendDOMNodeId);
     const role = parent.role?.value?.toLowerCase();
+    if (!row && role === 'row') row = parent;
+    if (!form && role === 'form') form = parent;
     if (labels.length < 4 && CONTEXT.has(role)) {
       let label = compact(parent.name?.value, 100);
+      if (label) namedAncestors.push(parent.name.value);
       if (!label && ['row', 'listitem'].includes(role)) {
         label = compact((parent.childIds || []).slice(0, 12)
           .map((id) => byId.get(id))
@@ -203,33 +164,61 @@ function axContext(node, byId) {
     }
     parent = byId.get(parent.parentId);
   }
-  return { text: labels[0], path: labels.slice(1), ancestors };
+  return { text: labels[0], path: labels.slice(1), namedAncestors, ancestors, row, form };
+}
+
+function axRecord(row, byId, key, formKey) {
+  const cells = (row.childIds || []).slice(0, 32).map(id => byId.get(id)).filter(Boolean);
+  const label = compact(cells.find(node => node.role?.value?.toLowerCase() === 'rowheader' && node.name?.value)?.name.value ||
+    row.name?.value || cells.find(node => ['cell', 'gridcell'].includes(node.role?.value?.toLowerCase()) && node.name?.value)?.name.value, 160);
+  const fields = new Set();
+  for (const cell of cells) {
+    const role = cell.role?.value?.toLowerCase();
+    if (role === 'row' || ACTIONABLE.has(role)) continue;
+    const text = liveRegionText(cell, byId) || (!cell.childIds?.length ? compact(cell.name?.value) : '');
+    if (text) fields.add(text);
+  }
+  return { key, backendId: row.backendDOMNodeId, label, fields: [...fields], formKey };
 }
 
 function searchable(text) {
   return String(text || '').normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{N}]/gu, '');
 }
 
-function ranked(entries, query, role, frames) {
+function labelKey(text) {
+  return typeof text === 'string' ? text.normalize('NFKC').replace(/\s+/g, ' ').trim().toLowerCase() : '';
+}
+
+function checkboxState(value) {
+  if (value === true || value === 'true') return true;
+  if (value === false || value === 'false') return false;
+  return undefined;
+}
+
+function ranked(entries, query, role, frames, criteria = {}) {
   const needle = searchable(query);
   const words = [...new Set([...segmenter.segment(query)].filter(({ isWordLike }) => isWordLike)
     .map(({ segment }) => searchable(segment)).filter(Boolean))];
   const frameNames = new Map([...frames.values()].map(frame => [frame.id, searchable(frame.name)]));
   return entries.map((entry, index) => {
-    const { name, context, contextPath, description, role: actual, inView, state, value } = entry.data;
+    const { name, context, contextPath, record, description, role: actual, inView, state, value } = entry.data;
     if (role && role !== actual) return null;
+    if (criteria.name && labelKey(entry.accessibleName) !== criteria.name) return null;
+    if (criteria.context && !entry.namedAncestors.some(label => labelKey(label) === criteria.context)) return null;
     const title = searchable(name);
     const nearby = searchable(context);
+    const entity = searchable(record);
     const outer = (contextPath || []).map(searchable);
     const frame = frameNames.get(entry.frameId) || '';
     const detail = searchable(description);
     const field = searchable(value);
     const sources = new Set();
+    if (criteria.context) sources.add('context');
     let coverage = 0;
     let nameMatches = 0;
     for (const word of words) {
       const inName = title.includes(word);
-      const inContext = nearby.includes(word) || outer.some(label => label.includes(word));
+      const inContext = nearby.includes(word) || entity.includes(word) || outer.some(label => label.includes(word));
       const inFrame = frame.includes(word);
       const inDescription = detail.includes(word);
       const inValue = field.includes(word);
@@ -294,17 +283,24 @@ function dialogMetadata(current) {
 function downloadObserver(contents, expected, notify) {
   const expectedName = typeof expected === 'string' ? expected.trim() : '';
   const watching = expected === true || Boolean(expectedName);
-  let result;
+  let result, observed;
   const completed = Promise.withResolvers();
   const listener = (_event, item, source) => {
     if (source !== contents || result) return;
     const name = item.getFilename();
-    if (expectedName && name !== expectedName) return;
-    result = { name: name.slice(0, 256), state: 'started' };
-    item.once('done', (_event, state) => { result.state = state; notify(); completed.resolve(); });
+    const download = { name: name.slice(0, 256), state: 'started' };
+    const matches = !expectedName || name === expectedName;
+    if (matches) result = download;
+    else if (!observed) observed = download;
+    else return;
+    item.once('done', (_event, state) => {
+      download.state = state;
+      notify();
+      if (matches) completed.resolve();
+    });
   };
   return {
-    get current() { return result; },
+    get current() { return result || observed; },
     get matched() { return !watching || result?.state === 'completed'; },
     async wait(ms) {
       if (!watching || result?.state === 'completed') return;
@@ -321,6 +317,7 @@ function downloadObserver(contents, expected, notify) {
 function parseCondition(input) {
   const condition = typeof input === 'string' ? (input.toLowerCase() === 'download' ? { download: true } : { text: input }) : input || {};
   const text = compact(condition.text, 240).toLowerCase();
+  const targetText = compact(condition.targetText, 240);
   const url = compact(condition.url, 2048);
   const selector = condition.selector === undefined ? undefined : selectorValue(condition.selector);
   const state = condition.state || 'visible';
@@ -328,8 +325,8 @@ function parseCondition(input) {
     throw contextError('invalid_condition', 'Use visible, hidden, attached or detached as the selector state.');
   }
   const download = condition.download === true ? true : compact(condition.download, 256);
-  return { text, url, selector, state, download, frameId: condition.frameId,
-    explicit: Boolean(text || url || download || selector), timeoutMs: condition.timeoutMs };
+  return { text, targetText, url, selector, state, download, frameId: condition.frameId,
+    explicit: Boolean(text || targetText || url || download || selector), timeoutMs: condition.timeoutMs };
 }
 
 // The declarations called on live page nodes are fixed. Command arguments remain inert data.
@@ -412,17 +409,9 @@ class BrowserEngine {
     this.nextRef = 0;
     this.pageKey = null;
     this.currentRevision = null;
-    this.compactProtocol = process.env.TASKMASTER_AX_BACKEND === 'standard' ? false : null;
-    this.useNativeContent = process.env.TASKMASTER_AX_BACKEND !== 'standard' &&
-      typeof this.contents.getTaskmasterPageContent === 'function';
-    this.useNativeFrameTopology = typeof this.contents.getTaskmasterFrameTopology === 'function';
-    this.nativeSceneProtocol = this.useNativeContent;
-    this.nativeScenes = new Map();
-    this.contents.debugger.on?.('detach', () => this.nativeScenes.clear());
     this.signals = new PageSignals(this.contents, (method, params, sessionId) => this.command(method, params, sessionId));
     this.frameSessions = new FrameSessions(this.contents.debugger, (method, params, sessionId) => this.command(method, params, sessionId), this.signals);
     this.actionReceipts = new Map();
-    this.nativeValidation = this.useNativeContent;
   }
 
   enqueue(run) {
@@ -437,138 +426,37 @@ class BrowserEngine {
     return target.sendCommand(method, params, sessionId || undefined);
   }
 
-  readNativeFrameTopology() {
-    if (!this.useNativeFrameTopology) return null;
-    try {
-      const value = JSON.parse(this.contents.getTaskmasterFrameTopology());
-      if (value?.complete !== true || !Array.isArray(value.frames) || !value.frames.length) return null;
-      const ledger = new Map();
-      for (const frame of value.frames) {
-        const { frameId: id, loaderId, parentFrameId: parentId } = frame || {};
-        if (typeof id !== 'string' || !id || typeof loaderId !== 'string' || !loaderId || ledger.has(id) ||
-            (ledger.size ? !ledger.has(parentId) : parentId !== undefined)) return null;
-        ledger.set(id, { id, loaderId, parentId });
-      }
-      return ledger;
-    } catch {
-      return null;
-    }
+  async readFrameAX(frame, measure) {
+    const params = frame.id === frame.rootFrameId ? {} : { frameId: frame.id };
+    const result = await this.command('Accessibility.getFullAXTree', params, frame.sessionId);
+    if (measure) result.rawBytes = Buffer.byteLength(JSON.stringify(result));
+    return result;
   }
 
-  async readNativeScene(frame, measure) {
-    const key = documentKey(frame);
-    const baseline = this.nativeScenes.get(key);
-    const params = { roles: COMPACT_ROLES, maxNodes: 2048, maxVisited: 40000 };
-    const read = (since) => this.command('Accessibility.getTaskmasterScene', {
-      ...params, ...(since ? { sinceRevision: since.revision } : {}),
-    }, frame.sessionId);
-    try {
-      let reply = await read(baseline);
-      let rawBytes = measure ? Buffer.byteLength(JSON.stringify(reply ?? null)) : undefined;
-      let nodes = materializeNativeScene(reply, baseline);
-      if (!nodes && baseline) {
-        this.nativeScenes.delete(key);
-        reply = await read();
-        if (measure) rawBytes += Buffer.byteLength(JSON.stringify(reply ?? null));
-        nodes = materializeNativeScene(reply);
-      }
-      if (!nodes) return { rawBytes };
-      const scene = nodes === baseline?.nodes ? baseline : { revision: reply.revision, nodes };
-      this.nativeScenes.set(key, scene);
-      // A pending or capped scene may differ from the fresh action projection.
-      if (reply.refreshPending || reply.truncated) return { rawBytes };
-      scene.linkedNodes ??= linkCompactNodes(nodes.map(node => ({ ...node, childIds: [] })));
-      return { rawBytes, tree: { ...reply, nodes: scene.linkedNodes, rawBytes, nativeScene: true } };
-    } catch (error) {
-      this.nativeScenes.delete(key);
-      if (!frame.sessionId && /method not found|wasn.t found|unknown method/i.test(error.message)) {
-        this.nativeSceneProtocol = false;
-        this.nativeScenes.clear();
-      }
-      return {};
-    }
-  }
-
-  async readFrameAX(frame, measure, preferNativeScene) {
-    let nativeBytes;
-    if (preferNativeScene && this.nativeSceneProtocol && frame.id === frame.rootFrameId && frame.loaderId) {
-      const native = await this.readNativeScene(frame, measure);
-      if (native.tree) return native.tree;
-      nativeBytes = native.rawBytes;
-    }
-    const tree = await this.axTree(frame.id === frame.rootFrameId ? {} : { frameId: frame.id }, measure, frame.sessionId);
-    return nativeBytes ? { ...tree, rawBytes: nativeBytes + (tree.rawBytes || 0) } : tree;
-  }
-
-  async axTree(params, measure, sessionId) {
-    if (this.compactProtocol !== false) {
-      try {
-        const result = await this.command('Accessibility.getCompactAXTree', {
-          ...params, roles: COMPACT_ROLES, maxNodes: 2048, maxVisited: 40000,
-          ...(this.useNativeContent ? { includeVisualEvidence: true } : {}),
-        }, sessionId);
-        const rawBytes = measure ? Buffer.byteLength(JSON.stringify(result)) : undefined;
-        this.compactProtocol = true;
-        // The compact response removes large child arrays. Rebuild parent/child
-        // links among emitted nodes for lightweight table and list context.
-        return { ...result, nodes: linkCompactNodes(result.nodes), rawBytes };
-      } catch (error) {
-        if (this.compactProtocol || !/method not found|wasn.t found|unknown method/i.test(error.message)) throw error;
-        this.compactProtocol = false;
-      }
-    }
-    const result = await this.command('Accessibility.getFullAXTree', params, sessionId);
-    return measure ? { ...result, rawBytes: Buffer.byteLength(JSON.stringify(result)) } : result;
-  }
-
-  async capture(measure = false, semanticsOnly = false, preferNativeScene = false) {
-    const nativeBefore = this.readNativeFrameTopology();
+  async capture(measure = false, semanticsOnly = false) {
     const topology = await this.frameSessions.read();
-    if (nativeBefore && !topologyMatchesCDP(nativeBefore, topology.frames)) {
-      throw contextError('page_changed', 'The browser frame topology changed before reading the page.');
-    }
     const frames = topology.frames.slice(0, 24);
     const main = frames[0];
     const key = documentKey(main);
     const routes = [...new Set(frames.map(frame => frame.sessionId))];
     const axStarted = performance.now();
     let axReadMs;
-    const axRequest = Promise.all(frames.map((frame, index) => this.readFrameAX(frame, measure, preferNativeScene)
+    const axRequest = Promise.all(frames.map((frame, index) => this.readFrameAX(frame, measure)
       .catch((error) => { if (index === 0) throw error; return { nodes: [], incomplete: true }; }))).then((trees) => {
       axReadMs = Math.round(performance.now() - axStarted);
       return trees;
     });
-    const readLayouts = () => Promise.all(routes.map(sessionId =>
-      this.command('DOMSnapshot.captureSnapshot', { computedStyles: [] }, sessionId).catch(() => null)));
-    const readGeometry = semanticsOnly ? Promise.resolve({ layouts: [] }) : this.useNativeContent
-      ? axRequest.then(async trees => {
-        const scene = trees.every(tree => tree.visualEvidenceAvailable === true && !tree.visualEvidenceTruncated && !tree.incomplete && !tree.truncated &&
-          tree.nodes.every(node => !ACTIONABLE.has(supportedRole(node)) || node.visualEvidence));
-        if (scene) return { layouts: [], scene: true };
-        const native = await Promise.resolve().then(() => this.contents.getTaskmasterPageContent({ limit: 360, visibleOnly: false, includeText: false }))
-          .then(raw => typeof raw === 'string' ? JSON.parse(raw) : raw)
-          .then(result => result?.source === 'chromium-apc' && Array.isArray(result.elements) && (!result.frameId || result.frameId === main.id) ? result : null)
-          .catch(() => null);
-        return { layouts: native ? [] : await readLayouts(), native };
-      }) : readLayouts().then(layouts => ({ layouts }));
-    const [trees, { layouts, native, scene }, metrics] = await Promise.all([
+    const [trees, layouts, metrics] = await Promise.all([
       axRequest,
-      readGeometry,
+      semanticsOnly ? [] : Promise.all(routes.map(sessionId =>
+        this.command('DOMSnapshot.captureSnapshot', { computedStyles: [] }, sessionId).catch(() => null))),
       Promise.all(routes.map(sessionId => this.command('Page.getLayoutMetrics', {}, sessionId).catch(() => null))),
     ]);
     const check = await this.frameSessions.read();
-    const nativeAfter = this.readNativeFrameTopology();
-    const nativeLedger = nativeAfter || nativeBefore;
-    if ((nativeBefore && nativeAfter && !sameFrameTopology(nativeBefore, nativeAfter)) ||
-        (nativeLedger && (!topologyMatchesCDP(nativeLedger, topology.frames) || !topologyMatchesCDP(nativeLedger, check.frames)))) {
+    const activeFrames = new Set(check.frames.map(documentKey));
+    if (activeFrames.size !== topology.frames.length || topology.frames.some(frame => !activeFrames.has(documentKey(frame)))) {
       throw contextError('page_changed', 'The browser frame topology changed while reading the page.');
     }
-    const activeFrames = new Set(check.frames.map(documentKey));
-    const capturedFrames = new Set(frames.map(documentKey));
-    for (const key of this.nativeScenes.keys()) {
-      if (!activeFrames.has(key) || !capturedFrames.has(key)) this.nativeScenes.delete(key);
-    }
-    if (!activeFrames.has(key)) throw contextError('page_changed', 'The page navigated while its snapshot was being read.');
     if (this.pageKey !== key) {
       this.pageKey = key;
       this.refs.clear();
@@ -582,8 +470,11 @@ class BrowserEngine {
     if (layouts.length) {
       for (const [index, frame] of frames.entries()) {
         if (!activeFrames.has(documentKey(frame))) continue;
-        const wanted = new Set();
-        for (const node of trees[index].nodes || []) if (supportedRole(node)) wanted.add(node.backendDOMNodeId);
+        const wanted = new Map();
+        for (const node of trees[index].nodes || []) {
+          const role = supportedRole(node);
+          if (role) wanted.set(node.backendDOMNodeId, FIELDS.has(role));
+        }
         wantedByFrame.set(frame.id, wanted);
       }
     }
@@ -598,18 +489,9 @@ class BrowserEngine {
       for (const item of layoutIndex(layouts[index], snapshotViewport || viewport, sessionId, wantedByFrame)) geometry.set(...item);
     }
     const framesById = new Map(frames.filter(frame => activeFrames.has(documentKey(frame))).map(frame => [frame.id, frame]));
-    if (native) {
-      for (const candidate of native.elements) {
-        const frame = framesById.get(candidate.frameId);
-        if (!frame || !Number.isInteger(candidate.backendDOMNodeId)) continue;
-        geometry.set(nodeLocationKey(frame.sessionId, frame.id, candidate.backendDOMNodeId), {
-          inView: candidate.visible, actionable: candidate.actionable, nativeContext: compact(candidate.context, 100),
-          password: candidate.password
-        });
-      }
-    }
     const geometryMs = measure ? performance.now() - geometryStarted : undefined;
     const elements = [];
+    const records = new Map();
     const bodyText = [];
     const textByFrame = new Map();
     const activeKeys = new Set();
@@ -623,12 +505,24 @@ class BrowserEngine {
       for (const node of nodes) {
         if (node.ignored) continue;
         const role = node.role?.value || '';
-        const name = compact(node.name?.value);
+        const name = compact(node.name?.value) || (['status', 'alert'].includes(role.toLowerCase()) ? liveRegionText(node, byId) : '');
         if (name && (role === 'StaticText' || READABLE.has(role))) {
           if (bodyText.length < 2500) bodyText.push(name);
           if (frameText.length < 1200) frameText.push(name);
         }
         const normalizedRole = supportedRole(node);
+        if (!normalizedRole && role.toLowerCase() !== 'row') continue;
+        const context = axContext(node, byId);
+        const formKey = context.form?.backendDOMNodeId === undefined ? undefined : frameDocument + ':' + context.form.backendDOMNodeId;
+        let record;
+        if (context.row?.backendDOMNodeId !== undefined) {
+          const key = frameDocument + ':' + context.row.backendDOMNodeId;
+          record = records.get(key);
+          if (!record) {
+            record = axRecord(context.row, byId, key, formKey);
+            records.set(key, record);
+          }
+        }
         if (!normalizedRole) continue;
         const backendId = node.backendDOMNodeId;
         const nodeKey = `${frameDocument}:${backendId}`;
@@ -637,40 +531,30 @@ class BrowserEngine {
         const ref = this.refs.get(nodeKey) || `e${++this.nextRef}`;
         this.refs.set(nodeKey, ref);
 
-        const context = axContext(node, byId);
         const state = {};
         for (const property of node.properties || []) {
           if (STATES.has(property.name)) state[property.name] = property.value?.value;
         }
-        const visual = !semanticsOnly && node.visualEvidence;
         const position = geometry.get(nodeLocationKey(frame.sessionId, frame.id, backendId));
         const data = { ref, role: normalizedRole, name };
-        // Exclude masked credentials even when the accessible value itself changes.
-        const protectedValue = (node.properties || []).some((property) => property.name === 'protected' && property.value?.value);
-        const password = visual?.password ?? position?.password;
-        let value = !semanticsOnly && FIELDS.has(normalizedRole) && !protectedValue && !password &&
-          (!native && !scene || password === false) ? fieldValue(node) : undefined;
+        // Values need corroborating DOM evidence that the field is not a password.
+        const protectedValue = (node.properties || []).some(property => property.name === 'protected' && property.value?.value);
+        let value = !semanticsOnly && FIELDS.has(normalizedRole) && !protectedValue && position?.password === false
+          ? fieldValue(node) : undefined;
         if (typeof value === 'string' && /^[\u2022\u25cf\u25a0*]+$/u.test(value)) value = undefined;
         if (value !== undefined) data.value = value;
-        const labelContext = context.text || position?.nativeContext;
+        const labelContext = context.text;
         if (labelContext && labelContext !== name) data.context = labelContext;
         if (context.path.length) data.contextPath = context.path;
+        if (record?.label && ACTIONABLE.has(normalizedRole)) data.record = record.label;
         const description = ACTIONABLE.has(normalizedRole) && compact(node.description?.value, 100);
         if (description && description !== name && description !== labelContext) data.description = description;
         if (Object.keys(state).length) data.state = state;
-        if (typeof visual?.inViewport === 'boolean') data.inView = visual.inViewport;
-        else if (position?.inView !== undefined) data.inView = position.inView;
-        if (typeof position?.actionable === 'boolean') data.actionable = position.actionable;
-        if (visual?.viewportBounds && ['target', 'occluded', 'no_hit'].includes(visual.hit)) {
-          const { x, y, width, height } = visual.viewportBounds;
-          if ([x, y, width, height].every(Number.isFinite)) {
-            data.visual = { viewportBounds: { x: Math.round(x), y: Math.round(y), width: Math.round(width), height: Math.round(height) },
-              centerHit: visual.hit };
-          }
-        }
+        if (position?.inView !== undefined) data.inView = position.inView;
         if (frame.id !== main.id) data.frameId = frame.id;
         elements.push({ data, backendId, frameId: frame.id, loaderId: frame.loaderId, sessionId: frame.sessionId, rootFrameId: frame.rootFrameId,
-          document: frameDocument, ancestors: context.ancestors });
+          document: frameDocument, ancestors: context.ancestors, accessibleName: node.name?.value, namedAncestors: context.namedAncestors,
+          record, formKey });
       }
       textByFrame.set(frame.id, frameText.join('\n'));
     }
@@ -679,30 +563,26 @@ class BrowserEngine {
     const url = this.contents.getURL() || main.url;
     const title = this.contents.getTitle();
     const text = bodyText.join('\n');
-    const revision = digest([this.id, key, url, title, elements.map((element) => element.data)]);
-    const effect = digest([key, url, title, text, elements.map(({ data }) => {
+    const revision = semanticsOnly ? undefined : digest([this.id, key, url, title, elements.map((element) => element.data)]);
+    const effect = semanticsOnly ? undefined : digest([key, url, title, text, elements.map(({ data }) => {
       const { focused, ...state } = data.state || {};
       return [data.ref, data.role, data.name, data.value, data.context, data.contextPath, data.description, state];
     })]);
     if (!semanticsOnly) this.currentRevision = revision;
-    return { key, frameId: main.id, revision, effect, url, title, elements, text, textByFrame, framesById, viewports, viewport: viewports.get(undefined),
-      visualSpace: elements.some(({ data }) => data.visual) ? 'renderer-css-viewport' : undefined,
-      source: scene ? 'chromium-scene' : native ? 'chromium-apc' : this.compactProtocol || trees.some(tree => tree.nativeScene)
-        ? 'chromium-compact' : 'chromium-standard',
-      truncated: topology.incomplete || check.incomplete || topology.frames.length > frames.length ||
-        activeFrames.size > framesById.size || (nativeLedger?.size || 0) > framesById.size ||
-        Boolean(native?.truncated) || trees.some((tree) => tree.truncated || tree.incomplete),
+    return { key, frameId: main.id, revision, effect, url, title, elements, records, text, textByFrame, framesById, viewports, viewport: viewports.get(undefined),
+      source: 'chromium-standard',
+      truncated: topology.incomplete || check.incomplete || topology.frames.length > frames.length || trees.some(tree => tree.incomplete),
       metrics: measure ? { axReadMs, geometryMs, geometryNodes: geometry.size,
         rawAxBytes: trees.reduce((sum, tree) => sum + (tree.rawBytes || 0), 0),
         axNodes: trees.reduce((sum, tree) => sum + (tree.nodes?.length || 0), 0) } : undefined };
   }
 
-  async readCurrent(measure, semanticsOnly, preferNativeScene) {
+  async readCurrent(measure, semanticsOnly) {
     try {
-      return await this.capture(measure, semanticsOnly, preferNativeScene);
+      return await this.capture(measure, semanticsOnly);
     } catch (error) {
       if (error.code !== 'page_changed') throw error;
-      return this.capture(measure, semanticsOnly, preferNativeScene);
+      return this.capture(measure, semanticsOnly);
     }
   }
 
@@ -744,27 +624,28 @@ class BrowserEngine {
     void this.signals.start();
     const start = performance.now();
     return this.enqueue(async () => {
-      const current = await this.readCurrent(options.metrics === true, false, true);
+      const current = await this.readCurrent(options.metrics === true);
       const snapshot = { ...this.snapshot(current, options), elapsedMs: Math.round(performance.now() - start) };
       if (current.metrics) snapshot.metrics = { ...current.metrics, payloadBytes: Buffer.byteLength(JSON.stringify(snapshot)) };
       return snapshot;
     });
   }
 
-  async readFocusedFind(query, role, count) {
+  async readFocusedFind(query, role, count, criteria, scope = 'all') {
     const version = this.signals.version;
     const current = await this.readCurrent(false, true);
     if (!canFocus(current)) return null;
-    const preliminary = ranked(current.elements, query, role, current.framesById);
+    const preliminary = ranked(current.elements, query, role, current.framesById, criteria);
     if (!await measureFocusedCandidates(preliminary, current.viewport, (method, params) => this.command(method, params))) return null;
     await this.checkTargetDocument({ document: current.key });
     if (version !== this.signals.version || this.contents.getURL() !== current.url) return null;
-    const candidates = ranked(current.elements, query, role, current.framesById);
+    const candidates = ranked(forScope(current, scope), query, role, current.framesById, criteria);
+    if (!candidates.length) return null;
     const refs = candidates.slice(0, count).map(({ entry }) => entry.data.ref);
     const signature = focusSignature(current, candidates);
-    const revision = `focus_${digest([this.id, signature, query, role, refs])}`;
+    const revision = `focus_${digest([this.id, signature, query, role, criteria, scope, refs])}`;
     this.focusedFinds.delete(revision);
-    this.focusedFinds.set(revision, { query, role, refs, signature });
+    this.focusedFinds.set(revision, { query, role, count, criteria, scope, refs, signature });
     while (this.focusedFinds.size > 16) this.focusedFinds.delete(this.focusedFinds.keys().next().value);
     return { current, candidates, revision };
   }
@@ -772,27 +653,47 @@ class BrowserEngine {
   validatesFocusedFind(revision, ref, current) {
     const evidence = this.focusedFinds.get(revision);
     if (!evidence?.refs.includes(ref) || !canFocus(current)) return false;
-    const candidates = ranked(current.elements, evidence.query, evidence.role, current.framesById);
+    const candidates = ranked(forScope(current, evidence.scope), evidence.query, evidence.role, current.framesById, evidence.criteria);
     return evidence.signature === focusSignature(current, candidates);
   }
 
-  async find({ query, scope = 'all', role, limit, frameId, focused = false } = {}) {
+  async focusedActionView(revision, ref) {
+    const evidence = this.focusedFinds.get(revision);
+    if (!evidence?.refs.includes(ref)) return null;
+    const observed = await this.readFocusedFind(evidence.query, evidence.role, evidence.count, evidence.criteria, evidence.scope).catch(() => null);
+    return observed?.revision === revision ? { ...observed.current, revision } : null;
+  }
+
+  async find({ query, scope = 'all', role, limit, frameId, focused = false, exact = false, context } = {}, emptyOverviewLimit) {
     void this.signals.start();
     const phrase = compact(query, 160);
-    if (!searchable(phrase)) throw contextError('invalid_query', 'A visible text query is required.');
+    if (!searchable(phrase)) {
+      if (emptyOverviewLimit !== undefined) return this.observe({ scope, frameId, limit: emptyOverviewLimit });
+      throw contextError('invalid_query', 'A visible text query is required.');
+    }
     return this.enqueue(async () => {
       const started = performance.now();
       const filterRole = compact(role).toLowerCase();
       const count = boundedNumber(limit, 7, 1, 30);
-      const projected = focused === true && !this.useNativeContent && scope === 'all' && !frameId && ['button', 'link'].includes(filterRole)
-        ? await this.readFocusedFind(phrase, filterRole, count).catch(() => null) : null;
-      const current = projected?.current || await this.readCurrent(false, false, true);
-      const candidates = projected?.candidates || ranked(forScope(current, scope, frameId), phrase, filterRole, current.framesById);
+      const criteria = { name: exact === true ? labelKey(phrase) : undefined, context: labelKey(context) };
+      const projected = focused === true && ['all', 'visible'].includes(scope) && !frameId &&
+        (!filterRole || ['button', 'link'].includes(filterRole))
+        ? await this.readFocusedFind(phrase, filterRole, count, criteria, scope).catch(() => null) : null;
+      const current = projected?.current || await this.readCurrent();
+      const candidates = projected?.candidates || ranked(forScope(current, scope, frameId), phrase, filterRole, current.framesById, criteria);
+      if (!candidates.length && emptyOverviewLimit !== undefined) {
+        const snapshot = this.snapshot(current, { scope, frameId, limit: emptyOverviewLimit });
+        return { ...snapshot, elapsedMs: Math.round(performance.now() - started) };
+      }
       const ambiguous = candidates.length > 1 && candidates[0].score === candidates[1].score;
       return {
         url: current.url, title: current.title, revision: projected?.revision || current.revision, mode: 'full', source: current.source,
         visualSpace: current.visualSpace,
-        elements: candidates.slice(0, count).map(({ entry, sources }) => ({ ...entry.data, matchedOn: sources })),
+        elements: candidates.slice(0, count).map(({ entry, sources }) => {
+          const row = entry.record;
+          const fields = row?.fields.filter(field => normalized(field) !== normalized(row.label)).slice(0, 4).map(field => compact(field, 72));
+          return { ...entry.data, ...(fields?.length ? { recordFields: fields } : {}), matchedOn: sources };
+        }),
         matching: candidates.length, truncated: current.truncated || candidates.length > count,
         ...(ambiguous ? { ambiguous: true } : {}),
         ...(projected ? { focused: true } : {}),
@@ -844,30 +745,37 @@ class BrowserEngine {
     return Boolean(route && await this.pageEval(route.id, checkSelector, [condition.selector, condition.state], route.sessionId));
   }
 
-  async waitForScene(since, timeoutMs) {
+  async waitForScene(since, timeoutMs, { watch = false, signal } = {}) {
     const baseline = this.cache.get(since);
     if (!baseline) throw contextError('stale_ref', 'Use a current observe cacheKey to wait for a scene change.');
     const options = { since, limit: baseline.size, scope: baseline.region, frameId: baseline.frameId };
     const started = performance.now();
-    const deadline = started + boundedNumber(timeoutMs, 5000, 50, 25000);
+    const deadline = started + boundedNumber(timeoutMs, watch ? 180000 : 5000, 50, watch ? WATCH_MAX_MS : 25000);
     await this.signals.start();
     let snapshot;
     do {
+      signal?.throwIfAborted();
       const version = this.signals.version;
-      snapshot = await this.enqueue(async () => this.snapshot(await this.readCurrent(false, false, true), options));
+      snapshot = await this.enqueue(async () => this.snapshot(await this.readCurrent(), options));
       if (snapshot.cacheKey !== since || performance.now() >= deadline) break;
-      await this.signals.wait(version, Math.min(this.signals.ready ? 450 : 100, deadline - performance.now()));
+      await this.pauseObservation(version, deadline, watch, signal);
     } while (performance.now() <= deadline);
     return { ok: true, verified: snapshot.cacheKey !== since, snapshot, elapsedMs: Math.round(performance.now() - started) };
   }
 
-  async wait({ condition: input, timeoutMs, limit, scope, since, frameId } = {}) {
-    if (input?.sceneChanged === true) return this.waitForScene(since, timeoutMs ?? input.timeoutMs);
+  pauseObservation(version, deadline, watch, signal) {
+    const refresh = watch ? (this.signals.ready ? 2000 : 450) : (this.signals.ready ? 450 : 100);
+    return this.signals.wait(version, Math.min(refresh, deadline - performance.now()), signal);
+  }
+
+  async wait({ condition: input, timeoutMs, limit, scope, since, frameId } = {}, { watch = false, signal } = {}) {
+    signal?.throwIfAborted();
+    if (input?.sceneChanged === true) return this.waitForScene(since, timeoutMs ?? input.timeoutMs, { watch, signal });
     const condition = parseCondition(input);
     condition.frameId ||= frameId;
-    if (!condition.explicit) throw contextError('invalid_condition', 'Give a page observation condition.');
+    if (!condition.explicit || condition.targetText) throw contextError('invalid_condition', 'Give a page observation condition.');
     const started = performance.now();
-    const deadline = started + boundedNumber(timeoutMs ?? condition.timeoutMs, 5000, 50, 25000);
+    const deadline = started + boundedNumber(timeoutMs ?? condition.timeoutMs, watch ? 180000 : 5000, 50, watch ? WATCH_MAX_MS : 25000);
     const downloads = downloadObserver(this.contents, condition.download, () => this.signals.changed());
     downloads.attach();
     try {
@@ -875,6 +783,7 @@ class BrowserEngine {
       if (condition.selector && !condition.text && !condition.url && !condition.download) {
         let matched = false;
         do {
+          signal?.throwIfAborted();
           const version = this.signals.version;
           matched = await this.enqueue(async () => {
             if (condition.frameId) {
@@ -886,13 +795,14 @@ class BrowserEngine {
             return this.selectorMatches({ frameId: frameTree.frame.id }, condition);
           });
           if (matched || performance.now() >= deadline) break;
-          await this.signals.wait(version, Math.min(this.signals.ready ? 450 : 100, deadline - performance.now()));
+          await this.pauseObservation(version, deadline, watch, signal);
         } while (performance.now() <= deadline);
         const snapshot = await this.observe({ limit, scope, since, frameId });
         return { ok: true, verified: matched, snapshot, elapsedMs: Math.round(performance.now() - started) };
       }
       let current, matched = false;
       do {
+        signal?.throwIfAborted();
         const version = this.signals.version;
         ({ current, matched } = await this.enqueue(async () => {
           const page = await this.readCurrent();
@@ -904,7 +814,7 @@ class BrowserEngine {
           return { current: page, matched: seen };
         }));
         if (matched || performance.now() >= deadline) break;
-        await this.signals.wait(version, Math.min(this.signals.ready ? 450 : 100, deadline - performance.now()));
+        await this.pauseObservation(version, deadline, watch, signal);
       } while (performance.now() <= deadline);
       return { ok: true, verified: matched, ...(downloads.current ? { download: downloads.current } : {}),
         snapshot: this.snapshot(current, { limit, scope, since, frameId }), elapsedMs: Math.round(performance.now() - started) };
@@ -943,13 +853,14 @@ class BrowserEngine {
     rect = { x, y, width: Math.min(bounds.width, rect.x + rect.width) - x,
       height: Math.min(bounds.height, rect.y + rect.height) - y };
     if (!(rect.width > 0 && rect.height > 0)) throw contextError('unavailable', 'The requested region is outside the viewport.');
-    return { title: current.title, url: current.url, revision: current.revision, rect, viewport: bounds, scroll,
+    const viewportFields = ['pageX', 'pageY', 'clientWidth', 'clientHeight', 'scale', 'offsetX', 'offsetY', 'zoom'];
+    const transform = { scale: viewport.scale, offsetX: viewport.offsetX, offsetY: viewport.offsetY, zoom: viewport.zoom };
+    return { title: current.title, url: current.url, revision: current.revision, rect, viewport: { ...bounds, ...transform }, scroll,
       verify: async () => {
         await this.checkTargetDocument({ document: current.key });
         const metrics = await this.command('Page.getLayoutMetrics');
         const refreshed = metrics.cssVisualViewport || metrics.cssLayoutViewport;
-        if (refreshed.pageX !== viewport.pageX || refreshed.pageY !== viewport.pageY ||
-            refreshed.clientWidth !== viewport.clientWidth || refreshed.clientHeight !== viewport.clientHeight) {
+        if (!refreshed || viewportFields.some(field => refreshed[field] !== viewport[field])) {
           throw contextError('stale_ref', 'The viewport changed during capture.');
         }
         if (target) {
@@ -964,7 +875,8 @@ class BrowserEngine {
   async preview() {
     return this.enqueue(async () => {
       try {
-        const image = await this.contents.capturePage().catch(() => null);
+        const image = await this.contents.capturePage({ x: 0, y: 0, width: 0, height: 0 }, { stayHidden: true })
+          .catch(() => null);
         if (image && !image.isEmpty()) return `data:image/jpeg;base64,${image.toJPEG(72).toString('base64')}`;
         const screenshot = await Promise.race([
           this.command('Page.captureScreenshot', { format: 'jpeg', quality: 70, fromSurface: true }),
@@ -1002,12 +914,6 @@ class BrowserEngine {
     if (sessionId && !sessions.has(sessionId)) {
       throw contextError('stale_ref', 'The frame disconnected. Read the page again.');
     }
-    const nativeBefore = this.readNativeFrameTopology();
-    if (nativeBefore && !topologyHasDocument(nativeBefore, target)) {
-      throw contextError('stale_ref', 'The element’s document changed. Read the page again.');
-    }
-    if (!sessionId && nativeBefore && documentKey(nativeBefore.values().next().value) === target.document) return;
-
     // Only CDP can establish which renderer session currently owns a subframe.
     const value = await this.command('Page.getFrameTree', {}, sessionId).catch(error => {
       if (!sessionId) throw error;
@@ -1016,9 +922,7 @@ class BrowserEngine {
     if (sessionId && !sessions.has(sessionId)) {
       throw contextError('stale_ref', 'The frame disconnected. Read the page again.');
     }
-    const nativeAfter = this.readNativeFrameTopology();
-    if ((nativeAfter && !topologyHasDocument(nativeAfter, target)) ||
-        !flattenFrames(value.frameTree, sessionId).some(frame => documentKey(frame) === target.document)) {
+    if (!flattenFrames(value.frameTree, sessionId).some(frame => documentKey(frame) === target.document)) {
       throw contextError('stale_ref', 'The element’s document changed. Read the page again.');
     }
   }
@@ -1078,7 +982,21 @@ class BrowserEngine {
     }
   }
 
-  async click(target, nativeInput) {
+  async confirmCheckbox(target, expected) {
+    const { nodes } = await this.command('Accessibility.getPartialAXTree', {
+      backendNodeId: target.backendId, fetchRelatives: false,
+    }, target.sessionId);
+    const node = nodes?.find(node => !node.ignored && node.backendDOMNodeId === target.backendId);
+    const checked = node?.properties?.find(property => property.name === 'checked')?.value?.value;
+    const disabled = node?.properties?.some(property => ['disabled', 'readonly'].includes(property.name) && property.value?.value === true);
+    if (node?.role?.value !== 'checkbox' || labelKey(node.name?.value) !== labelKey(target.accessibleName) ||
+        checkboxState(checked) !== expected || disabled) {
+      throw contextError('state_changed', 'The checkbox changed before its state could be confirmed. Read it again.');
+    }
+    await this.checkTargetDocument(target);
+  }
+
+  async click(target, nativeInput, priorChecked, liveIdentity) {
     return this.withNode(target, async (call) => {
       const { sessionId } = target;
       await this.command('DOM.scrollIntoViewIfNeeded', { backendNodeId: target.backendId }, sessionId);
@@ -1096,29 +1014,7 @@ class BrowserEngine {
       const metrics = await this.command('Page.getLayoutMetrics', {}, sessionId);
       const viewport = viewportFor(metrics, sessionId);
       const hitPoint = { x: Math.floor(x + (viewport?.pageX || 0)), y: Math.floor(y + (viewport?.pageY || 0)) };
-      let nativeProof;
-      if (this.nativeValidation && target.frameId === target.rootFrameId) {
-        try {
-          nativeProof = await this.command('DOM.validateTaskmasterTarget', {
-            backendDOMNodeId: target.backendId, frameId: target.frameId, ...hitPoint,
-            ...(this.useNativeFrameTopology && target.loaderId ? { loaderId: target.loaderId } : {}),
-          }, sessionId);
-        } catch (error) {
-          if (!/method not found|wasn.t found|unknown method/i.test(error.message)) throw error;
-          this.nativeValidation = false;
-        }
-        if (nativeProof && !nativeProof.ready) {
-          if (nativeProof.reason !== 'stale_ref' && nativeProof.hitBackendDOMNodeId && nativeProof.hitBackendDOMNodeId !== target.backendId) {
-            throw coveringElement({ backendNodeId: nativeProof.hitBackendDOMNodeId, frameId: nativeProof.hitFrameId,
-              kind: nativeProof.blockerKind, tag: nativeProof.blockerTag, topLayer: nativeProof.blockerTopLayer,
-              adRelated: nativeProof.blockerAdRelated }, sessionId, 'Native browser rejected the target: ' + nativeProof.reason);
-          }
-          throw contextError(nativeProof.reason === 'stale_ref' ? 'stale_ref' : 'not_actionable',
-            'Native browser rejected the target: ' + nativeProof.reason);
-        }
-      }
-      const hit = nativeProof?.ready ? { frameId: target.frameId, backendNodeId: target.backendId } :
-        await this.command('DOM.getNodeForLocation', hitPoint, sessionId);
+      const hit = await this.command('DOM.getNodeForLocation', hitPoint, sessionId);
       if (point.covered) {
         if (!hit.backendNodeId || (hit.backendNodeId === target.backendId && hit.frameId === target.frameId)) {
           throw contextError('not_actionable', 'The control changed during the hit check. Read the page again.');
@@ -1146,11 +1042,68 @@ class BrowserEngine {
           await this.command('Runtime.releaseObject', { objectId: object.objectId }, sessionId).catch(() => {});
         }
       }
-      await this.checkTargetDocument(target);
+      if (priorChecked === undefined) await this.checkTargetDocument(target);
+      else await this.confirmCheckbox(target, priorChecked);
+      if (liveIdentity) {
+        const row = await call(readLiveRow);
+        if (normalized(row?.label) !== liveIdentity) throw contextError('stale_ref', 'The row now belongs to another record. Read it before clicking.');
+      }
       await this.command('Input.dispatchMouseEvent', { type: 'mousePressed', x, y, button: 'left', buttons: 1, clickCount: 1 }, sessionId);
       await this.command('Input.dispatchMouseEvent', { type: 'mouseReleased', x, y, button: 'left', buttons: 0, clickCount: 1 }, sessionId);
       return false;
     });
+  }
+
+  async readBoundRow(target) {
+    if (!target?.record) return null;
+    const row = { ...target, backendId: target.record.backendId };
+    const result = await this.withNode(row, call => call(readLiveRow)).catch(() => null);
+    return typeof result?.label === 'string' && Array.isArray(result.fields) ? result : null;
+  }
+
+  async checkActionOutcome(operationId, timeoutMs, expectedText) {
+    return this.enqueue(async () => {
+      const check = this.actionReceipts.get(operationId)?.check;
+      if (!check) return { verified: false };
+      const { target, identity } = check;
+      const expected = expectedText === undefined ? check.expected : expectedText;
+      const deadline = performance.now() + boundedNumber(timeoutMs, 0, 0, 1000);
+      while (this.contents.getURL() === check.url) {
+        const version = this.signals.version;
+        const row = await this.readBoundRow(target);
+        if (!row || normalized(row.label) !== identity) break;
+        const after = row.fields.slice(0, 8);
+        const matched = !row.hasDialog && exactRowState(row, expected);
+        if (matched) {
+          const current = await this.checkTargetDocument(target).then(() => true, () => false);
+          if (!current || this.contents.getURL() !== check.url) break;
+          if (version === this.signals.version) return { verified: true, record: row.label, after,
+            evidence: { record: row.label, source: 'target_row', text: matched } };
+        }
+        const remaining = deadline - performance.now();
+        if (!expected || row.hasDialog || remaining <= 0) return { verified: false, record: row.label, after };
+        await this.signals.wait(version, Math.min(160, remaining));
+      }
+      return { verified: false };
+    });
+  }
+
+  async waitForBoundRow(target, original, expected, url, deadline) {
+    const identity = normalized(original.label);
+    do {
+      const version = this.signals.version;
+      const row = await this.readBoundRow(target);
+      if (!row || row.hasDialog || normalized(row.label) !== identity || this.contents.getURL() !== url) return null;
+      const matched = exactRowState(row, expected);
+      if (matched) {
+        const scene = await this.frameSessions.read();
+        if (scene.incomplete || scene.frames.length !== 1 || documentKey(scene.frames[0]) !== target.document) return null;
+        if (version === this.signals.version) return { row, matched };
+      }
+      if (performance.now() >= deadline) return null;
+      await this.signals.wait(version, Math.min(250, deadline - performance.now()));
+    } while (performance.now() <= deadline);
+    return null;
   }
 
   async describeBlocker(hit, current) {
@@ -1174,18 +1127,17 @@ class BrowserEngine {
       item.backendId === dialog.backendDOMNodeId);
     const name = compact(example?.name?.value);
     const role = compact(example?.role?.value, 36).toLowerCase();
-    const tag = compact(hit.tag || node?.localName, 24);
+    const tag = compact(node?.localName, 24);
     const attributes = {};
     const rawAttributes = node?.attributes || [];
     for (let index = 0; index + 1 < rawAttributes.length; index += 2) {
       if (RESOURCE_EVIDENCE_ATTRIBUTES.includes(rawAttributes[index])) attributes[rawAttributes[index]] = rawAttributes[index + 1];
     }
     const frame = current?.framesById.get(frameId);
-    const resource = hit.adRelated === true ? { kind: 'ad-like', confidence: 'high', evidence: ['chromium_ad_hit'] }
-      : classifyPageResource({ tag, role, name, attributes, adFrameStatus: frame?.parentId ? frame.adFrameStatus : undefined });
-    return { kind: isDialog || hit.kind === 'dialog' ? 'dialog' : 'element', frameId,
+    const resource = classifyPageResource({ tag, role, name, attributes, adFrameStatus: frame?.parentId ? frame.adFrameStatus : undefined });
+    return { kind: isDialog ? 'dialog' : 'element', frameId,
       ...(role ? { role } : {}), ...(name ? { name } : {}), ...(tag ? { tag } : {}),
-      ...(hit.topLayer === true ? { topLayer: true } : {}), ...(resource ? { resource } : {}),
+      ...(resource ? { resource } : {}),
       ...(entry ? { ref: entry.data.ref, revision: current.revision } : {}),
       actions: entry ? dialogActions(current, entry) : [] };
   }
@@ -1224,7 +1176,8 @@ class BrowserEngine {
         return { ok: false, verified: false, code: 'invalid_operation_id', error: 'Use a stable 4–120 character action ID.' };
       }
       const fingerprint = digest([options.type, options.ref, options.url, options.text, options.revision, options.direction,
-        options.amount, options.frameId, options.waitFor, options.scope, options.limit, options.since, options.fullAfter]);
+        options.amount, options.frameId, options.waitFor, options.scope, options.limit, options.since, options.fullAfter,
+        options.receiptOnly === true, options.match, options.checked]);
       const existing = this.actionReceipts.get(operationId);
       if (existing) {
         if (existing.fingerprint !== fingerprint) return { ok: false, verified: false, code: 'operation_id_conflict',
@@ -1247,9 +1200,11 @@ class BrowserEngine {
   async runAction(options) {
     const start = performance.now();
     return this.enqueue(async () => {
-      const { type, ref, text, url, revision, waitFor, direction, amount } = options;
-      const finish = (result) => ({ ...result, type, elapsedMs: Math.round(performance.now() - start) });
+      const { type, ref, text, url, revision, waitFor, direction, amount, match, checked, operationId } = options;
+      const settingCheckbox = type === 'setChecked';
+      const selectsTarget = settingCheckbox || type === 'click' || type === 'fill';
       let attempted = false;
+      let dispatched = false;
       let downloads;
       let releaseSurface;
       let target;
@@ -1257,53 +1212,165 @@ class BrowserEngine {
       let beforeSignals;
       let snapshotOptions;
       let baseline;
+      let resolvedMatch;
+      let priorChecked;
+      let rowBefore;
+      let rowAfter;
+      let textEvidence;
+      let focusedBefore = false;
+      const finish = (result) => {
+        const state = result.state || (result.blocker?.kind === 'dialog' ? 'awaiting_confirmation'
+          : result.verified ? 'confirmed' : result.dialogClosed ? 'dialog_closed'
+            : dispatched || result.code === 'outcome_unknown' ? 'unknown' : 'blocked');
+        const outcome = { state, dispatched,
+          ...(target?.record ? { record: target.record.label, before: rowBefore || recordFields(target.record),
+            ...(rowAfter ? { after: rowAfter } : {}) } : {}),
+          ...(textEvidence && result.verified ? { evidence: textEvidence } : {}),
+          ...(focusedBefore ? { scopedPreflight: true } : {}) };
+        return { ...result, outcome, type, elapsedMs: Math.round(performance.now() - start) };
+      };
       try {
-        if (!['click', 'fill', 'navigate', 'back', 'reload', 'scroll'].includes(type)) {
-          throw contextError('invalid_action', 'Use click, fill, navigate, back, reload, or scroll.');
+        if (!selectsTarget && !['navigate', 'back', 'reload', 'scroll'].includes(type)) {
+          throw contextError('invalid_action', 'Use click, setChecked, fill, navigate, back, reload, or scroll.');
         }
         const condition = parseCondition(waitFor);
         const { explicit } = condition;
+        if (condition.targetText && (type !== 'click' || condition.text || condition.url || condition.selector || condition.download)) {
+          throw contextError('invalid_condition', 'Use targetText as the sole outcome for a click in a business row.');
+        }
+        if (settingCheckbox && (!match || typeof checked !== 'boolean' || waitFor !== undefined)) {
+          throw contextError('invalid_target', 'Setting a checkbox requires one exact checkbox and a boolean checked state.');
+        }
+        const matchRoles = settingCheckbox ? ['checkbox'] : ['button', 'link', 'disclosuretriangle'];
+        if (match !== undefined && ((!settingCheckbox && (type !== 'click' || !explicit)) || ref !== undefined || !match ||
+            !matchRoles.includes(match.role) || typeof match.name !== 'string' ||
+            !labelKey(match.name) || match.name.length > 200 ||
+            (match.context !== undefined && (typeof match.context !== 'string' || !labelKey(match.context) || match.context.length > 200)) ||
+            (match.frameId !== undefined && (typeof match.frameId !== 'string' || !match.frameId || match.frameId.length > 128)))) {
+          throw contextError('invalid_target', settingCheckbox ? 'The checkbox target requires one exact name and a checkbox role.' :
+            'An exact click requires one name and role, an explicit result condition, and no ref.');
+        }
+        const name = labelKey(match?.name), context = labelKey(match?.context);
+        const exactCandidates = page => forScope(page, options.scope || 'all', match.frameId).filter(entry =>
+          entry.data.role === match.role && labelKey(entry.accessibleName) === name &&
+          (!context || entry.namedAncestors.some(label => labelKey(label) === context)));
         const timeout = boundedNumber(condition.timeoutMs, explicit ? 2500 : 550, 50, 6000);
         downloads = downloadObserver(this.contents, condition.download, () => this.signals.changed());
-        const matches = async (page) => {
+        const matches = async (page, liveRow) => {
           const refFrame = condition.frameId || target?.frameId;
           const route = condition.frameId ? page.framesById.get(condition.frameId) : null;
           const content = refFrame && refFrame !== page.frameId ? page.textByFrame.get(refFrame) || '' : page.text;
+          if (condition.targetText) {
+            const record = page.records.get(target.record.key);
+            if (!record || normalized(record.label) !== normalized(target.record.label)) return false;
+            const version = this.signals.version;
+            const row = liveRow || await this.readBoundRow(target);
+            const matched = row && normalized(row.label) === normalized(record.label) && exactRowState(row, condition.targetText);
+            textEvidence = matched ? { record: row.label, source: 'target_row', text: matched } : undefined;
+            if (!textEvidence) return false;
+            await this.checkTargetDocument(target);
+            if (version !== this.signals.version || this.contents.getURL() !== page.url) return false;
+          } else if (target?.record && condition.text) {
+            textEvidence = rowTextEvidence(page, target, condition.text);
+            if (!textEvidence) return false;
+          }
           return (!condition.frameId || Boolean(route)) && downloads.matched
-            && (!condition.text || content.toLowerCase().includes(condition.text))
+            && (!condition.text || target?.record || content.toLowerCase().includes(condition.text))
             && (!condition.url || (route?.url || page.url).includes(condition.url))
             && await this.selectorMatches(page, condition, refFrame);
         };
         await this.signals.start();
         const last = this.currentRevision;
         beforeSignals = this.signals.version;
-        before = await this.readCurrent();
-        if (['click', 'fill'].includes(type) && (revision ?? last) !== before.revision &&
+        if (type === 'click' && ref && !match && explicit && !condition.url && !options.geometry) {
+          before = await this.focusedActionView(revision, ref);
+          focusedBefore = Boolean(before);
+        }
+        before ||= await this.readCurrent();
+        const expectedRevision = match ? revision ?? before.revision : revision ?? last;
+        if (selectsTarget && expectedRevision !== before.revision &&
             !(type === 'click' && this.validatesFocusedFind(revision, ref, before))) {
           return finish({ ok: false, verified: false, code: 'stale_ref', error: 'The page changed. Read the new snapshot before acting.', snapshot: this.snapshot(before) });
         }
         snapshotOptions = { scope: options.scope, limit: options.limit, frameId: options.frameId };
         baseline = this.snapshot(before, snapshotOptions);
-        if (['click', 'fill'].includes(type)) {
-          target = before.elements.find((element) => element.data.ref === ref);
+        if (selectsTarget) {
+          if (match) {
+            if (before.truncated) return finish({ ok: false, verified: false, code: 'incomplete_snapshot', snapshot: baseline,
+              error: 'The page state is incomplete. Read the intended region before acting.' });
+            const candidates = exactCandidates(before);
+            if (candidates.length !== 1) return finish({ ok: false, verified: false,
+              code: candidates.length ? 'ambiguous_target' : 'target_not_found',
+              error: 'An exact action requires one matching control.', matching: candidates.length,
+              candidates: candidates.slice(0, 5).map(entry => entry.data) });
+            [target] = candidates;
+            const { ref: targetRef, role, name: targetName, context: nearest, contextPath } = target.data;
+            resolvedMatch = { ref: targetRef, role, name: targetName, context: nearest, contextPath, frameId: target.frameId };
+          } else {
+            target = before.elements.find((element) => element.data.ref === ref);
+          }
           if (!target) throw contextError('stale_ref', 'The element reference is missing from the current page.');
+          if (condition.targetText && (!target.record?.label || (condition.frameId && condition.frameId !== target.frameId))) {
+            throw contextError('invalid_target', 'The expected state needs an identified row in the target frame.');
+          }
+          if (condition.targetText && normalized(condition.targetText) === normalized(target.record.label)) {
+            throw contextError('invalid_condition', 'Use the expected field value as targetText. The row name only identifies the record.');
+          }
+          if (Array.isArray(options.unconfirmedRefs) && options.unconfirmedRefs.includes(target.data.ref)) {
+            throw contextError('previous_outcome_unknown', 'Read the previous result before attempting the same control again.');
+          }
           if (!ACTIONABLE.has(target.data.role) || target.data.state?.disabled === true) {
             throw contextError('not_actionable', 'This element is not an enabled control.');
           }
+          if (settingCheckbox) {
+            priorChecked = checkboxState(target.data.state?.checked);
+            if (priorChecked === undefined || target.data.state?.readonly === true) {
+              throw contextError('not_actionable', 'The checkbox needs a readable two-state value and must allow changes.');
+            }
+            if (priorChecked === checked) {
+              await this.confirmCheckbox(target, checked);
+              return finish({ ok: true, verified: true, state: 'already_satisfied', changed: false, checked, target: resolvedMatch,
+                feedback: 'The checkbox was already in the requested state.', snapshot: baseline });
+            }
+          }
         }
-        const alreadyMatched = explicit && await matches(before);
-        const closingDialog = type === 'click' && alreadyMatched && condition.text && !condition.url &&
-          !condition.selector && !condition.download && DISMISS_LABEL.test(target?.data.name || '')
-          ? before.elements.find(entry => isVisibleDialog(entry) && entry.data.name.toLowerCase() === condition.text &&
+        let liveBefore;
+        if (type === 'click' && target?.record?.label) {
+          liveBefore = await this.readBoundRow(target);
+          if (liveBefore && normalized(liveBefore.label) !== normalized(target.record.label)) {
+            throw contextError('stale_ref', 'The row identity changed. Read the target before clicking.');
+          }
+          if (liveBefore) rowBefore = liveBefore.fields.slice(0, 8);
+        }
+        if (condition.targetText && !liveBefore) throw contextError('invalid_target', 'The target row needs a readable visible state.');
+        const alreadyMatched = explicit && await matches(before, liveBefore);
+        if (condition.targetText && alreadyMatched) {
+          return finish({ ok: true, verified: true, state: 'already_satisfied', changed: false,
+            target: resolvedMatch,
+            feedback: 'The target row already has the requested state.', snapshot: baseline });
+        }
+        if (match && alreadyMatched) return finish({ ok: false, verified: false, code: 'condition_already_present',
+          error: 'The expected condition is already present. Inspect the state before clicking.', target: resolvedMatch });
+        const storedAction = operationId && this.actionReceipts.get(operationId);
+        if (storedAction && liveBefore) {
+          storedAction.check = { target, identity: normalized(liveBefore.label),
+            expected: condition.targetText || condition.text, url: before.url };
+        }
+        const closingDialog = type === 'click' && DISMISS_LABEL.test(target?.data.name || '')
+          ? before.elements.find(entry => isVisibleDialog(entry) &&
             entry.document === target.document && target.ancestors.includes(entry.backendId)) : undefined;
         downloads.attach();
-        releaseSurface = ['click', 'fill', 'scroll'].includes(type) ? this.nativeSurface?.() : null;
+        releaseSurface = selectsTarget || type === 'scroll' ? this.nativeSurface?.() : null;
         const nativeInput = Boolean(releaseSurface) || (this.presented !== false && this.view.getVisible?.() !== false);
+        if (selectsTarget && !nativeInput) {
+          throw contextError('input_surface_unavailable', 'The trusted input surface is unavailable.');
+        }
         let initialScroll, scrollFrame;
         let verified = false;
         if (target) {
           attempted = true;
-          verified = type === 'click' ? await this.click(target, nativeInput) : await this.fill(target, text, nativeInput);
+          verified = type === 'fill' ? await this.fill(target, text, nativeInput)
+            : await this.click(target, nativeInput, priorChecked, liveBefore && normalized(liveBefore.label));
         } else if (type === 'navigate') {
           const destination = originUrl(url);
           attempted = true;
@@ -1341,9 +1408,26 @@ class BrowserEngine {
           }
         }
 
+        dispatched = true;
         const deadline = performance.now() + timeout;
         const downloadOnly = Boolean(condition.download && !condition.text && !condition.url && !condition.selector);
         if (downloadOnly) await downloads.wait(timeout);
+        if (options.receiptOnly === true && downloadOnly && typeof condition.download === 'string' && downloads.matched) {
+          return finish({ ok: true, verified: true, feedback: 'The expected download completed.', download: downloads.current,
+            ...(resolvedMatch ? { target: resolvedMatch } : {}),
+            page: { title: this.contents.getTitle(), url: this.contents.getURL() } });
+        }
+        if (!options.fullAfter && condition.targetText && before.framesById.size === 1 && !liveBefore.hasDialog) {
+          const local = await this.waitForBoundRow(target, liveBefore, condition.targetText, before.url, deadline);
+          if (local) {
+            rowAfter = local.row.fields.slice(0, 8);
+            textEvidence = { record: liveBefore.label, source: 'target_row', text: local.matched };
+            return finish({ ok: true, verified: true, changed: true,
+              target: { ref, name: target.data.name, record: liveBefore.label, frameId: target.frameId },
+              feedback: 'The requested state was verified in the same target row.',
+              page: { title: this.contents.getTitle(), url: before.url, source: before.source } });
+          }
+        }
         let version = this.signals.version;
         let after = await this.readCurrent();
         const newDocument = () => after.key !== before.key || after.url !== before.url;
@@ -1354,7 +1438,7 @@ class BrowserEngine {
             : after.viewports.get(route.sessionId);
           return Boolean(state && (state.pageX !== initialScroll.pageX || state.pageY !== initialScroll.pageY));
         };
-        const changed = () => type === 'scroll' ? scrolled() : after.effect !== before.effect;
+        const changed = () => type === 'scroll' ? scrolled() : !target?.record && after.effect !== before.effect;
         const confirmed = async () => await matches(after) && (!alreadyMatched || (type === 'fill' && verified)
           || (['navigate', 'back', 'reload'].includes(type) && newDocument()));
         const priorModals = new Set(before.elements.filter(entry => isVisibleDialog(entry) && entry.data.state?.modal === true)
@@ -1367,9 +1451,18 @@ class BrowserEngine {
         };
         let modal = newModal();
         let closedDialog = didCloseDialog();
-        const readOutcome = async () => explicit ? confirmed() : verified || changed();
+        const readOutcome = async () => {
+          if (!settingCheckbox) return explicit ? confirmed() : verified || changed();
+          if (modal || after.truncated) return false;
+          const candidates = exactCandidates(after);
+          const current = candidates[0];
+          return candidates.length === 1 && current.document === target.document && current.backendId === target.backendId &&
+            checkboxState(current.data.state?.checked) === checked;
+        };
         let outcome = await readOutcome();
-        while (!downloadOnly && performance.now() < deadline && !outcome && !closedDialog) {
+        const conditionCanVerify = !alreadyMatched || Boolean(closingDialog) ||
+          ['fill', 'navigate', 'back', 'reload'].includes(type);
+        while (conditionCanVerify && !downloadOnly && performance.now() < deadline && !outcome && !closedDialog) {
           if (modal) break;
           await this.signals.wait(version, Math.min(this.signals.ready ? 450 : 100, deadline - performance.now()));
           version = this.signals.version;
@@ -1378,21 +1471,28 @@ class BrowserEngine {
           closedDialog = didCloseDialog();
           outcome = await readOutcome();
         }
-        if (explicit) verified = outcome;
+        if (target?.record) {
+          const row = after.records.get(target.record.key);
+          if (row && normalized(row.label) === normalized(target.record.label)) rowAfter = recordFields(row);
+        }
+        if (explicit) verified = !modal && outcome;
         else if (type === 'back' || type === 'reload') verified = newDocument();
         else if (type === 'scroll') verified = outcome;
-        else if (type === 'click') verified = !modal && outcome;
+        else if (type === 'click' || settingCheckbox) verified = !modal && outcome;
         let feedback = verified ? (explicit ? 'The expected page state was verified.' : 'The browser reported the resulting state.')
           : 'The action ran, but its effect could not be verified.';
+        if (settingCheckbox && verified) feedback = 'The checkbox is in the requested state.';
         const blocker = !verified && modal ? { kind: 'dialog', ...modal.data, frameId: modal.frameId,
           revision: after.revision, actions: dialogActions(after, modal) } : undefined;
         if (!verified && alreadyMatched) feedback = 'The expected condition was already present before the action.';
         else if (!verified && explicit) feedback = 'The action ran, but the expected condition did not appear.';
         const dialogClosed = closedDialog ? { ref: closingDialog.data.ref, name: closingDialog.data.name, frameId: closingDialog.frameId } : undefined;
-        if (dialogClosed) feedback = 'The dialog closed. Its title was already present before the click.';
+        if (dialogClosed) feedback = 'The dialog closed. Continue the remaining task from the refreshed page.';
         if (blocker) feedback = 'A new modal opened before the expected page state could be verified.';
         const download = downloads.current;
         return finish({ ok: true, verified, feedback, ...(download ? { download } : {}), ...(blocker ? { blocker } : {}),
+          ...(settingCheckbox && verified ? { changed: true, checked } : {}),
+          ...(resolvedMatch ? { target: resolvedMatch } : {}),
           ...(dialogClosed ? { dialogClosed } : {}),
           snapshot: this.snapshot(after, { ...snapshotOptions, since: options.fullAfter ? undefined : options.since || baseline.cacheKey }) });
       } catch (error) {

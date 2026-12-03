@@ -6,67 +6,177 @@
   <meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' data:; script-src 'self'; style-src 'self'; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'">
   <title>任务大师</title>
   <link rel="stylesheet" href="desktop.css">
+  <script src="surface-ui.js" defer></script>
   <script src="desktop.js" defer></script>
 </head>
 <body>
-  <nav class="appbar" aria-label="应用工具栏">
-    <div class="identity"><span class="logo" aria-hidden="true">T</span><span>任务大师</span></div>
-    <button class="nav-link" id="overviewLink">窗口总览</button>
-    <div class="top-actions">
-      <button class="quiet" id="jobsLink">后台任务</button>
-      <button class="quiet" id="settingsLink">模型设置</button>
-    </div>
-  </nav>
+  <header class="appbar">
+    <div class="identity"><span class="logo" aria-hidden="true"></span><span>任务大师</span></div>
+    <nav class="window-nav" aria-label="Profile 和标签页导航">
+      <button class="overview-button" id="overviewLink" type="button" aria-current="page">
+        <span class="grid-mark" aria-hidden="true"></span><span>总览</span>
+      </button>
+      <div id="tabList" class="tab-list" role="list" aria-label="当前 Profile 的标签页" hidden></div>
+      <button id="tabNew" class="icon add-tab" type="button" aria-label="在当前 Profile 新建标签页" title="在当前 Profile 新建标签页" hidden>＋</button>
+    </nav>
+    <nav class="top-actions" aria-label="应用操作">
+      <button class="top-button" id="profileLink" type="button">Profile 管理</button>
+      <button class="top-button" id="passwordLink" type="button">密码中心</button>
+      <button class="top-button" id="jobsLink" type="button">后台任务</button>
+      <button class="top-button" id="settingsLink" type="button">模型设置</button>
+      <button class="top-button" id="connectAgentLink" type="button">连接 Agent</button>
+      <button class="agent-button" id="agentLink" type="button" aria-controls="agentSidebar" aria-expanded="false" disabled><span class="agent-mark" aria-hidden="true"></span>内置 Agent</button>
+    </nav>
+  </header>
+
   <main id="overview">
     <header class="page-header">
-      <div><h1>浏览器窗口</h1><p id="windowCount"></p></div>
-      <button id="newWindow" class="solid"><span aria-hidden="true">＋</span> 新建窗口</button>
+      <div><h1>Profile 总览</h1><p id="profileCount">0 个 Profile</p></div>
+      <button id="createProfile" class="solid" type="button"><span aria-hidden="true">＋</span> 新建 Profile</button>
     </header>
-    <section id="grid" class="grid" aria-label="已打开的浏览器窗口"></section>
+    <section id="grid" class="grid" aria-label="Profile 工作区"></section>
+    <p id="emptyProfiles" class="empty-state" hidden>创建一个 Profile 开始使用。</p>
   </main>
   <main id="focused" hidden>
-    <header class="toolbar">
-      <button id="minimize" class="quiet" type="button">↙ 最小化</button>
-      <button id="back" class="icon" type="button" aria-label="返回上一页">‹</button>
-      <button id="reload" class="icon" type="button" aria-label="刷新网页">↻</button>
+    <header class="toolbar" aria-label="浏览器工具栏">
+      <button id="minimize" class="icon" type="button" aria-label="返回 Profile 总览" title="返回 Profile 总览"><span class="grid-mark" aria-hidden="true"></span></button>
+      <button id="back" class="icon" type="button" aria-label="返回上一页" title="返回上一页">‹</button>
+      <button id="reload" class="icon" type="button" aria-label="刷新网页" title="刷新网页">↻</button>
       <form id="addressForm" class="address">
-        <label class="sr" for="address">网页地址</label>
-        <input id="address" type="text" spellcheck="false" placeholder="输入网页地址">
+        <label class="sr" for="address">搜索或输入网址</label>
+        <input id="address" name="address" type="text" spellcheck="false" autocomplete="off" placeholder="搜索或输入网址">
+        <button class="quiet" id="addressGo" type="submit">前往</button>
       </form>
-      <button id="batchMode" class="quiet" type="button" aria-pressed="false">打开批量模式</button>
-      <button id="manual" class="quiet" type="button">手动接管</button>
+      <button id="activeProfile" class="profile-chip" type="button" title="管理 Profile"></button>
+      <div class="window-actions">
+        <fieldset id="collectionMode" class="mode-switch"></fieldset>
+        <button id="manual" class="quiet manual-button" type="button">接管 Agent</button>
+      </div>
     </header>
-    <section class="workbench">
-      <div id="browserPanel" class="browser-panel" aria-label="内置浏览器"><p>在地址栏输入网页地址。</p></div>
-      <aside class="assistant" aria-label="Agent">
-        <header class="assistant-header"><h2>Agent</h2><span id="focusStatus" class="badge">就绪</span></header>
-        <div class="assistant-body">
-          <p id="currentTask" role="status"></p>
-          <button class="text-action" type="button" id="demoTask" hidden>下载 11 月销售报表</button>
+    <p id="navigationError" class="navigation-error" role="status" hidden></p>
+    <p id="verificationNotice" class="navigation-error" role="status" hidden>需要人工验证。完成后点击「交还 Agent」。</p>
+    <section id="collectionAdvice" class="collection-advice" aria-label="采集建议" hidden>
+      <strong>待开启采集</strong><span id="collectionReason"></span>
+    </section>
+    <div class="browser-workspace">
+      <div id="browserPanel" class="browser-panel" aria-label="内置浏览器"><p class="idle-hint">在地址栏搜索或输入网址。</p></div>
+      <aside id="agentSidebar" class="agent-sidebar" aria-labelledby="agentTitle">
+        <header class="agent-sidebar-head">
+          <h2 id="agentTitle">内置 Agent</h2><span id="focusStatus" class="badge">就绪</span>
+          <button id="closeAgentSidebar" type="button" class="icon" aria-label="收起 Agent 对话">×</button>
+        </header>
+        <div class="agent-feedback">
+          <button class="quiet" id="configureAgent" type="button" hidden>填写 DeepSeek API Key</button>
+          <p id="agentQuestion" class="agent-question" hidden></p>
+          <p id="currentTask" role="status" hidden></p>
+          <button class="text-action" type="button" id="demoTask" hidden>体验报表下载</button>
           <button class="text-action" type="button" id="download" hidden></button>
-          <dl id="metrics" class="metrics" hidden></dl>
+          <details id="agentMetrics" hidden><summary>本次用时</summary><dl id="metrics" class="metrics"></dl></details>
         </div>
         <form id="agentForm" class="command">
-          <label class="sr" for="task">告诉 Agent 要做什么</label>
-          <textarea id="task" rows="3" maxlength="1200" placeholder="告诉 Agent 要做什么"></textarea>
-          <div class="command-end"><button id="stopAgent" class="quiet" type="button" hidden>停止</button><button class="solid" id="runAgent">执行 <span aria-hidden="true">↑</span></button></div>
+          <label class="sr" for="task">发给当前窗口 Agent 的任务</label>
+          <textarea id="task" rows="3" maxlength="1200" placeholder="告诉 Agent 当前页面要做什么"></textarea>
+          <footer><button id="stopAgent" class="quiet" type="button" hidden>停止</button><button class="solid" id="runAgent">发送 ↑</button></footer>
         </form>
       </aside>
-    </section>
+    </div>
   </main>
+
+  <dialog id="agentConnectionDialog" class="wide-dialog" aria-labelledby="agentConnectionTitle">
+    <div class="modal-header"><h1 id="agentConnectionTitle">连接外部 Agent</h1><button type="button" data-close class="icon" aria-label="关闭">×</button></div>
+    <p class="helper">在每个外部 Agent 的客户端添加一次配置，之后在它的对话里给任务大师下指令。</p>
+    <div class="inline-form">
+      <label for="externalAgentName">显示名称 <small>可选</small></label>
+      <input id="externalAgentName" type="text" maxlength="64" spellcheck="false" autocomplete="off" placeholder="例如 WorkBuddy" autofocus>
+    </div>
+    <p class="helper" id="agentConnectionMessage" role="status">正在读取连接配置…</p>
+    <div id="agentConfigGrid" class="agent-config-grid" hidden>
+      <section class="agent-config-card" aria-labelledby="agentMcpTitle">
+        <div class="agent-config-head"><h2 id="agentMcpTitle">MCP 配置</h2><button id="copyAgentMcp" class="solid" type="button" command="--copy" commandfor="agentMcpConfig" data-agent-copy="mcp">复制 MCP 配置</button></div>
+        <p class="helper" id="agentMcpHelp">适用于使用 mcpServers 格式的客户端。</p>
+        <textarea id="agentMcpConfig" class="agent-code" rows="7" wrap="off" readonly spellcheck="false" aria-labelledby="agentMcpTitle" aria-describedby="agentMcpHelp"></textarea>
+      </section>
+      <section class="agent-config-card" aria-labelledby="agentCodexTitle">
+        <div class="agent-config-head"><h2 id="agentCodexTitle">Codex 命令</h2><button id="copyAgentCodex" class="quiet" type="button" command="--copy" commandfor="agentCodexConfig" data-agent-copy="codex">复制 Codex 命令</button></div>
+        <p class="helper" id="agentCodexHelp">在 PowerShell 中运行，再打开 Codex 会话。</p>
+        <textarea id="agentCodexConfig" class="agent-code" rows="7" readonly spellcheck="false" aria-labelledby="agentCodexTitle" aria-describedby="agentCodexHelp"></textarea>
+      </section>
+    </div>
+    <p class="feedback agent-copy-status" id="agentCopyStatus" role="status" aria-atomic="true"></p>
+    <section class="agent-activity" aria-labelledby="agentActivityTitle">
+      <h2 id="agentActivityTitle">最近活动</h2>
+      <ul id="observedAgents" class="records">
+        <li class="helper">外部 Agent 发出请求后会出现在这里。</li>
+      </ul>
+    </section>
+  </dialog>
+
+  <dialog id="profilesDialog" class="wide-dialog" aria-labelledby="profilesTitle">
+    <div class="modal-header"><h1 id="profilesTitle">Profile 管理</h1><button type="button" data-close class="icon" aria-label="关闭">×</button></div>
+    <p class="helper">每个 Profile 独立保存网站登录状态。</p>
+    <form id="newProfileForm" class="inline-form" aria-label="新建 Profile">
+      <label for="newProfileName">Profile 名称</label>
+      <input type="text" id="newProfileName" name="name" maxlength="80" required autofocus placeholder="例如：工作账号">
+      <button class="solid" type="submit">创建并打开</button>
+    </form>
+    <div id="profileList" class="records" role="list" aria-label="Profile 列表"></div>
+    <p class="feedback" data-notice role="status" hidden></p>
+  </dialog>
+
+  <dialog id="passwordDialog" class="wide-dialog" aria-labelledby="passwordTitle">
+    <div class="modal-header"><h1 id="passwordTitle">密码中心</h1><button type="button" data-close class="icon" aria-label="关闭">×</button></div>
+    <div class="dialog-tools">
+      <label for="passwordProfile">浏览资料</label>
+      <select id="passwordProfile" autofocus></select>
+      <button id="passwordAdd" class="solid" type="button">新增密码</button>
+    </div>
+    <div id="passwordList" class="records" aria-label="已保存的账号密码"></div>
+    <form id="passwordForm" class="password-editor" hidden>
+      <h2 id="passwordEditTitle">新增密码</h2>
+      <label for="passwordOrigin">网站地址</label><input id="passwordOrigin" type="url" required placeholder="https://example.com">
+      <label for="passwordUsername">账号</label><input id="passwordUsername" type="text" maxlength="512" autocomplete="username">
+      <label for="passwordValue">密码</label><input id="passwordValue" type="password" maxlength="4096" required autocomplete="off">
+      <footer><button type="button" id="passwordEditCancel" class="quiet">取消</button><button class="solid">保存密码</button></footer>
+    </form>
+    <section id="passwordReveal" class="password-editor" aria-labelledby="passwordRevealTitle" hidden>
+      <label id="passwordRevealTitle" for="revealedValue">已保存的密码</label>
+      <input type="text" id="revealedValue" readonly autocomplete="off" spellcheck="false">
+      <footer><button type="button" id="passwordHide" class="quiet">隐藏密码</button></footer>
+    </section>
+    <p class="feedback" data-notice role="status" hidden></p>
+  </dialog>
+
+  <dialog id="deletePasswordDialog" aria-labelledby="deletePasswordTitle">
+    <div class="modal-header"><h1 id="deletePasswordTitle">删除密码</h1><button type="button" data-close class="icon" aria-label="关闭">×</button></div>
+    <p id="deletePasswordDetails" class="helper"></p>
+    <form method="dialog">
+      <footer><button class="quiet" value="cancel" autofocus>取消</button><button class="danger" value="delete">删除密码</button></footer>
+    </form>
+  </dialog>
+
   <dialog id="settingsDialog" aria-labelledby="settingsTitle">
     <form id="settingsForm">
       <div class="modal-header"><h1 id="settingsTitle">模型设置</h1><button type="button" data-close class="icon" aria-label="关闭">×</button></div>
-      <label>模型地址<input id="modelEndpoint" autofocus placeholder="https://…/v1" type="url"></label>
-      <label>模型名称<input id="modelName" placeholder="模型标识" type="text"></label>
-      <label>API 密钥<input id="modelKey" type="password" autocomplete="off"></label>
+      <p class="helper" id="modelProvider"></p>
+      <label for="modelKey">API Key</label><input id="modelKey" name="key" type="password" autocomplete="off" autofocus>
+      <details id="modelAdvanced" class="model-advanced">
+        <summary>模型地址和名称</summary>
+        <label for="modelEndpoint">模型地址</label><input id="modelEndpoint" name="endpoint" placeholder="https://…/v1" type="url">
+        <label for="modelName">模型名称</label><input id="modelName" name="model" placeholder="模型标识" type="text">
+      </details>
       <p class="form-error" id="settingsError" role="status"></p>
       <footer><button type="button" class="quiet" data-close>取消</button><button class="solid">保存</button></footer>
     </form>
   </dialog>
-  <dialog id="jobsDialog" aria-labelledby="jobsTitle">
-    <div class="modal-header"><h1 id="jobsTitle">后台任务</h1><button type="button" data-close class="icon" aria-label="关闭">×</button></div>
+  <dialog id="jobsDialog" class="wide-dialog" aria-labelledby="jobsTitle">
+    <div class="modal-header"><h1 id="jobsTitle">后台任务</h1><button type="button" data-close class="icon" aria-label="关闭" autofocus>×</button></div>
     <div id="jobList"></div>
+    <details id="scriptHistory">
+      <summary>最近 MJS 版本</summary>
+      <label class="field">浏览窗口<select id="scriptWindow"></select></label>
+      <div id="scriptVersions"></div>
+    </details>
+    <p class="feedback" data-notice role="status" hidden></p>
   </dialog>
   <p id="toast" role="status" hidden></p>
 </body>

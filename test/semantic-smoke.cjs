@@ -7,7 +7,6 @@ const { app, BrowserWindow } = require('electron');
 const { BrowserEngine } = require('../src/browser.cjs');
 
 if (process.env.TASKMASTER_DATA_DIR) app.setPath('userData', process.env.TASKMASTER_DATA_DIR);
-process.env.TASKMASTER_AX_BACKEND = 'standard';
 app.commandLine.appendSwitch('site-per-process');
 app.commandLine.appendSwitch('no-proxy-server');
 
