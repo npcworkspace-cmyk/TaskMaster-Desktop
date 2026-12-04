@@ -138,6 +138,47 @@ test('detach closes windows only for the selected Profile and uninstall clears t
   assert.deepEqual(await library.removeExtension(id), { id, removed: false });
 });
 
+test('only uncaught extension worker errors affect the owning Profile until a fresh worker starts', async t => {
+  const { library, source, profileSession, openProfiles } = await fixture(t);
+  const manifestPath = path.join(source, 'manifest.json');
+  const manifest = JSON.parse(await readFile(manifestPath, 'utf8'));
+  await writeFile(manifestPath, JSON.stringify({ ...manifest, background: { service_worker: 'worker.js' } }));
+  await writeFile(path.join(source, 'worker.js'), '');
+  const extension = await library.import(source);
+  const first = randomUUID(), second = randomUUID();
+  const id = 'a'.repeat(32);
+  const scope = `chrome-extension://${id}/`;
+  for (const profileId of [first, second]) {
+    openProfiles.add(profileId);
+    const profile = profileSession(profileId);
+    const load = profile.extensions.loadExtension;
+    profile.extensions.loadExtension = async directory => Object.assign(await load(directory), { id });
+    profile.serviceWorkers = Object.assign(new EventEmitter(), {
+      getWorkerFromVersionID: versionId => ({ scope: versionId === 1 ? scope : 'https://page.example/' }),
+      getAllRunning: () => ({ 1: { scope } }),
+    });
+  }
+  assert.deepEqual((await library.apply({ ...extension, targets: [first, second] })).failures, []);
+  const workers = profileSession(first).serviceWorkers;
+  const reported = (versionId, source = 'javascript') => workers.emit('console-message', {}, {
+    versionId, source, level: 3, message: 'Uncaught Error: private fixture details', sourceUrl: scope + 'worker.js',
+  });
+  workers.emit('running-status-changed', { versionId: 1, runningStatus: 'starting' });
+  reported(1, 'console-api');
+  reported(2);
+  const status = profileId => library.extensionStatus(profileId)[0];
+  assert.equal(status(first).worker, 'running');
+  assert.equal(status(first).workerError, undefined);
+  reported(1);
+  assert.equal(status(first).workerError, true);
+  assert.equal(status(second).workerError, undefined);
+  assert.doesNotMatch(JSON.stringify(status(first)), /private fixture details/);
+  workers.emit('running-status-changed', { versionId: 1, runningStatus: 'stopped' });
+  assert.equal(status(first).workerError, true);
+  workers.emit('running-status-changed', { versionId: 1, runningStatus: 'starting' });
+  assert.equal(status(first).workerError, undefined);
+});
+
 test('uninstall restores the installed package and running extension if saving the library fails', async t => {
   const { library, filename, root, source, profileSession, openProfiles } = await fixture(t);
   const { id, kind } = await library.import(source);

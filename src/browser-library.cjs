@@ -322,6 +322,7 @@ async function openBrowserLibrary({ filename, root, profileSession, isProfileOpe
   const popupWindows = new Map();
   const loadedProfiles = new Map();
   const loadFailures = new Set();
+  const workerFaults = new WeakMap();
   let pending = Promise.resolve();
   const serialize = change => {
     const result = pending.then(change);
@@ -331,6 +332,35 @@ async function openBrowserLibrary({ filename, root, profileSession, isProfileOpe
   const loaded = (item, profileId) => profileSession(profileId).extensions.getAllExtensions()
     .find(extension => extension.path === extensionPath(item));
   const loadKey = (item, profileId) => `${profileId}:${item.id}`;
+  function observeWorkerFaults(session) {
+    const workers = session.serviceWorkers;
+    if (workerFaults.has(session) || !workers?.on) return;
+    const faults = new Set();
+    const workerIds = new Map();
+    workerFaults.set(session, faults);
+    function extensionId(versionId) {
+      try {
+        const scope = workers.getWorkerFromVersionID?.(versionId)?.scope ?? workers.getInfoFromVersionID?.(versionId)?.scope;
+        return /^chrome-extension:\/\/([a-p]{32})\/$/.exec(scope || '')?.[1];
+      } catch { return undefined; }
+    }
+    workers.on('running-status-changed', ({ versionId, runningStatus }) => {
+      if (runningStatus === 'stopped') { workerIds.delete(versionId); return; }
+      if (runningStatus !== 'starting' && (runningStatus !== 'running' || workerIds.has(versionId))) return;
+      const id = extensionId(versionId);
+      if (!id) return;
+      workerIds.set(versionId, id);
+      faults.delete(id);
+    });
+    workers.on('console-message', (_event, details) => {
+      if (details?.level !== 3 || details.source !== 'javascript' || !/^Uncaught\b/.test(details.message)) return;
+      const id = workerIds.get(details.versionId) || extensionId(details.versionId);
+      if (!id) return;
+      workerIds.set(details.versionId, id);
+      faults.add(id);
+    });
+    session.extensions.on?.('extension-unloaded', (_event, extension) => faults.delete(extension.id));
+  }
   async function load(item, profileId) {
     const key = loadKey(item, profileId);
     let extension;
@@ -341,7 +371,9 @@ async function openBrowserLibrary({ filename, root, profileSession, isProfileOpe
       if (!extension && activePackage && activePackage.id !== item.id) {
         throw Error('此 Profile 已应用同一个扩展的其他安装包，请先取消应用。');
       }
-      extension ||= await profileSession(profileId).extensions.loadExtension(extensionPath(item));
+      const session = profileSession(profileId);
+      observeWorkerFaults(session);
+      extension ||= await session.extensions.loadExtension(extensionPath(item));
     } catch (error) {
       loadFailures.add(key);
       throw error;
@@ -354,7 +386,11 @@ async function openBrowserLibrary({ filename, root, profileSession, isProfileOpe
   }
   function unload(item, profileId) {
     const extension = loaded(item, profileId);
-    if (extension) profileSession(profileId).extensions.removeExtension(extension.id);
+    if (extension) {
+      const session = profileSession(profileId);
+      workerFaults.get(session)?.delete(extension.id);
+      session.extensions.removeExtension(extension.id);
+    }
     loadFailures.delete(loadKey(item, profileId));
     const knownProfiles = loadedProfiles.get(item.id);
     knownProfiles?.delete(profileId);
@@ -697,6 +733,7 @@ async function openBrowserLibrary({ filename, root, profileSession, isProfileOpe
         }
         return { id: item.id, name: item.name, version: item.version, loaded: Boolean(extension), worker,
           ...(loadFailures.has(loadKey(item, profileId)) && !extension && { loadError: true }),
+          ...(extension && workerFaults.get(session)?.has(extension.id) && { workerError: true }),
           hasPopup: Boolean(manifest?.action?.default_popup || manifest?.browser_action?.default_popup),
           hasOptions: Boolean(manifest?.options_ui?.page || manifest?.options_page) };
       });

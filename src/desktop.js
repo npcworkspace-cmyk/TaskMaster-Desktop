@@ -396,7 +396,7 @@ function browserOverlayOpen() {
 }
 
 function extensionStatusColor(item) {
-  if (item.loadError) return 'error';
+  if (item.loadError || item.workerError) return 'error';
   if (item.loaded && item.worker === 'running') return 'running';
   return '';
 }
@@ -406,10 +406,13 @@ function paintExtensionToolbar(items) {
   const states = items.map(extensionStatusColor);
   const state = states.includes('error') ? 'error' : states.includes('running') ? 'running' : '';
   const dot = byId('extensionToolbarDot');
-  if (dot.dataset.state === state) return;
-  dot.dataset.state = state;
-  dot.hidden = !state;
-  button.setAttribute('aria-label', state === 'error' ? '扩展，有扩展加载失败' : state === 'running' ? '扩展，有扩展后台正在运行' : '扩展');
+  if (dot.dataset.state !== state) {
+    dot.dataset.state = state;
+    dot.hidden = !state;
+  }
+  const label = state === 'error' ? (items.some(item => item.workerError) ? '扩展，有扩展后台脚本异常' : '扩展，有扩展加载失败') :
+    state === 'running' ? '扩展，有扩展后台正在运行' : '扩展';
+  if (button.getAttribute('aria-label') !== label) button.setAttribute('aria-label', label);
 }
 
 function paintExtensionPicker(id, items, message) {
@@ -428,7 +431,7 @@ function paintExtensionPicker(id, items, message) {
     const row = node('li');
     const info = node('div');
     const color = extensionStatusColor(item);
-    const text = item.loadError ? '加载失败' : !item.loaded ? '未加载' :
+    const text = item.loadError ? '加载失败' : item.workerError ? '后台脚本异常' : !item.loaded ? '未加载' :
       item.worker === 'running' ? '后台运行中' : item.worker === 'idle' ? '已加载 · 后台空闲' :
         item.worker === 'unavailable' ? '已加载 · 后台状态不可用' : '已加载';
     const state = node('p', 'extension-picker-state helper');

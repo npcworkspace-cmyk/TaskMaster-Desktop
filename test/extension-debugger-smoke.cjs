@@ -23,7 +23,9 @@ async function createExtension(folder, name, hasDebugger, autonomousUrl) {
   if (autonomousUrl) {
     await writeFile(path.join(folder, 'autostart.js'), `
       if (location.href === ${JSON.stringify(autonomousUrl)}) {
-        chrome.runtime.sendMessage({ op: 'autonomous' }).then(result => {
+        // Navigation can finish before Chromium presents the new page's input surface.
+        const displayed = new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+        displayed.then(() => chrome.runtime.sendMessage({ op: 'autonomous' })).then(result => {
           document.documentElement.dataset.extensionReceipt = JSON.stringify(result);
         }, error => {
           document.documentElement.dataset.extensionReceipt = JSON.stringify({ ok: false, error: String(error) });
@@ -119,6 +121,13 @@ async function checkExtensionDebugger({ shellRequest, createWindow, windows, dem
       <button id="extension-auto-button">Confirm local proof</button>
       <script>
         const button = document.getElementById('extension-auto-button');
+        const events = [];
+        for (const type of ['pointerdown', 'pointerup', 'click']) {
+          document.addEventListener(type, event => {
+            events.push([type, event.target.id || event.target.tagName, event.isTrusted]);
+            button.dataset.events = JSON.stringify(events);
+          }, true);
+        }
         button.addEventListener('click', event => {
           if (event.isTrusted) button.dataset.clicks = String(Number(button.dataset.clicks || 0) + 1);
         });
@@ -195,7 +204,17 @@ async function checkExtensionDebugger({ shellRequest, createWindow, windows, dem
     }
     assert.ok(receipt, 'the extension finishes its own workflow without a test message');
     assert.deepEqual(JSON.parse(receipt), { ok: true, value: { title: autonomousTitle, detached: true } });
-    assert.equal(await autonomousPage.executeJavaScript("document.querySelector('#extension-auto-button').dataset.clicks"), '1');
+    const clicks = () => autonomousPage.executeJavaScript("document.querySelector('#extension-auto-button').dataset.clicks");
+    const clickDeadline = Date.now() + 1000;
+    let clicked = await clicks();
+    while (!clicked && Date.now() < clickDeadline) {
+      await delay(50);
+      clicked = await clicks();
+    }
+    if (clicked !== '1') {
+      const events = await autonomousPage.executeJavaScript("document.querySelector('#extension-auto-button').dataset.events");
+      assert.equal(clicked, '1', `The ordinary page receives one trusted click. Observed pointer events: ${events || 'none'}`);
+    }
 
     await value('attach');
     assert.equal((await value('read')).result.value, page.getTitle());

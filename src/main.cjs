@@ -1805,7 +1805,10 @@ async function handleShellRequest(action, args) {
     }
     case 'activeExtensions': return library.active(entryFor(args.id).profileId);
     case 'extensionPopup': return library.popup(args.extensionId, entryFor(args.id).profileId, profile => extensionWindow(profile, true));
-    case 'extensionStatus': return library.extensionStatus(entryFor(args.id).profileId);
+    case 'extensionStatus': {
+      const entry = windows.get(args.id);
+      return entry ? library.extensionStatus(entry.profileId) : [];
+    }
     case 'bookmarks': return library.bookmarks();
     case 'bookmarkAdd': {
       const entry = entryFor(args.id);
