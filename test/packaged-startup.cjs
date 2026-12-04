@@ -122,6 +122,7 @@ async function verifyReleaseChecks(executable) {
       result.concurrency?.releasedOnDisconnect && result.concurrency?.stoppedAdmittedAndQueued && result.formBatch?.threeVerifiedSteps &&
       result.formBatch?.competingAgentBlocked && result.formBatch?.ambiguousStops && result.formBatch?.navigationStops &&
       result.extensionDebugger?.trustedClickAndEvent && result.extensionDebugger?.profileScoped &&
+      result.extensionDebugger?.autonomousWorkflow &&
       result.extensionDebugger?.verificationPaused && result.sharedBrowserData?.privateAndTemporaryExcluded &&
       result.browserChrome?.allTitlesListed === 8 && result.browserChrome?.workspaceMinimize && result.browserChrome?.chromeShortcuts &&
       result.browserImport?.folderFlow && result.browserImport?.sharedBookmarks && result.browserImport?.sharedHistory &&
