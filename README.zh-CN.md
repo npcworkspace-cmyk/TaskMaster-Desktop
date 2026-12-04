@@ -50,7 +50,7 @@ Windows 的 `npm run dist` 和 macOS 的 `npm run dist:mac` 都把安装包输�
 
 地址栏接受域名、完整网址和 Google 搜索词，网页加载失败时会显示原因。账号密码中心用系统提供的本机加密，按 Profile 和网站来源管理，可通过界面确认填入当前网站的登录表单。
 
-主页可拖入扩展 ZIP、CRX、文件夹及书签 HTML 或 JSON，再选要应用的 Profile。新建 Profile 时可沿用另一份资料的扩展、书签及扩展的本地设置。设置同步覆盖 `chrome.storage.local` 和扩展页面的 `localStorage`。Profile 卡片支持打开、关闭、重启和展开设置。关闭和重启时保留可重新打开的标签页。[Electron 支持的扩展能力](https://www.electronjs.org/docs/latest/api/extensions)
+主页可拖入扩展 ZIP、CRX、文件夹及书签 HTML 或 JSON，再选要应用的 Profile。新建 Profile 时可沿用另一份资料的扩展、书签及扩展的本地设置。设置同步覆盖 `chrome.storage.local`、本机的 `chrome.storage.sync` 和扩展页面的 `localStorage`。扩展自己的账号或单独管理的数据可能需要在扩展内重新设置。Profile 卡片支持打开、关闭、重启和展开设置。关闭和重启时保留可重新打开的标签页。[Electron 支持的扩展能力](https://www.electronjs.org/docs/latest/api/extensions)
 
 「清理文件」清理预览图、浏览缓存、过期脚本副本和任务临时文件。可以再勾选清理已完成任务的本地结果。恢复所需的脚本和断点会保留。
 

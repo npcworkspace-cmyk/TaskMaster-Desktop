@@ -209,7 +209,11 @@ async function checkBrowserLibrary({ shellRequest, createWindow, windows, demoBa
   await shellRequest('extensionPopup', { id: sourceTab.id, extensionId: imported.id });
   const popup = BrowserWindow.getAllWindows().find(window => window.getTitle() === 'Settings fixture');
   assert.ok(popup);
-  await popup.webContents.executeJavaScript("chrome.storage.local.set({theme:'copied', nested:{count:7}}).then(() => localStorage.setItem('local-setting','fixture'))");
+  await popup.webContents.executeJavaScript(`(async () => {
+    await chrome.storage.local.set({ theme: 'copied', nested: { count: 7 } });
+    await chrome.storage.sync.set({ layout: 'compact' });
+    localStorage.setItem('local-setting', 'fixture');
+  })()`);
   popup.close();
 
   const bookmarkFile = path.join(root, 'fixture-bookmarks.html');
@@ -237,10 +241,12 @@ async function checkBrowserLibrary({ shellRequest, createWindow, windows, demoBa
   await until(async () => await targetPage.executeJavaScript("document.documentElement.dataset.extensionTheme") === 'copied', 'extension applies to a selected Profile');
   await shellRequest('extensionPopup', { id: targetTab.id, extensionId: imported.id });
   const targetPopup = BrowserWindow.getAllWindows().find(window => window.getTitle() === 'Settings fixture');
-  const settings = await targetPopup.webContents.executeJavaScript("chrome.storage.local.get(null).then(settings => [settings, localStorage.getItem('local-setting')])");
-  assert.deepEqual(settings, [{ theme: 'copied', nested: { count: 7 } }, 'fixture']);
+  const settings = await targetPopup.webContents.executeJavaScript(`(async () => [
+    await chrome.storage.local.get(null), await chrome.storage.sync.get(null), localStorage.getItem('local-setting')
+  ])()`);
+  assert.deepEqual(settings, [{ theme: 'copied', nested: { count: 7 } }, { layout: 'compact' }, 'fixture']);
   targetPopup.close();
-  return { targets: targets.length, copiedChromeStorage: true, copiedLocalStorage: true, inheritedBookmarks: true,
+  return { targets: targets.length, copiedChromeStorage: true, copiedSyncStorage: true, copiedLocalStorage: true, inheritedBookmarks: true,
     zipDrop: Boolean(process.env.TASKMASTER_SMOKE_EXTENSION_FILE) };
 }
 

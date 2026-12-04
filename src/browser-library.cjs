@@ -164,11 +164,13 @@ async function openBrowserLibrary({ filename, root, profileSession, isProfileOpe
       if (snapshot === undefined) {
         return await window.webContents.executeJavaScript(`(async () => ({
           chromeLocal: await globalThis.chrome?.storage?.local?.get(null) ?? {},
+          chromeSync: await globalThis.chrome?.storage?.sync?.get(null) ?? {},
           local: Object.fromEntries(Object.entries(localStorage))
         }))()`);
       }
       await window.webContents.executeJavaScript(`(async (settings) => {
         if (Object.keys(settings.chromeLocal).length) await chrome.storage.local.set(settings.chromeLocal);
+        if (Object.keys(settings.chromeSync).length) await chrome.storage.sync.set(settings.chromeSync);
         for (const [key, value] of Object.entries(settings.local)) localStorage.setItem(key, value);
       })(${JSON.stringify(snapshot)})`);
     } finally {
