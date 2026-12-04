@@ -1265,18 +1265,38 @@ async function checkOnePasswordHandoff({ host, windows, createWindow, shellReque
       await assert.rejects(client.send(action, { id: tab.id, ...options }), /登录|人工验证/, action);
     }
     assert.equal(page.getURL(), url);
-    host.focus();
-    await until(() => host.isFocused(), 'desktop focused for a real sign-in');
+    const engine = windows.get(tab.id).engine;
+    const useBrowserInput = Boolean(process.env.CI);
+    if (useBrowserInput) {
+      // Hosted runners do not guarantee window activation. Exercise trusted Chromium input directly.
+      await engine.command('Emulation.setFocusEmulationEnabled', { enabled: true });
+    } else {
+      host.focus();
+      await until(() => host.isFocused(), 'desktop focused for a real sign-in');
+    }
     for (const [id, value] of [['username', 'fixture-user'], ['password', 'fixture-only']]) {
       const point = await page.executeJavaScript(`(() => {
         const box = document.getElementById(${JSON.stringify(id)}).getBoundingClientRect();
         return { x: Math.floor(box.x + box.width / 2), y: Math.floor(box.y + box.height / 2) };
       })()`);
-      for (const type of ['mouseDown', 'mouseUp']) page.sendInputEvent({ type, ...point, button: 'left', clickCount: 1 });
+      if (useBrowserInput) {
+        for (const type of ['mousePressed', 'mouseReleased']) {
+          await engine.command('Input.dispatchMouseEvent', { type, ...point, button: 'left', clickCount: 1 });
+        }
+      } else {
+        for (const type of ['mouseDown', 'mouseUp']) page.sendInputEvent({ type, ...point, button: 'left', clickCount: 1 });
+      }
       await until(() => page.executeJavaScript(`document.activeElement.id === ${JSON.stringify(id)}`), 'native focus for ' + id);
-      await page.insertText(value);
+      if (useBrowserInput) await engine.command('Input.insertText', { text: value });
+      else await page.insertText(value);
     }
-    for (const type of ['keyDown', 'char', 'keyUp']) page.sendInputEvent({ type, keyCode: 'Enter' });
+    if (useBrowserInput) {
+      const enter = { key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 };
+      await engine.command('Input.dispatchKeyEvent', { ...enter, type: 'keyDown', text: '\r' });
+      await engine.command('Input.dispatchKeyEvent', { ...enter, type: 'keyUp' });
+    } else {
+      for (const type of ['keyDown', 'char', 'keyUp']) page.sendInputEvent({ type, keyCode: 'Enter' });
+    }
     await until(() => page.getTitle() === 'Signed-in fixture', 'website accepted trusted login input');
     await assert.rejects(client.send('observe', { id: tab.id }), /登录|人工验证/,
       'a successful web login stays private until the user hands back control');
