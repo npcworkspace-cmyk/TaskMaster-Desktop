@@ -1,0 +1,86 @@
+name: Publish verified macOS installers
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_run:
+        description: Build installers run ID
+        required: true
+        type: string
+      release_tag:
+        description: Existing release tag (for example v0.3.7)
+        required: true
+        type: string
+
+permissions:
+  actions: read
+  checks: read
+  contents: write
+
+concurrency:
+  group: publish-macos-${{ inputs.release_tag }}
+
+jobs:
+  publish:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Attach verified installers to the release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUILD_RUN: ${{ inputs.build_run }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          [[ "$BUILD_RUN" =~ ^[0-9]+$ ]]
+          [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          repo="$GITHUB_REPOSITORY"
+          run="$(gh api "repos/$repo/actions/runs/$BUILD_RUN")"
+          jq -e --arg repo "$repo" '
+            .path == ".github/workflows/build-installers.yml"
+            and .head_branch == "main"
+            and .head_repository.full_name == $repo
+          ' <<< "$run" > /dev/null
+          commit="$(jq -er '.head_sha' <<< "$run")"
+          git diff --exit-code "$RELEASE_TAG" "$commit" -- package.json package-lock.json build src tools
+          base="TaskMaster-Desktop-${RELEASE_TAG#v}"
+          release="$(gh release view "$RELEASE_TAG" --repo "$repo" --json assets)"
+          suite="$(jq -er '.check_suite_id' <<< "$run")"
+          checks="$(gh api "repos/$repo/check-suites/$suite/check-runs")"
+          stage="$(mktemp -d)"
+          installers=()
+          for arch in arm64 x64; do
+            asset="$base-mac-$arch.dmg"
+            if jq -e --arg name "$asset" '.assets | any(.name == $name)' <<< "$release" > /dev/null; then
+              continue
+            fi
+            case "$arch" in
+              arm64) job='macOS Apple silicon' ;;
+              x64) job='macOS Intel' ;;
+            esac
+            if jq -e --arg job "$job" '.check_runs | any(.name == $job and .conclusion == "success")' <<< "$checks" > /dev/null; then
+              gh run download "$BUILD_RUN" --repo "$repo" --name "taskmaster-desktop-macos-$arch" --dir "$stage/$arch"
+              test -s "$stage/$arch/$asset"
+              installers+=("$stage/$arch/$asset")
+            fi
+          done
+          if ((${#installers[@]})); then
+            gh release upload "$RELEASE_TAG" --repo "$repo" "${installers[@]}"
+          fi
+          gh release view "$RELEASE_TAG" --repo "$repo" --json assets |
+            jq -er --arg base "$base" '
+              .assets
+              | map(select(.name == ($base + "-x64-Setup.exe")
+                  or .name == ($base + "-mac-arm64.dmg")
+                  or .name == ($base + "-mac-x64.dmg")))
+              | sort_by(.name)[]
+              | if (.digest | test("^sha256:[0-9a-f]{64}$"))
+                then "\(.digest[7:])  \(.name)"
+                else error("Missing SHA-256 digest for \(.name)")
+                end
+            ' > "$stage/SHA256SUMS"
+          gh release upload "$RELEASE_TAG" --repo "$repo" --clobber "$stage/SHA256SUMS"
