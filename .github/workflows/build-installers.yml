@@ -22,7 +22,7 @@ jobs:
             artifact: taskmaster-desktop-windows-x64
             files: dist/*-x64-Setup.exe
           - name: macOS Apple silicon
-            runner: macos-15
+            runner: macos-26
             arch: arm64
             artifact: taskmaster-desktop-macos-arm64
             files: dist/*-mac-arm64.dmg
