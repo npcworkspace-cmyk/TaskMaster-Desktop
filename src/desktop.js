@@ -20,6 +20,7 @@ let active, toastTimer, defaultProfileId, profilesKey, editPasswordId, confirmDe
 let jobList = [], profiles = [], modalOpening = 0, passwordReadVersion = 0, passwordListVersion = 0;
 let agentActivityVersion = 0, agentActivityTimer;
 let profileToDelete, librarySelection;
+let closingTabs = false;
 let observedAgents = [];
 const agentActionText = {
   list: '查看窗口列表', open: '打开窗口', profiles: '查看浏览资料', observe: '读取页面', find: '查找页面目标',
@@ -179,6 +180,9 @@ function createCard(profileId) {
   preview.addEventListener('click', () => open.click());
   heading.append(open);
   const description = node('p');
+  const detail = node('div', 'card-detail');
+  const closeTabs = control('关闭全部标签', () => closeOpenTabs(profileId), 'quiet card-close-tabs');
+  detail.append(description, closeTabs);
   const jobStatus = node('span', 'badge');
   const collection = modeSwitch(mode => switchProfileMode(profileId, mode));
   const controls = node('div', 'card-controls');
@@ -212,9 +216,9 @@ function createCard(profileId) {
   settings.append(rename, settingsActions);
   controls.append(collection, lifecycle, restart);
   header.append(heading, jobStatus, settingsToggle);
-  card.append(preview, header, description, controls, settings, edge, robot);
+  card.append(preview, header, detail, controls, settings, edge, robot);
   byId('grid').append(card);
-  const item = { card, preview, placeholder, frame, open, description, jobStatus, collection, lifecycle, settings, settingsToggle, name, defaultButton };
+  const item = { card, preview, placeholder, frame, open, description, jobStatus, closeTabs, collection, lifecycle, settings, settingsToggle, name, defaultButton };
   cards.set(profileId, item);
   return item;
 }
@@ -279,6 +283,8 @@ function paintProfileCard(profileId) {
   const state = job?.status || entry?.status || 'closed';
   const needsVerification = Boolean(entry?.verification);
   item.windowId = entry?.id;
+  item.closeTabs.disabled = closingTabs || !entry;
+  item.closeTabs.setAttribute('aria-label', '关闭「' + profile.name + '」的全部标签');
   item.lifecycle.textContent = entry ? '关闭' : '打开';
   item.lifecycle.setAttribute('aria-label', item.lifecycle.textContent + ' ' + profile.name);
   if (entry) item.card.dataset.windowId = entry.id;
@@ -329,6 +335,7 @@ function paintTab(entry) {
 
 function paintWindow(entry) {
   windows.set(entry.id, entry);
+  byId('closeAllTabs').disabled = closingTabs;
   paintTab(entry);
   paintProfileCard(entry.profileId);
   if (entry.id === active) paintFocused(entry);
@@ -337,6 +344,7 @@ function paintWindow(entry) {
 function removeWindow(id) {
   const profileId = windows.get(id)?.profileId;
   windows.delete(id);
+  byId('closeAllTabs').disabled = closingTabs || !windows.size;
   previews.delete(id);
   if (lastTabs.get(profileId) === id) lastTabs.delete(profileId);
   tabs.get(id)?.tab.remove();
@@ -639,6 +647,31 @@ async function runProfileAction(action, id) {
   } else if (result && action === 'profileClose') announce('已关闭 Profile，标签页已保留');
 }
 
+async function closeOpenTabs(profileId) {
+  if (closingTabs) return;
+  const updateControls = () => {
+    byId('closeAllTabs').disabled = closingTabs || !windows.size;
+    byId('closeProfileTabs').disabled = closingTabs;
+    for (const item of cards.values()) item.closeTabs.disabled = closingTabs || !item.windowId;
+  };
+  closingTabs = true;
+  updateControls();
+  try {
+    const result = await invoke('closeTabs', { profileId });
+    if (!result) return;
+    const { closed, skipped } = result;
+    if (skipped.length) {
+      const reasons = [...new Set(skipped.map(tab => tab.reason))].join(' ');
+      announce('已关闭 ' + closed + ' 个标签，保留 ' + skipped.length + ' 个。' + reasons);
+    } else {
+      announce(closed ? '已关闭 ' + closed + ' 个标签' : '当前没有打开的标签');
+    }
+  } finally {
+    closingTabs = false;
+    updateControls();
+  }
+}
+
 function askProfileDeletion(id) {
   if (!id) return;
   profileToDelete = id;
@@ -884,8 +917,16 @@ byId('passwordForm').addEventListener('submit', async event => {
 });
 modeSwitch(mode => switchWindowMode(active, mode), byId('collectionMode'));
 byId('manual').addEventListener('click', () => invoke('manual', { id: active }));
+byId('closeAllTabs').addEventListener('click', () => closeOpenTabs());
+byId('closeProfileTabs').addEventListener('click', () => {
+  const entry = windows.get(active);
+  if (entry) void closeOpenTabs(entry.profileId);
+});
+byId('copyAgentSetup').addEventListener('click', async () => {
+  if (await invoke('copyAgentConnection', { format: 'setup' })) announce('已复制，粘贴到 Agent 对话框并发送');
+});
 byId('copyAgentMcp').addEventListener('click', async () => {
-  if (await invoke('copyAgentConnection')) announce('已复制 MCP，去 Agent 里添加即可');
+  if (await invoke('copyAgentConnection')) announce('已复制 MCP 配置');
 });
 byId('connectAgentLink').addEventListener('click', async () => {
   if (!toggleHomePanel('connectAgentLink')) return;

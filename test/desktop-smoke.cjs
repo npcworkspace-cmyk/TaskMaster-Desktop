@@ -100,6 +100,45 @@ async function checkProfileWorkspaces({ execute, shellRequest, windows, dispatch
   await shellRequest('profileDelete', { id: profile.id });
   assert.equal((await dispatch('profiles')).profiles.some(item => item.id === profile.id), false);
 }
+
+async function checkBulkClose({ execute, shellRequest, windows, dispatch, createWindow, demoBase }) {
+  const first = await shellRequest('profileCreate', { name: '仅关闭这个 Profile' });
+  const second = await shellRequest('profileCreate', { name: '保留验证的 Profile' });
+  const saved = await shellRequest('profileCreate', { name: '已关闭的 Profile' });
+  const savedTab = await createWindow({ url: demoBase, profileId: saved.id });
+  await shellRequest('profileClose', { id: saved.id });
+  const firstTabs = await Promise.all([1, 2].map(() => createWindow({ url: demoBase, profileId: first.id })));
+  const ready = await createWindow({ url: demoBase, profileId: second.id });
+  await execute('document.querySelector("#overviewLink").click()');
+  const cardSelector = profile => '[data-profile-id="' + profile.id + '"]';
+  const click = selector => execute(`document.querySelector(${JSON.stringify(selector)}).click()`);
+  await until(() => execute(`!document.querySelector("#overview").hidden && !document.querySelector(${JSON.stringify(cardSelector(first) + ' .card-close-tabs')})?.disabled`),
+    'scoped close button is visible and enabled on a Profile card');
+  await click(cardSelector(first) + ' .card-close-tabs');
+  await until(() => firstTabs.every(tab => !windows.has(tab.id)), 'only tabs in the chosen Profile close');
+  assert.ok(windows.has(ready.id));
+  assert.equal((await dispatch('profiles')).profiles.find(profile => profile.id === first.id).savedTabs, 0);
+
+  await click(cardSelector(second) + ' .open-card');
+  await until(async () => (await shellRequest('init', {})).activeId === ready.id, 'expanded Profile is selected');
+  const protectedTab = await createWindow({ url: demoBase, profileId: second.id });
+  await dispatch('requestVerification', { id: protectedTab.id, reason: '批量关闭保护验收' });
+  await click('#closeProfileTabs');
+  await until(async () => !windows.has(ready.id) && (await shellRequest('init', {})).activeId === protectedTab.id,
+    'expanded Profile closes other tabs and switches to the protected one');
+  await until(() => execute('document.querySelector("#toast").textContent.includes("保留 1 个")'), 'protected tab is reported');
+
+  const globalReady = await createWindow({ url: demoBase, profileId: first.id });
+  await click('#overviewLink');
+  await until(() => execute('!document.querySelector("#overview").hidden && !document.querySelector("#closeAllTabs").disabled'),
+    'global close control is visible and enabled');
+  await click('#closeAllTabs');
+  await until(() => !windows.has(globalReady.id), 'global close clears tabs outside the active Profile');
+  assert.ok(windows.has(protectedTab.id));
+  const reopened = await shellRequest('profileOpen', { id: saved.id });
+  assert.equal(reopened.id, savedTab.id, 'global close preserves a Profile already closed with a saved session');
+  return { profileCard: true, expandedProfile: true, allProfiles: true, protectedTab: true, savedSession: true };
+}
 async function checkAddressNavigation({ execute, shellRequest, createWindow, windows, dispatch }) {
   const fixture = createServer((request, response) => {
     if (request.url === '/broken') return request.socket.destroy();
@@ -470,7 +509,7 @@ async function smoke({ host, windows, dispatch, createWindow, shellRequest, demo
   assert.ok(dimensions[1] < 115, 'Profile card controls use a compact lower area');
   assert.deepEqual(await execute(`[
     getComputedStyle(document.documentElement).backgroundColor,
-    getComputedStyle(document.querySelector('#copyAgentMcp')).backgroundColor,
+    getComputedStyle(document.querySelector('#copyAgentSetup')).backgroundColor,
     getComputedStyle(document.querySelector('.home-actions .quiet')).backgroundColor,
     getComputedStyle(document.querySelector('.card .activity-robot')).visibility
   ]`), ['rgb(255, 255, 255)', 'rgb(16, 17, 19)', 'rgb(241, 243, 244)', 'hidden']);
@@ -645,6 +684,10 @@ async function smoke({ host, windows, dispatch, createWindow, shellRequest, demo
   assert.match(stdout, /11 月销售报表/);
   const monitor = await shellRequest('agentConnections', {});
   assert.ok(monitor.some(event => event.name === '验收 Agent' && event.phase === 'completed' && event.profileName === '隔离测试资料'));
+  await execute('document.querySelector("#overviewLink").click()');
+  await until(() => execute('!document.querySelector("#overview").hidden'), 'homepage for Agent setup');
+  await execute('document.querySelector("#connectAgentLink").click()');
+  await until(() => execute('!document.querySelector("#agentGuidePanel").hidden && !document.querySelector("dialog:modal")'), 'in-page MCP guide');
   if (app.isPackaged) {
     const connection = await shellRequest('agentConnection', { name: '验收 Agent' });
     assert.equal(connection.available, true);
@@ -654,18 +697,36 @@ async function smoke({ host, windows, dispatch, createWindow, shellRequest, demo
     let copied;
     try {
       clipboard.writeText = value => { copied = value; };
+      await execute('document.querySelector("#copyAgentSetup").click()');
+      const prompt = await until(() => copied, 'setup message is copied');
+      assert.match(prompt, /实际调用 browser_profiles/);
+      const config = JSON.parse(prompt.match(/```json\n([\s\S]+?)\n```/)[1]);
+      assert.deepEqual(config, { mcpServers: { taskmaster: connection.spec } });
+      copied = undefined;
       await execute('document.querySelector("#copyAgentMcp").click()');
-      await until(() => copied, 'one-copy button produced the MCP config');
-      assert.deepEqual(JSON.parse(copied), { mcpServers: { taskmaster: connection.spec } });
+      await until(() => copied, 'manual setup copies only the MCP JSON');
+      assert.deepEqual(JSON.parse(copied), config);
+
+      const { command, args, env } = config.mcpServers.taskmaster;
+      const profileResult = await new Promise((resolve, reject) => {
+        const child = execFile(command, args, { windowsHide: true, timeout: 12000,
+          env: { ...process.env, ...env, TASKMASTER_ENDPOINT_FILE: gateway.endpointFile } },
+        (error, output) => error ? reject(error) : resolve(output));
+        const requests = [
+          { id: 1, method: 'initialize', params: { protocolVersion: '2025-11-25' } },
+          { method: 'notifications/initialized' },
+          { id: 2, method: 'tools/call', params: { name: 'browser_profiles', arguments: {} } },
+        ];
+        child.stdin.end(requests.map(request => JSON.stringify({ jsonrpc: '2.0', ...request })).join('\n') + '\n');
+      });
+      const reply = profileResult.trim().split('\n').map(JSON.parse).find(message => message.id === 2);
+      assert.ok(!reply.result?.isError, JSON.stringify(reply));
+      assert.ok(JSON.parse(reply.result.content[0].text).profiles.some(profile => profile.id === secondProfile.id));
     } finally { clipboard.writeText = writeClipboard; }
   }
 
-  await execute('document.querySelector("#overviewLink").click()');
-  await until(() => execute('!document.querySelector("#overview").hidden'), 'homepage for MCP setup');
   await execute('document.querySelector("#connectAgentLink").click()');
-  await until(() => execute('!document.querySelector("#agentGuidePanel").hidden && !document.querySelector("dialog:modal")'), 'in-page MCP guide');
-  await execute('document.querySelector("#connectAgentLink").click()');
-  assert.ok(await execute('document.querySelector("#copyAgentMcp").getBoundingClientRect().height > 0 && !document.querySelector("#agentSidebar")'));
+  assert.ok(await execute('document.querySelector("#copyAgentSetup").getBoundingClientRect().height > 0 && !document.querySelector("#agentSidebar")'));
   const secondHit = await dispatch('find', { id: second.id, query: '下载 12 月销售报表', role: 'button', limit: 1 });
   const secondDownload = await dispatch('act', { id: second.id, type: 'click', ref: secondHit.elements[0].ref,
     revision: secondHit.revision, waitFor: { download: 'sales-12.csv', timeoutMs: 2500 } });
@@ -830,12 +891,13 @@ async function smoke({ host, windows, dispatch, createWindow, shellRequest, demo
   assert.ok(clearedOutputs.outputs >= 2);
   await access(jobFile);
   await assert.rejects(access(completed.resultFile), { code: 'ENOENT' });
+  const bulkClose = await checkBulkClose({ execute, shellRequest, windows, dispatch, createWindow, demoBase });
   console.log(JSON.stringify({
     chromium: process.versions.chrome, desktopWindows: 2, sameLabelControls: candidates.length,
     snapshotMode: unchanged.mode, validatedDownloads: 2,
     backgroundScope: 'manual-per-profile', jobStatus: completed.status, quietTrustedClick: true, directPageInput: true,
     scriptVersions: true, handoffNotification: true, automaticCheckpointResume: true, agentMonitoring: true,
-    profileWorkspaces: true, addressNavigation, mcpHomepage: true, realtimeOutcomes, firstPass, library, linkNavigation, cleanup,
+    profileWorkspaces: true, addressNavigation, mcpHomepage: true, realtimeOutcomes, firstPass, library, linkNavigation, cleanup, bulkClose,
     snapshotBackend: original.source, rawAxBytes: original.metrics.rawAxBytes,
     compactSnapshotBytes: original.metrics.payloadBytes,
     unchangedSnapshotBytes: Buffer.byteLength(JSON.stringify(unchanged)), compactSnapshotMs: original.elapsedMs,

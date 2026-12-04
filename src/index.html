@@ -31,29 +31,34 @@
     <header class="page-header">
       <div><h1>浏览器工作台</h1><p id="profileCount">0 个 Profile</p></div>
       <div class="overview-actions">
-        <button id="copyAgentMcp" class="solid" type="button">复制 MCP</button>
+        <button id="copyAgentSetup" class="solid" type="button">复制给 Agent</button>
         <button id="connectAgentLink" class="text-action" type="button" aria-controls="agentGuidePanel" aria-expanded="false">查看各 Agent 的添加方法</button>
       </div>
     </header>
     <div class="home-actions">
       <button id="libraryLink" class="quiet" type="button" aria-controls="libraryPanel" aria-expanded="false">导入插件和书签</button>
       <button id="cleanupLink" class="quiet" type="button" aria-controls="cleanupPanel" aria-expanded="false">清理文件</button>
+      <button id="closeAllTabs" class="quiet" type="button" title="关闭所有 Profile 当前打开的标签页" disabled>关闭全部标签</button>
       <button id="createProfile" class="solid" type="button" aria-controls="newProfileForm" aria-expanded="false"><span aria-hidden="true">＋</span> 新建 Profile</button>
     </div>
     <div id="homePanels">
     <section id="agentGuidePanel" class="home-panel" aria-labelledby="agentConnectionTitle" hidden>
     <div class="modal-header"><h1 id="agentConnectionTitle">把 MCP 加到你的 Agent</h1></div>
-    <p class="helper">在首页复制一次 MCP，用下方方法添加。添加后试着说「用 TaskMaster Desktop 列出我的 Profile」。</p>
+    <p class="helper">点击「复制给 Agent」，把整段消息粘贴到同一台电脑上的 Agent 对话框并发送。支持本机配置的 Agent 会自行接入，连通后会列出你的 Profile。</p>
+    <p class="helper">如果 Agent 需要你手动添加，展开对应的客户端说明，再复制下面的 MCP 配置。</p>
     <div class="setup-list">
-      <details><summary>Codex</summary><p>打开 MCP 设置，选添加本地服务。把复制内容里的命令、参数和环境变量填进去，名称填 taskmaster。也可以把配置贴给本机 Codex，请它按同样的字段添加。</p></details>
-      <details><summary>Antigravity</summary><p>在 Agent 面板右上角打开 MCP Servers，选 Manage MCP Servers，再选 View raw config。把 taskmaster 加到已有配置里。</p></details>
-      <details><summary>WorkBuddy</summary><p>到「设置」找 MCP，添加本地服务。若页面要求分别填写，把配置里的 command、args 和 env 对应填入。菜单可能因版本而异。</p></details>
-      <details><summary>DeepSeek Harness</summary><p>在本机的 Harness 配置里添加一个 dsh-mcp-client 项，把同一份配置中的 command、args 和 env 填进去，类型选 stdio。</p></details>
-      <details><summary>Claude / Claude Code</summary><p>Claude Desktop 在开发者设置里编辑配置文件。Claude Code 可以请它在本机用 MCP 的 JSON 添加命令，把 taskmaster 加入用户配置。</p></details>
-      <details><summary>豆包</summary><p>豆包开放平台支持远程 MCP。当前这份配置启动的是本机程序，适用于下方指引列出的本地客户端。</p></details>
-      <details><summary>Kimi</summary><p>用本机 Kimi Code，在 MCP 配置中加入 taskmaster。普通网页对话需要能访问本机程序的客户端入口。</p></details>
+      <details><summary>Codex</summary><p>把消息贴到本机 Codex 的对话里。需要手动添加时，打开 MCP 设置，或用 <code>codex mcp add</code> 添加本地服务。</p></details>
+      <details><summary>Antigravity</summary><p>先贴到本机 Agent 对话。桌面版可从 Customizations → Installed → MCP Servers 找到配置文件。IDE 版可从 MCP Servers → Manage MCP Servers → View raw config 打开配置。</p></details>
+      <details><summary>WorkBuddy</summary><p>先贴到本机 WorkBuddy 对话。需要手动操作时，从「插件」进入「MCP 服务器」和「配置 MCP」，在已有配置里加入 taskmaster。</p></details>
+      <details><summary>DeepSeek Harness</summary><p>先贴到能操作本机的 Harness 对话。带有 MCP 服务器设置的版本，在设置里增加 stdio 服务；使用本机配置文件的版本，按详细指引添加。</p></details>
+      <details><summary>Claude / Claude Code</summary><p>把消息贴到本机 Claude Code，让它添加用户级连接。Claude Desktop 可在开发者设置里点 Edit Config，手动加入 taskmaster。</p></details>
+      <details><summary>豆包</summary><p>豆包开放平台接收远程 MCP 地址。这份连接使用本机程序，请用支持本机 MCP 的 Agent。</p></details>
+      <details><summary>Kimi</summary><p>把消息贴到本机 Kimi Code CLI。需要手动操作时，用 <code>/mcp-config</code> 打开配置，添加完成后用 <code>/mcp</code> 检查。</p></details>
     </div>
-    <button type="button" id="agentGuide" class="quiet">打开详细安装指引</button>
+    <div class="record-controls">
+      <button type="button" id="copyAgentMcp" class="quiet">复制 MCP 配置</button>
+      <button type="button" id="agentGuide" class="quiet">打开详细安装指引</button>
+    </div>
     <section class="agent-activity" aria-labelledby="agentActivityTitle">
       <h2 id="agentActivityTitle">最近活动</h2>
       <ul id="observedAgents" class="records">
@@ -113,6 +118,7 @@
       <button id="activeProfile" class="profile-chip" type="button" title="管理 Profile"></button>
       <button id="bookmarksLink" class="quiet" type="button">书签</button>
       <button id="extensionsLink" class="quiet" type="button">扩展</button>
+      <button id="closeProfileTabs" class="quiet" type="button" title="关闭当前 Profile 的全部标签页">关闭全部标签</button>
       <button id="deleteActiveProfile" class="quiet warning-text" type="button">删除 Profile</button>
       <div class="window-actions">
         <fieldset id="collectionMode" class="mode-switch"></fieldset>

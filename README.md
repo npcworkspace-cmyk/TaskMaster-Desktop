@@ -18,7 +18,7 @@ Built by **NPC**, a global PR and brand communications team. We also make **NPC 
 
 1. **Download and install.** The installer includes Chromium and its runtime. Choose the installer for your platform from the published assets. [Latest release](https://github.com/npcworkspace-cmyk/TaskMaster-Desktop/releases/latest)
 2. **Create a profile.** Give a project or account its own browser profile and sign in there. You can also try the built-in sales report demo and export a sample CSV.
-3. **Connect your agent.** Select **Copy MCP** on the home screen and add the configuration to a compatible local agent. Expand the instructions on the home screen for your client. [Connection guide](docs/connect-agent.md)
+3. **Connect your agent.** Select **Copy for Agent** on the home screen, then paste the whole message into an agent running on the same computer. A compatible agent can add the local connection and verify it by listing profiles. Expand the home-screen guide for manual setup. [Connection guide](docs/connect-agent.md)
 
 ## How it works
 

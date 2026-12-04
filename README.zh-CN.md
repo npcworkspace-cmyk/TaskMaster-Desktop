@@ -18,7 +18,7 @@ TaskMaster Desktop 是一个内置标准 Chromium 的本地浏览器工作台。
 
 1. **下载安装。** 安装包自带浏览器和运行环境。各平台可下载的版本以发布页为准。[最新发布](https://github.com/npcworkspace-cmyk/TaskMaster-Desktop/releases/latest)
 2. **新建 Profile。** 给工作账号或项目建独立的浏览环境并登录。也可以先跑内置销售报表演示，下载一份实际生成的测试 CSV。
-3. **接上 Agent。** 在主页点「复制 MCP」，在支持本机 MCP 的 Agent 中添加一次。同页可展开不同客户端的添加方法。[各 Agent 接入指引](docs/connect-agent.md)
+3. **接上 Agent。** 在主页点「复制给 Agent」，把整段消息粘贴到同一台电脑上的 Agent 对话框并发送。可以操作本机配置的 Agent 会尝试接入，并用 Profile 列表验证连接。同页也可展开手动添加方法。[各 Agent 接入指引](docs/connect-agent.md)
 
 ## 浏览器怎么和 Agent 配合
 
@@ -69,7 +69,7 @@ npm run test:desktop
 
 MCP 和短 CLI 用当前用户的本机端点。安装版首次实际调用可以静默启动后台进程。开发时 MCP 配置的 command 为 `node`，args 为 `["绝对路径/tools/taskmaster.cjs", "mcp"]`，并先启动桌面应用。
 
-在安装版主页点「复制 MCP」即可得到当前电脑可用的配置。Windows 安装包的 `resources` 目录也附带 `taskmaster.cmd`。开发模式下可以直接用 Node 执行短命令。
+在安装版主页展开 Agent 添加指引，再点「复制 MCP 配置」即可取得当前电脑的配置。Windows 安装包的 `resources` 目录也附带 `taskmaster.cmd`。开发模式下可以直接用 Node 执行短命令。
 
 ```powershell
 node tools/taskmaster.cjs list

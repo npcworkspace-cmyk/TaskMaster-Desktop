@@ -39,6 +39,7 @@ let profiles, vault, tray;
 let library, cleaning, previewGeneration = 0, previewsPaused = false;
 let stateWrite = Promise.resolve();
 let previewIndex = 0;
+let selectionRevision = 0;
 let quitting = false;
 let shellObscured = false;
 let suspendBlocker;
@@ -223,6 +224,7 @@ function selectWindow(id) {
     }
   }
   activeId = id ? entryFor(id).id : undefined;
+  selectionRevision++;
   layout = undefined;
   host?.webContents.focus();
   return activeId;
@@ -457,6 +459,38 @@ async function closeWindow(id, keepTabs = false) {
     return { id, closed: true };
   });
 }
+
+async function closeTabs(profileId) {
+  if (profileId !== undefined && (!profileId || !profiles.get(profileId))) {
+    throw Error('请选择有效的 Profile。');
+  }
+  const entries = [...windows.values()].filter(entry => profileId === undefined || entry.profileId === profileId);
+  const closableProfiles = new Set(entries.map(entry => entry.profileId).filter(id => !profileChanges.has(id)));
+  const previous = windows.get(activeId);
+  const revision = selectionRevision;
+  for (const id of closableProfiles) profileChanges.add(id);
+  try {
+    const results = await Promise.all(entries.map(async ({ id, profileId }) => {
+      if (!closableProfiles.has(profileId)) return { id, reason: '此 Profile 正在打开或关闭。' };
+      try {
+        if (windows.has(id)) await closeWindow(id);
+        return null;
+      } catch (error) {
+        return { id, reason: error.message };
+      }
+    }));
+    if (!quitting && previous && revision === selectionRevision && !activeId && !windows.has(previous.id)) {
+      const remaining = [...windows.values()].find(entry => entry.profileId === previous.profileId);
+      if (remaining) selectWindow(remaining.id);
+    }
+    const skipped = results.filter(Boolean);
+    return { closed: entries.length - skipped.length, skipped };
+  } finally {
+    for (const id of closableProfiles) profileChanges.delete(id);
+    emit('state', publicState());
+  }
+}
+
 function withWindow(entry, callback) {
   const result = entry.queue.then(callback);
   entry.queue = result.catch(() => {});
@@ -804,13 +838,22 @@ async function shellRequest(action, args) {
     case 'copyAgentConnection': {
       const connection = agentConnection();
       if (!connection.available) throw Error(connection.message);
-      clipboard.writeText(JSON.stringify({ mcpServers: { [connection.serverName]: connection.spec } }, null, 2));
+      const config = JSON.stringify({ mcpServers: { [connection.serverName]: connection.spec } }, null, 2);
+      const text = args.format === 'setup' ? [
+        '请帮我把这台电脑已安装的 TaskMaster Desktop 接到当前 Agent。下面是这台电脑的本机 MCP 配置。',
+        '我授权你添加这一个本机连接。请识别当前 Agent 客户端，使用它支持的本地 MCP 添加命令或用户配置。保持原有配置和其他 MCP 连接。',
+        '按原样保留 command、args 和 env，以 stdio 启动服务。如果 taskmaster 已经连接这份安装，使用现有条目。如果同名连接指向其他服务，保留它，使用 taskmaster-desktop 作为名称。',
+        '添加后刷新工具列表，在当前 Agent 中实际调用 browser_profiles 验证，只需告诉我连接结果。如果需要重开对话或客户端，请告诉我具体的一步。如果当前对话无法访问本机配置或运行命令，请告诉我该用哪个本机入口。',
+        '', '```json', config, '```'
+      ].join('\n') : config;
+      clipboard.writeText(text);
       return true;
     }
     case 'new':
       if (profileChanges.has(args.profileId)) throw Error('此 Profile 正在打开或关闭。');
       return createWindow(args);
     case 'closeWindow': return closeWindow(args.id);
+    case 'closeTabs': return closeTabs(args.profileId);
     case 'select': return selectWindow(args.id);
     case 'layout':
       if (activeId !== args.id) return;
@@ -966,8 +1009,8 @@ async function start() {
   library = await openBrowserLibrary({ filename: dataPath('browser-library.json'), root: dataPath('extensions'),
     profileSession, isProfileOpen: id => [...windows.values()].some(entry => entry.profileId === id),
     createSettingsWindow: extensionWindow });
-  const saved = isSmoke ? [] : await readJson(dataPath('windows.json'), []);
-  const existing = saved.filter(record => typeof record?.id === 'string' && /^[a-f\d-]{36}$/i.test(record.id));
+  const saved = isSmoke ? undefined : await readJson(dataPath('windows.json'));
+  const existing = (saved || []).filter(record => typeof record?.id === 'string' && /^[a-f\d-]{36}$/i.test(record.id));
   await profiles.ensureLegacy(existing);
   Menu.setApplicationMenu(null);
   host = new BrowserWindow({
@@ -1002,7 +1045,7 @@ async function start() {
     browserPage: details => crawlBrowser.page(details)
   });
   await host.loadFile(path.join(__dirname, 'index.html'));
-  if (!existing.length) await createWindow({ title: '销售报表演示', url: '@demo' });
+  if (!saved) await createWindow({ title: '销售报表演示', url: '@demo' });
   else {
     for (const record of existing) {
       const tab = { ...record, profileId: record.profileId || record.id };
