@@ -231,6 +231,48 @@ async function checkOperationLogs({ execute, gateway, windows, shellRequest }) {
   }
 }
 
+async function checkCloseOutcomes({ gateway, windows, shellRequest, demoBase }) {
+  const profile = await shellRequest('profileCreate', { name: '批量关闭验收' });
+  const client = makeClient(gateway.endpointFile, { identity: { id: 'mcp-' + randomUUID(), name: 'Tab close outcomes' } });
+  const taskId = 'tab-close-outcomes';
+  const open = () => client.send('open', { url: demoBase, profile: profile.id, taskId });
+  const [healthy, slow, busy] = await Promise.all([open(), open(), open()]);
+  const page = windows.get(slow.id).view.webContents;
+  const originalClose = page.close;
+  const busyEntry = windows.get(busy.id);
+  const hold = Promise.withResolvers();
+  busyEntry.queue = hold.promise;
+  let closeAttempts = 0;
+  page.close = options => {
+    assert.deepEqual(options, { waitForBeforeUnload: true });
+    closeAttempts++;
+  };
+  try {
+    const started = performance.now();
+    const close = client.send('finishTask', { taskId });
+    await until(() => !windows.has(healthy.id), 'a healthy sibling closes without waiting for slow tabs');
+    assert.ok(performance.now() - started < 2500, 'a slow sibling must not serialize tab closing');
+    const result = await close;
+    const elapsedMs = Math.round(performance.now() - started);
+    assert.ok(elapsedMs < 6500, 'the queue and browser share the close time budget');
+    assert.equal(closeAttempts, 1);
+    assert.equal(result.closed, 1);
+    assert.deepEqual(result.skipped.map(({ id, code }) => ({ id, code })).sort((a, b) => a.code.localeCompare(b.code)),
+      [{ id: busy.id, code: 'close_busy' }, { id: slow.id, code: 'close_timeout' }]);
+    assert.match(result.skipped.find(item => item.id === slow.id).reason, /未在时限内确认关闭/);
+    assert.ok(windows.has(slow.id) && windows.has(busy.id));
+    hold.resolve();
+    await busyEntry.queue;
+    assert.ok(windows.has(busy.id), 'an expired queued close must not execute later');
+    return { healthySiblingClosed: true, timeoutAccurate: true, queueBounded: true, elapsedMs };
+  } finally {
+    page.close = originalClose;
+    hold.resolve();
+    await client.send('finishTask', { taskId }).catch(() => {});
+    client.close();
+  }
+}
+
 async function checkNativeDialogs({ gateway, windows, shellRequest, createWindow }) {
   const profile = await shellRequest('profileCreate', { name: '网页弹窗验收' });
   const fixture = createServer((request, response) => {
@@ -319,6 +361,7 @@ async function checkNativeDialogs({ gateway, windows, shellRequest, createWindow
     assert.equal(saved.verified, true, JSON.stringify(saved));
     const guarded = await client.send('finishTask', { taskId: 'guarded-draft' });
     assert.equal(guarded.closed, 0);
+    assert.equal(guarded.skipped[0].code, 'beforeunload');
     assert.match(guarded.skipped[0].reason, /未保存/);
     assert.ok(windows.has(draft.id));
     await windows.get(draft.id).view.webContents.executeJavaScript('window.onbeforeunload = null; void 0');
@@ -758,7 +801,9 @@ async function smoke({ host, windows, dispatch, createWindow, shellRequest, demo
     const nativeDialogs = await checkNativeDialogs({ gateway, windows, shellRequest, createWindow });
     const visibleOffscreenClose = await checkVisibleOffscreenClose({ gateway, windows, shellRequest, demoBase });
     const operationLog = await checkOperationLogs({ execute, gateway, windows, shellRequest });
-    console.log(JSON.stringify({ nativeDialogs, visibleOffscreenClose, operationLog }));
+    const closeOutcomes = await checkCloseOutcomes({ gateway, windows, shellRequest, demoBase });
+    const { drafts } = await checkFirstPass({ dispatch, windows });
+    console.log(JSON.stringify({ nativeDialogs, visibleOffscreenClose, operationLog, closeOutcomes, drafts }));
     return;
   }
   if (process.env.TASKMASTER_SMOKE_LOGS_ONLY === '1') {
@@ -1177,13 +1222,14 @@ async function smoke({ host, windows, dispatch, createWindow, shellRequest, demo
   const nativeDialogs = await checkNativeDialogs({ gateway, windows, shellRequest, createWindow });
   const visibleOffscreenClose = await checkVisibleOffscreenClose({ gateway, windows, shellRequest, demoBase });
   const operationLog = await checkOperationLogs({ execute, gateway, windows, shellRequest });
+  const closeOutcomes = await checkCloseOutcomes({ gateway, windows, shellRequest, demoBase });
   console.log(JSON.stringify({
     chromium: process.versions.chrome, desktopWindows: 2, sameLabelControls: candidates.length,
     snapshotMode: unchanged.mode, validatedDownloads: 2,
     backgroundScope: 'manual-per-profile', jobStatus: completed.status, quietTrustedClick: true, directPageInput: true,
     scriptVersions: true, handoffNotification: true, automaticCheckpointResume: true, agentMonitoring: true,
     profileWorkspaces: true, addressNavigation, mcpHomepage: true, realtimeOutcomes, firstPass, library, linkNavigation, cleanup,
-    bulkClose, taskReclamation, nativeDialogs, visibleOffscreenClose, operationLog,
+    bulkClose, taskReclamation, nativeDialogs, visibleOffscreenClose, operationLog, closeOutcomes,
     snapshotBackend: original.source, rawAxBytes: original.metrics.rawAxBytes,
     compactSnapshotBytes: original.metrics.payloadBytes,
     unchangedSnapshotBytes: Buffer.byteLength(JSON.stringify(unchanged)), compactSnapshotMs: original.elapsedMs,

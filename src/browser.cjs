@@ -198,23 +198,70 @@ function checkboxCaption(node, byId) {
   return { text, backendId: labels[0].backendDOMNodeId };
 }
 
-function axContext(node, byId) {
+const CARD_ROLES = new Set(['article', 'listitem']);
+const CARD_BOUNDARIES = new Set([...CARD_ROLES, 'row', 'dialog', 'alertdialog', 'feed', 'menu']);
+
+function cardTitle(container, byId) {
+  if (container.backendDOMNodeId === undefined) return undefined;
+  const limit = 48;
+  const pending = (container.childIds || []).slice(0, limit);
+  let clipped = (container.childIds || []).length > limit;
+  const headings = [];
+  const links = [];
+  for (let index = 0; index < pending.length; index += 1) {
+    const node = byId.get(pending[index]);
+    const role = node?.role?.value?.toLowerCase();
+    if (!node || CARD_BOUNDARIES.has(role)) continue;
+    if (!node.ignored && node.backendDOMNodeId !== undefined && compact(node.name?.value)) {
+      if (role === 'heading') headings.push(node);
+      if (role === 'link') links.push(node);
+    }
+    const children = node.childIds || [];
+    const capacity = limit - pending.length;
+    if (children.length > capacity) clipped = true;
+    pending.push(...children.slice(0, capacity));
+  }
+  const level = node => node.properties?.find(property => property.name === 'level')?.value?.value ?? 7;
+  const highest = headings.length ? Math.min(...headings.map(level)) : undefined;
+  const topHeadings = headings.filter(node => level(node) === highest);
+  const namedContainer = !container.ignored && compact(container.name?.value) ? container : undefined;
+  const explicitlyLabelled = namedContainer?.name.sources?.some(source => source.attribute === 'aria-labelledby' &&
+    !source.superseded && compact(source.value?.value));
+  const heading = topHeadings.length === 1 ? topHeadings[0] : undefined;
+  const label = (explicitlyLabelled ? namedContainer : heading || namedContainer) ||
+    (!headings.length && !clipped && links.length === 1 ? links[0] : undefined);
+  return label && { text: compact(label.name.value, 100), name: label.name.value,
+    containerId: container.backendDOMNodeId, labelId: label.backendDOMNodeId };
+}
+
+function axContext(node, byId, cardTitles) {
   const ancestors = [];
   const labels = [];
   const namedAncestors = [];
   const name = compact(node.name?.value);
   let row = node.role?.value?.toLowerCase() === 'row' ? node : undefined;
   let form;
+  let articleCard, listItemCard;
+  let crossedArticle = false;
+  const actionable = ACTIONABLE.has(node.role?.value?.toLowerCase());
   let parent = byId.get(node.parentId);
   for (let depth = 0; parent && depth < 32; depth += 1) {
     if (parent.backendDOMNodeId !== undefined) ancestors.push(parent.backendDOMNodeId);
     const role = parent.role?.value?.toLowerCase();
     if (!row && role === 'row') row = parent;
     if (!form && role === 'form') form = parent;
+    if (actionable && !row && !crossedArticle && CARD_ROLES.has(role) && (role === 'article' || !listItemCard)) {
+      if (!cardTitles.has(parent.nodeId)) cardTitles.set(parent.nodeId, cardTitle(parent, byId));
+      if (role === 'article') {
+        crossedArticle = true;
+        articleCard = cardTitles.get(parent.nodeId);
+      } else listItemCard = cardTitles.get(parent.nodeId);
+    }
     if (labels.length < 4 && CONTEXT.has(role)) {
       let label = compact(parent.name?.value, 100);
       if (label) namedAncestors.push(parent.name.value);
-      if (!label && ['row', 'listitem'].includes(role)) {
+      const titledListItem = listItemCard && listItemCard.containerId === parent.backendDOMNodeId;
+      if (!label && (role === 'row' || (role === 'listitem' && !titledListItem))) {
         label = compact((parent.childIds || []).slice(0, 12)
           .map((id) => byId.get(id))
           .filter((child) => child && child.nodeId !== node.nodeId)
@@ -229,6 +276,11 @@ function axContext(node, byId) {
   if (caption) {
     const path = labels.filter(label => label !== caption.text && /[\p{L}\p{N}]/u.test(label)).slice(0, 3);
     return { text: caption.text, path, namedAncestors: [caption.text, ...namedAncestors], ancestors, row, form, caption };
+  }
+  const card = articleCard || listItemCard;
+  if (card && !row && labelKey(card.text) !== labelKey(name)) {
+    const path = labels.filter(label => labelKey(label) !== labelKey(card.text)).slice(0, 3);
+    return { text: card.text, path, namedAncestors: [card.text, ...namedAncestors], ancestors, row, form, card };
   }
   return { text: labels[0], path: labels.slice(1), namedAncestors, ancestors, row, form };
 }
@@ -525,7 +577,36 @@ function prepareField() {
 }
 
 function fieldEquals(expected) {
-  return this.isConnected && (typeof this.value === 'string' ? this.value : this.innerText) === expected;
+  if (!this.isConnected) return false;
+  if (typeof this.value === 'string') return this.value === expected;
+  if (!this.isContentEditable) return false;
+
+  // Chromium and managed editors may retain a caret placeholder after clearing.
+  const placeholder = (node) => node.childNodes.length === 1 && node.firstChild.nodeName === 'BR';
+  const first = this.firstChild;
+  if (placeholder(this) || (this.childNodes.length === 1 && first.matches?.('div,p') && placeholder(first))) return !expected;
+  if (!expected.includes('\n')) return this.innerText === expected;
+
+  // Chromium's native edits can produce a leading inline line and one DIV per
+  // subsequent line. innerText can count each empty DIV's caret BR twice.
+  const lines = [];
+  let leadingLine;
+  for (const node of this.childNodes) {
+    if (node.nodeName === 'DIV') {
+      if (leadingLine !== undefined) {
+        lines.push(leadingLine);
+        leadingLine = undefined;
+      }
+      lines.push(placeholder(node) ? '' : node.innerText);
+    } else if (node.nodeType === 3 && !lines.length) {
+      leadingLine = (leadingLine ?? '') + node.data;
+    } else if (node === first && node.nodeName === 'BR') {
+      leadingLine = '';
+    } else {
+      return this.innerText === expected;
+    }
+  }
+  return lines.length ? lines.join('\n') === expected : this.innerText === expected;
 }
 
 function scrollPage(deltaX, deltaY) {
@@ -670,6 +751,7 @@ class BrowserEngine {
       const nodes = trees[index].nodes || [];
       const frameText = [];
       const byId = new Map(nodes.map((node) => [node.nodeId, node]));
+      const cardTitles = new Map();
       for (const node of nodes) {
         if (node.ignored) continue;
         const role = node.role?.value || '';
@@ -680,7 +762,7 @@ class BrowserEngine {
         }
         const normalizedRole = supportedRole(node);
         if (!normalizedRole && role.toLowerCase() !== 'row') continue;
-        const context = axContext(node, byId);
+        const context = axContext(node, byId, cardTitles);
         const formKey = context.form?.backendDOMNodeId === undefined ? undefined : frameDocument + ':' + context.form.backendDOMNodeId;
         let record;
         if (context.row?.backendDOMNodeId !== undefined) {
@@ -722,7 +804,7 @@ class BrowserEngine {
         if (frame.id !== main.id) data.frameId = frame.id;
         elements.push({ data, backendId, frameId: frame.id, loaderId: frame.loaderId, sessionId: frame.sessionId, rootFrameId: frame.rootFrameId,
           document: frameDocument, ancestors: context.ancestors, accessibleName: node.name?.value, namedAncestors: context.namedAncestors,
-          checkboxCaption: context.caption, record, formKey });
+          checkboxCaption: context.caption, card: context.card, record, formKey });
       }
       textByFrame.set(frame.id, frameText.join('\n'));
     }
@@ -737,7 +819,8 @@ class BrowserEngine {
     const url = this.contents.getURL() || main.url;
     const title = this.contents.getTitle();
     const text = bodyText.join('\n');
-    const revision = semanticsOnly ? undefined : digest([this.id, key, url, title, frameId, elements.map((element) => element.data)]);
+    const revision = semanticsOnly ? undefined : digest([this.id, key, url, title, frameId,
+      elements.map(({ data, card }) => card ? [data, card.containerId, card.labelId, card.name] : data)]);
     const effect = semanticsOnly ? undefined : digest([key, url, title, text, elements.map(({ data }) => {
       const { focused, ...state } = data.state || {};
       return [data.ref, data.role, data.name, data.value, data.context, data.contextPath, data.description, state];
@@ -1239,6 +1322,28 @@ class BrowserEngine {
     await this.checkTargetDocument(target);
   }
 
+  async confirmCard(target) {
+    const { card, sessionId } = target;
+    const read = backendNodeId => this.command('Accessibility.getPartialAXTree', { backendNodeId }, sessionId)
+      .then(response => response.nodes).catch(() => []);
+    const [controls, labels] = await Promise.all([read(target.backendId), read(card.labelId)]);
+    const control = controls.find(node => node.backendDOMNodeId === target.backendId && !node.ignored);
+    const label = labels.find(node => node.backendDOMNodeId === card.labelId && !node.ignored);
+    const belongsToCard = (node, nodes) => {
+      const byId = new Map(nodes.map(item => [item.nodeId, item]));
+      for (let depth = 0; node && depth < 32; depth += 1) {
+        if (node.backendDOMNodeId === card.containerId) return true;
+        if (node.role?.value === 'article') return false;
+        node = byId.get(node.parentId);
+      }
+      return false;
+    };
+    if (labelKey(control?.name?.value) !== labelKey(target.accessibleName) || labelKey(label?.name?.value) !== labelKey(card.name) ||
+        !belongsToCard(control, controls) || !belongsToCard(label, labels)) {
+      throw contextError('stale_ref', 'The control’s card or title changed. Read the intended card before acting.');
+    }
+  }
+
   async click(target, nativeInput, priorChecked, liveCheck, hover = false) {
     return this.withNode(target, async (call, objectId) => {
       const { sessionId } = target;
@@ -1279,8 +1384,9 @@ class BrowserEngine {
           await this.releaseRuntimeObjects(sessionId, object, checked?.result, checked?.exceptionDetails?.exception);
         }
       }
-      if (priorChecked === undefined) await this.checkTargetDocument(target);
-      else await this.confirmCheckbox(target, priorChecked);
+      const confirm = priorChecked === undefined ? this.checkTargetDocument(target) : this.confirmCheckbox(target, priorChecked);
+      if (target.card) await Promise.all([confirm, this.confirmCard(target)]);
+      else await confirm;
       if (liveCheck) {
         const row = await call(readLiveRow);
         if (rowIdentity(row) !== liveCheck.identity) throw contextError('stale_ref', 'The row now belongs to another record. Read it before clicking.');

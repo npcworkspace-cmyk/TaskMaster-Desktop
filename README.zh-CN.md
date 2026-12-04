@@ -95,6 +95,8 @@ MCP 和 CLI 默认保留遮挡等异常命中证据，省略正常命中控件�
 
 定位同名控件时，`find --exact --context "12 月报表"` 可以同时匹配完整的控件名称和页面分组名称。MCP 参数为 `exact: true` 和 `context: "12 月报表"`。若仍有多个匹配项，读取分组和其他证据后再点击。
 
+信息流卡片有明确标题时，所属操作会带上卡片标题。找同名按钮时可以用该标题限定 `context`。卡片或标题在读取后发生替换时，点击会回传 `stale_ref`，需要重新定位。
+
 已知控件名称、类型和操作结果时，可以用 `click-match <窗口ID> "导出 CSV" --role button --context "12 月报表" --wait-for "已请求 12 月销售报表"`。MCP 使用 `browser_act`，传入 `type: "click"`、`match: {name, role, context?, frameId?}` 和 `waitFor`。浏览器用最新页面核对候选，只有唯一匹配、预期结果尚未出现并通过命中检查时才点击一次。遇到重名或页面证据不足，先读取页面再选择。已有元素引用时继续使用 `click`。
 
 改变表格里的业务状态时，可以在单步点击中使用 `waitFor: { recordId: "A-821", targetField: "活动状态", targetText: "已暂停" }`。`recordId` 和 `targetField` 取自页面查找的记录和列名。多个状态列并存时必须指定目标列。若已经是目标状态，直接回报且跳过点击。成功时 `outcome` 提供行、字段和状态证据。
@@ -103,6 +105,8 @@ MCP 和 CLI 默认保留遮挡等异常命中证据，省略正常命中控件�
 
 单步操作支持 `press <窗口ID> Enter --ref <元素引用>`、`press <窗口ID> Escape`、`select-option <窗口ID> <元素引用> <值或标签>` 和 `hover <窗口ID> <元素引用>`。按显示标签选原生下拉选项时用 `--label`。MCP 对应 `type: "press"`、`"selectOption"` 和 `"hover"`。打开详情或新标签页时，从 `openedDetail` 或 `openedWindowId` 读取实际结果。
 
+评论和发帖编辑器可能在打开后才出现。先等目标编辑框进入页面，再用 `fill` 填写并检查正文与提交按钮。获授权提交后，用实际出现的正文、帖子链接或同源响应中明确的结果核验发布。结果不明时先重新读取，避免重复提交。
+
 浏览器将网页原生折叠区的展开控件标为 `disclosuretriangle` 时，使用该角色和页面返回的控件名称。预期结果可指定展开后才出现的文字。
 
 复选框可以用 `set-checked <窗口ID> --name "只显示有库存" --checked true --receipt`。MCP 使用 `type: "setChecked"`、`match: {name, role: "checkbox", context?, frameId?}` 和布尔值 `checked`，省略 `ref` 和 `waitFor`。同名复选框可按快照中的同行文字填写 `context`。浏览器确认唯一控件和当前选中状态，必要时点击一次，并回传核验过的状态。控件已经处于目标状态时，回传 `changed: false`。
@@ -110,6 +114,8 @@ MCP 和 CLI 默认保留遮挡等异常命中证据，省略正常命中控件�
 为原生文件选择框选文件时，用 `browser_act` 的 `type: "upload"`，传当前的 `ref`、`revision` 和本机绝对路径数组 `files`。一次最多 10 个文件，总大小不超过 100 MiB。单选输入框可选一个文件。回执会核对文件名称和大小，提交表单是下一步操作。下载可以用 `waitFor: {download: "report.csv"}` 核验，完成回执含 `download.path` 和 `download.bytes`。
 
 Agent 操作触发原生 `alert`、`confirm` 或 `prompt` 时，软件会取消弹窗并回传 `native_dialog` 和弹窗文字。拿到回执后先重新读取页面。网页的未保存内容提示仍由关闭标签的保护流程处理。
+
+任务收尾时，`browser_finish_task` 会在 `skipped` 里返回未关闭标签及原因。`beforeunload` 表示网页收到离开操作后要求保留页面，`close_busy` 表示还有浏览器指令在执行，`close_timeout` 表示浏览器没有及时确认关闭。重试之前先刷新标签列表。
 
 只需确认结果时，可在单步动作或 `wait` 上使用 `--receipt`，MCP 参数为 `receiptOnly: true`。已验证结果返回页面网址、标题和当前版本。遇到未验证、遮挡或弹窗时，回复保留可用的页面证据。下一步还要判断页面内容时，使用默认回包。
 
@@ -142,7 +148,7 @@ node tools/taskmaster.cjs crawl-rows <窗口ID> <任务ID> --limit 20
 
 只操作网页的 MCP 客户端可在 `mcp` 参数后加 `--toolset interactive`。只跑内置采集用 `--toolset crawl`。需要浏览器交互和 MJS 后台任务时，用默认的完整工具集。
 
-页面已经通过 XHR 或 Fetch 收到数据时，`feed` 可以按当前页面同源路径收集原始 JSON。先启动观察，再让网站执行原有操作，之后分页读结果。其作用域和缓存随当前文档结束，观察期间只收指定路径下已完成的 JSON 响应。
+页面通过 XHR 或 Fetch 收到数据时，`feed` 可按当前页面同源路径收集返回 2xx 的 JSON。先启动观察，再让网站执行原有操作，之后分页读结果。其作用域和缓存随当前文档结束。用响应核验发帖或发评论时，还要检查返回的业务结果或内容 ID。
 
 ## 许可证
 

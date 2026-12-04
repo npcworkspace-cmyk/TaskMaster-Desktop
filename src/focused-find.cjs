@@ -45,7 +45,7 @@ async function measureFocusedCandidates(candidates, viewport, command) {
 }
 
 function focusSignature(current, candidates) {
-  const entries = candidates.map(({ entry }) => [entry.data.ref, entry.backendId, entry.document, entry.data]);
+  const entries = candidates.map(({ entry }) => [entry.data.ref, entry.backendId, entry.document, entry.data, entry.card]);
   const serialized = JSON.stringify([current.key, current.url, entries], (_key, value) => {
     if (!value || typeof value !== 'object' || Array.isArray(value)) return value;
     return Object.fromEntries(Object.keys(value).sort().map(key => [key, value[key]]));

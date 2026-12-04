@@ -66,7 +66,7 @@ const actionProperties = {
     { type: 'object', properties: { value: string }, required: ['value'], additionalProperties: false },
     { type: 'object', properties: { label: string }, required: ['label'], additionalProperties: false },
   ] },
-  text: string,
+  text: { type: 'string', description: 'With fill, replace the contents of one text field or editable composer. Fill only edits the field. Inspect the result before a separate form submission.' },
   url: string,
   revision: string,
   operationId: { type: 'string', description: 'Stable ID to reuse when checking or retrying this action' },
@@ -119,7 +119,7 @@ const tools = [
   }),
   tool('browser_close', 'close', 'Close one finished tab by ID. Active jobs, resumable checkpoints, verification, downloads and pages that ask to keep unsaved changes are protected.', { id }, ['id']),
   tool('browser_finish_task', 'finishTask',
-    'Before your final answer, finish this task and close its temporary tabs opened by this MCP connection. Pass the same taskId used on open. Omitting taskId closes only ungrouped tabs owned by this connection. Protected tabs are reported and stay open while in use.',
+    'Finish this task and close its temporary tabs opened by this MCP connection before replying. Pass the same taskId used on open. Omitting taskId closes only ungrouped tabs owned by this connection. Check skipped for protected tabs and for beforeunload, close_busy, or close_timeout.',
     { taskId }),
   tool('browser_service', 'service', 'Read whether the local service is ready and its window is visible.', {}, [], true),
   tool('browser_request_collection', 'requestCollection', 'Ask the user to switch this Profile to 批量采集. Returns after for browser_wait_collection and collectionEnabled if already enabled.', {
@@ -150,12 +150,12 @@ const tools = [
     id, selector: string, fields, frameId, revision: string, limit: integer(1, 200),
     offset: { ...integer(0, Number.MAX_SAFE_INTEGER), description: 'Zero-based row offset. Use next from the preceding result.' },
   }, ['id', 'selector', 'fields'], true),
-  tool('browser_feed', 'feed', 'Observe bounded JSON from page-initiated requests at a same-origin path.', {
+  tool('browser_feed', 'feed', 'Observe bounded 2xx JSON responses from page-initiated requests at a same-origin path. Check application-level success fields before using a response as evidence of a submission.', {
     id, mode: { enum: ['start', 'read', 'stop'] },
     prefix: { type: 'string', description: 'Required on start. Same-origin path such as /api/items.' },
     after: integer(0, Number.MAX_SAFE_INTEGER), limit: integer(1, 20), maxBytes: integer(512, 65536),
   }, ['id', 'mode'], true),
-  tool('browser_act', 'act', 'Execute one action on a window. setChecked requires match with role checkbox and checked; omit ref and waitFor. upload selects files on a native file input using ref, current revision and files. Include waitFor.download to obtain the saved path and bytes after a download completes.', {
+  tool('browser_act', 'act', 'Execute one action on a window. Fill edits one text field or rich-text composer. setChecked requires match with role checkbox and checked. Omit ref and waitFor. upload selects files on a native file input using ref, current revision and files. Include waitFor.download to obtain the saved path and bytes after a download completes.', {
     id, ...actionProperties, geometry, receiptOnly,
     type: { enum: [...actionProperties.type.enum, 'setChecked', 'upload'] },
     ref: { ...actionProperties.ref, description: 'Exact element ref from a recent snapshot. Required for upload. Omit for setChecked.' },

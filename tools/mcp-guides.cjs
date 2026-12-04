@@ -9,6 +9,7 @@ const realtime = [
   'For real-time control, use browser_find with the task or target and surrounding row, then browser_act once.',
   'Read the action receipt before deciding the next step. Use a new revision after navigation or a stale-ref error.',
   'A native JS dialog returns native_dialog with the message in blocker. Observe again before the next action.',
+  'For a comment or post, open the editor, wait for that editable control, fill it, then check the rendered text and the submit control. An authorized publish is a separate click. Confirm the new content and its permalink or explicit success result before retrying.',
   'For a native file input, use browser_act upload with its ref, current revision, and absolute local files. When a requested download completes, read download.path and download.bytes from the receipt.',
   'Use browser_capture for a small region when page semantics do not identify the target.',
   '1. Visible rows or fields in the current, possibly signed-in tab: browser_extract.',
@@ -32,7 +33,7 @@ const collection = [
 ];
 const finish = [
   'For human verification, request verification and wait for handoff. A resumedJobId means the job already resumed.',
-  'Finish closes temporary tabs owned by this MCP connection in that task. Existing user tabs and other tasks are outside its scope. The receipt reports tabs protected by active work or unsaved content.',
+  'Finish closes this connection’s temporary tabs for the task. For skipped tabs, beforeunload means the page asked to stay. close_busy means another operation is running. close_timeout means Chromium did not confirm closure in time. Refresh the tab list before retrying.',
   'Use browser_close with an exact ID for an individual finished tab. Idle time and a new chat do not finish a task.',
 ];
 

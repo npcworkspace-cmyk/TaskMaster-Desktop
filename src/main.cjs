@@ -537,42 +537,85 @@ function canClose(entry, keepTabs) {
   }
 }
 
+const TAB_CLOSE_TIMEOUT_MS = 4000;
+function tabCloseError(code) {
+  const message = {
+    beforeunload: '网页阻止了关闭。请检查是否有未保存的内容，再关闭标签。',
+    close_busy: '此窗口的操作尚未结束，请稍后重试关闭。',
+    close_timeout: '浏览器未在时限内确认关闭，请刷新窗口列表后重试。',
+  }[code];
+  return Object.assign(new Error(message), { code });
+}
+
 async function closeWindow(id, keepTabs = false) {
   const entry = entryFor(id);
   const nativeDialogs = entry.engine.nativeDialogs;
-  if (nativeDialogs?.current) {
-    canClose(entry, keepTabs);
-    await nativeDialogs.dismiss();
-  }
-  return withWindow(entry, async () => {
-    canClose(entry, keepTabs);
-    const page = entry.view.webContents;
-    if (!page || page.isDestroyed()) return { id, closed: true };
-    if (keepTabs) closedTabs.set(id, { ...storedWindow(entry), closed: true });
-    entry.closingTab = true;
-    await nativeDialogs?.dismiss();
-    const closed = await new Promise(resolve => {
-      const finish = value => {
-        clearTimeout(timer);
-        page.off('destroyed', destroyed);
-        page.off('will-prevent-unload', blocked);
-        resolve(value);
-      };
-      const destroyed = () => finish(true);
-      const blocked = () => finish(false);
-      const timer = setTimeout(blocked, 4000);
-      page.once('destroyed', destroyed);
-      page.once('will-prevent-unload', blocked);
-      page.close({ waitForBeforeUnload: true });
-    });
-    entry.closingTab = false;
-    if (!closed) {
-      closedTabs.delete(id);
-      saveWindows();
-      throw Error('网页请求保留未保存的内容，请处理后再关闭。');
+  const started = performance.now();
+  const deadline = started + TAB_CLOSE_TIMEOUT_MS;
+  let waitExpired = false;
+  let queueTimer;
+  try {
+    if (nativeDialogs?.current) {
+      canClose(entry, keepTabs);
+      await nativeDialogs.dismiss();
     }
-    return { id, closed: true };
-  });
+    const queueTimeout = new Promise((_, reject) => {
+      queueTimer = setTimeout(() => {
+        waitExpired = true;
+        reject(tabCloseError('close_busy'));
+      }, Math.max(0, deadline - performance.now()));
+    });
+    const closing = withWindow(entry, async () => {
+      clearTimeout(queueTimer);
+      if (waitExpired) return;
+      canClose(entry, keepTabs);
+      const page = entry.view.webContents;
+      if (!page || page.isDestroyed()) return { id, closed: true };
+      entry.closingTab = true;
+      let savedTab = false;
+      try {
+        await nativeDialogs?.dismiss();
+        if (page.isDestroyed()) return { id, closed: true };
+        const remaining = deadline - performance.now();
+        if (remaining <= 0) throw tabCloseError('close_timeout');
+        if (keepTabs) {
+          closedTabs.set(id, { ...storedWindow(entry), closed: true });
+          savedTab = true;
+        }
+        await new Promise((resolve, reject) => {
+          const finish = error => {
+            clearTimeout(timer);
+            page.off('destroyed', destroyed);
+            page.off('will-prevent-unload', blocked);
+            if (error) reject(error);
+            else resolve();
+          };
+          const destroyed = () => finish();
+          const blocked = () => finish(tabCloseError('beforeunload'));
+          const timer = setTimeout(() => finish(tabCloseError('close_timeout')), remaining);
+          page.once('destroyed', destroyed);
+          page.once('will-prevent-unload', blocked);
+          try { page.close({ waitForBeforeUnload: true }); }
+          catch (error) { finish(error); }
+        });
+        return { id, closed: true };
+      } catch (error) {
+        if (savedTab) {
+          closedTabs.delete(id);
+          saveWindows();
+        }
+        throw error;
+      } finally {
+        entry.closingTab = false;
+      }
+    });
+    return await Promise.race([closing, queueTimeout]);
+  } catch (error) {
+    logWindowEvent(entry, 'tab.close', error.code === 'beforeunload' ? 'blocked' : 'failed', {
+      code: error.code || 'close_failed', elapsedMs: Math.round(performance.now() - started)
+    });
+    throw error;
+  }
 }
 
 async function closeTabs(profileId) {
@@ -601,7 +644,7 @@ async function closeSelectedTabs(entries, mayClose, reclaim = false) {
         return null;
       } catch (error) {
         if (reclaim && entry.downloads) entry.reclaimAfterDownload = true;
-        return { id, reason: error.message };
+        return { id, reason: error.message, ...(error.code && { code: error.code }) };
       }
     }));
     if (!quitting && previous && revision === selectionRevision && !activeId && !windows.has(previous.id)) {

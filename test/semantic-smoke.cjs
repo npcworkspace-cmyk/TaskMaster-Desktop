@@ -28,6 +28,48 @@ function reportSection(label, id) {
 
 function handleRequest(request, response, server) {
   response.setHeader('content-type', 'text/html; charset=utf-8');
+  if (request.url === '/feed') {
+    response.end(`<!doctype html><title>Engineering discussions</title>${styles}
+      <div role="feed" aria-label="Engineering feed">
+        <article aria-label="Post"><header><a href="/author-one">Author one</a>
+          <h2 id="first-discussion"><a href="/first-discussion">Planning a reliable backup</a></h2></header>
+          <p>This full post body is irrelevant to the vote button.</p>
+          <article><h3>Nested recommendation</h3><button>See suggestion</button></article>
+          <feed-controls data-post="first"></feed-controls><p id="first-receipt" role="status">Not voted</p>
+        </article>
+        <article><header><a href="/author-two">Author two</a>
+          <h2 id="second-discussion"><a href="/second-discussion">REST API migration</a></h2></header>
+          <h3>Background notes</h3><feed-controls data-post="second"></feed-controls>
+          <p id="second-receipt" role="status">Not voted</p>
+        </article>
+        <article aria-labelledby="named-discussion"><p id="named-discussion">Named discussion</p><h3>Named article notes</h3>
+          <button>Upvote</button><button>Open user</button></article>
+      </div>
+      <ul><li><a href="/linked-discussion">Linked discussion</a><button>Upvote</button><button>Open user</button></li></ul>
+      <button id="outside-feed">Open user</button>
+      <script>
+        customElements.define('feed-controls', class extends HTMLElement {
+          connectedCallback() {
+            if (this.initialized) return;
+            this.initialized = true;
+            const root = this.attachShadow({ mode: 'closed' });
+            for (const label of ['Upvote', 'Open user']) {
+              const button = document.createElement('button');
+              button.textContent = label;
+              button.addEventListener('click', event => {
+                const receipt = document.getElementById(this.dataset.post + '-receipt');
+                receipt.dataset.clicks = String(Number(receipt.dataset.clicks || 0) + 1);
+                receipt.dataset.trust = event.isTrusted ? 'trusted' : 'synthetic';
+                const result = label === 'Upvote' ? 'Vote recorded for ' : 'User opened for ';
+                receipt.textContent = result + this.dataset.post + ' (' + receipt.dataset.clicks + ')';
+              });
+              root.append(button);
+            }
+          }
+        });
+      </script>`);
+    return;
+  }
   if (request.url === '/checklist') {
     response.end(`<!doctype html><title>Checklist</title>${styles}
       <ul>
@@ -245,9 +287,68 @@ async function acceptance() {
     } finally {
       browser.command = originalCommand;
     }
+
+    await page.loadURL(`${base}/feed`);
+    // Offscreen native input needs the new document's first composited frame.
+    await page.executeJavaScript('new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))');
+    snapshot = await browser.observe({ scope: 'all' });
+    const feedTitles = ['Planning a reliable backup', 'REST API migration', 'Named discussion', 'Linked discussion'];
+    const votes = snapshot.elements.filter(item => item.role === 'button' && item.name === 'Upvote');
+    assert.deepEqual(votes.map(item => item.context), feedTitles);
+    assert.ok(votes.every(item => !JSON.stringify(item).includes('full post body')));
+    const users = snapshot.elements.filter(item => item.role === 'button' && item.name === 'Open user');
+    assert.equal(users.length, 5);
+    assert.deepEqual(users.map(item => item.context).filter(Boolean), feedTitles);
+    assert.equal(snapshot.elements.find(item => item.name === 'See suggestion').context, 'Nested recommendation');
+    const voteQuery = { query: 'Upvote', role: 'button', exact: true, focused: true, limit: 1 };
+    const ambiguousVote = await browser.find(voteQuery);
+    assert.equal(ambiguousVote.matching, 4, JSON.stringify(ambiguousVote));
+    assert.equal(ambiguousVote.ambiguous, true, JSON.stringify(ambiguousVote));
+    const vote = await browser.find({ ...voteQuery, context: feedTitles[1] });
+    assert.equal(qualified(vote).ref, votes[1].ref);
+    assert.match(vote.revision, /^focus_/);
+    const voted = await browser.act({ type: 'click', ref: votes[1].ref, revision: vote.revision,
+      waitFor: { text: 'Vote recorded for second (1)', timeoutMs: 1000 } });
+    assert.equal(voted.verified, true, JSON.stringify(voted));
+    const readVotes = () => browser.extract({ selector: 'p[role="status"]', fields: receiptFields });
+    assert.deepEqual((await readVotes()).rows, [{ clicks: null, trust: null }, { clicks: '1', trust: 'trusted' }]);
+
+    const firstPost = await browser.find({ ...voteQuery, context: feedTitles[0] });
+    await page.executeJavaScript(`document.querySelector('#first-discussion a').textContent = 'A newly recycled first article';`);
+    const staleVote = await browser.act({ type: 'click', ref: qualified(firstPost).ref, revision: firstPost.revision,
+      waitFor: { text: 'Vote recorded for first', timeoutMs: 1000 } });
+    assert.equal(staleVote.code, 'stale_ref', JSON.stringify(staleVote));
+    const firstRecycled = await browser.find({ ...voteQuery, context: 'A newly recycled first article' });
+    await page.executeJavaScript(`(() => {
+      const old = document.querySelector('#first-discussion').closest('article');
+      const replacement = old.cloneNode(false);
+      replacement.append(...old.childNodes);
+      old.replaceWith(replacement);
+    })()`);
+    const sameTitle = await browser.find({ ...voteQuery, context: 'A newly recycled first article' });
+    assert.deepEqual(qualified(sameTitle), qualified(firstRecycled));
+    const movedVote = await browser.act({ type: 'click', ref: qualified(firstRecycled).ref, revision: firstRecycled.revision,
+      waitFor: { text: 'Vote recorded for first (1)', timeoutMs: 1000 } });
+    assert.equal(movedVote.code, 'stale_ref', JSON.stringify(movedVote));
+    browser.command = async (...args) => {
+      const result = await originalCommand(...args);
+      if (args[0] === 'DOM.scrollIntoViewIfNeeded') {
+        await page.executeJavaScript(`document.querySelector('#second-discussion a').textContent = 'A newly recycled second article';`);
+      }
+      return result;
+    };
+    try {
+      const recycledVote = await browser.act({ type: 'click', match: { name: 'Upvote', role: 'button', context: feedTitles[1] },
+        waitFor: { text: 'Vote recorded for second (2)', timeoutMs: 1000 } });
+      assert.equal(recycledVote.code, 'stale_ref', JSON.stringify(recycledVote));
+      assert.deepEqual((await readVotes()).rows, [{ clicks: null, trust: null }, { clicks: '1', trust: 'trusted' }]);
+    } finally {
+      browser.command = originalCommand;
+    }
     console.log(JSON.stringify({
       source: snapshot.source, ambiguousDespiteLimitOne: true, businessContextScoped: true, namedCrossSiteFrameScoped: true,
       checkboxSiblingLabelScoped: true, recycledCheckboxRejected: true,
+      feedCardTitles: true, focusedShadowCardVote: true, replacedCardRejected: true, recycledCardRejected: true,
       trustedClicks: { treasury: 1, settlement: 1, archiveDecoy: 0, hiddenDecoy: 0, auditDecoy: 0 },
       clickMs: { treasury: accepted.elapsedMs, settlement: validated.elapsedMs },
       repeatedFind: { approvalStats, ambiguousApprovalStats, frameStats, ambiguousFrameStats },

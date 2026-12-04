@@ -34,7 +34,7 @@ const logActions = {
   startup: '启动应用', shutdown: '退出应用', error: '系统异常', activity_log_overflow: '日志容量提示',
   'act.click': '点击网页', 'act.fill': '填写表单', 'act.press': '按键', 'act.selectOption': '选择选项',
   'act.setChecked': '设置勾选状态', 'act.upload': '上传文件', 'act.scroll': '滚动页面',
-  'tab.opened': '打开标签页', 'tab.closed': '关闭标签页', 'tab.load': '加载页面',
+  'tab.opened': '打开标签页', 'tab.close': '关闭标签页', 'tab.closed': '关闭标签页', 'tab.load': '加载页面',
   'tab.navigate': '访问页面', 'tab.navigateInPage': '切换页面内地址', 'tab.rendererStopped': '网页进程异常退出',
   'input.click': '手动点击', 'input.key': '手动按键', 'input.scroll': '手动滚动',
   'dialog.alert': '网页提示弹窗', 'dialog.confirm': '网页确认弹窗', 'dialog.prompt': '网页输入弹窗',

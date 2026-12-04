@@ -34,10 +34,79 @@ document.querySelector('#lookup').onsubmit = event => {
 };
 </script>`;
 
+const draftFixture = `<!doctype html><meta charset="UTF-8"><title>草稿验收</title>
+<style>[contenteditable]{min-height:40px;white-space:pre-wrap}</style>
+<div id="managed" contenteditable="true" role="textbox" aria-multiline="true" aria-label="富文本草稿"></div>
+<div id="plain" contenteditable="true" role="textbox" aria-multiline="true" aria-label="原生草稿">Existing text</div>
+<script>
+const managed = document.querySelector('#managed');
+window.editorDraft = 'Existing draft';
+window.editorTrusted = true;
+window.enterCount = 0;
+document.addEventListener('keydown', event => { if (event.key === 'Enter') ++window.enterCount; });
+function paintDraft() {
+  const paragraph = document.createElement('p');
+  if (window.editorDraft) paragraph.textContent = window.editorDraft;
+  else paragraph.append(document.createElement('br'));
+  managed.replaceChildren(paragraph);
+}
+paintDraft();
+managed.addEventListener('beforeinput', event => {
+  if (event.inputType !== 'insertText') return;
+  event.preventDefault();
+  window.editorTrusted &&= event.isTrusted;
+  if (event.data === 'Blocked input') return;
+  window.editorDraft = event.data;
+  paintDraft();
+});
+managed.addEventListener('keydown', event => {
+  if (event.key !== 'Delete') return;
+  event.preventDefault();
+  window.editorTrusted &&= event.isTrusted;
+  window.editorDraft = '';
+  paintDraft();
+});
+</script>`;
+
+async function checkDrafts(dispatch, windows, url) {
+  const opened = await dispatch('open', { url: url + '/draft', newProfile: '草稿输入验收' });
+  assert.equal(opened.offscreen, true);
+  const { id } = opened;
+  try {
+    const page = windows.get(id).view.webContents;
+    const fill = async (query, text) => {
+      const read = await dispatch('find', { id, query, exact: true, role: 'textbox' });
+      assert.ok(read.elements[0], JSON.stringify(read));
+      return dispatch('act', { id, type: 'fill', ref: read.elements[0].ref, revision: read.revision, text, receiptOnly: true });
+    };
+    const draft = '第一行\n\n第二行 🍦\n';
+    const replaced = await fill('富文本草稿', draft);
+    assert.equal(replaced.verified, true, JSON.stringify(replaced));
+    assert.equal(await page.executeJavaScript('window.editorDraft'), draft);
+    const refused = await fill('富文本草稿', 'Blocked input');
+    assert.equal(refused.verified, false, JSON.stringify(refused));
+    assert.equal(await page.executeJavaScript('window.editorDraft'), draft);
+    const cleared = await fill('富文本草稿', '');
+    assert.equal(cleared.verified, true, JSON.stringify(cleared));
+    assert.equal(await page.executeJavaScript('window.editorDraft'), '');
+    const raw = await fill('原生草稿', draft);
+    assert.equal(raw.verified, true, JSON.stringify(raw));
+    assert.deepEqual(await page.executeJavaScript(`(() => {
+      const selection = window.getSelection();
+      selection.selectAllChildren(document.querySelector('#plain'));
+      return { text: selection.toString(), trusted: window.editorTrusted, enterCount: window.enterCount };
+    })()`), { text: draft, trusted: true, enterCount: 0 });
+    return { managedReplacement: true, rejectedEdit: true, cleared: true, retainedNewlines: true };
+  } finally {
+    await dispatch('close', { id });
+  }
+}
+
 async function checkFirstPass({ dispatch, windows }) {
   const server = createServer((request, response) => {
      response.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
-    response.end(request.url === '/receipt' ? '<meta charset="utf-8"><title>活动凭证</title><h1>春季活动 A-821 凭证</h1>' : fixture);
+    if (request.url === '/draft') response.end(draftFixture);
+    else response.end(request.url === '/receipt' ? '<meta charset="utf-8"><title>活动凭证</title><h1>春季活动 A-821 凭证</h1>' : fixture);
   });
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
@@ -122,10 +191,11 @@ async function checkFirstPass({ dispatch, windows }) {
     assert.equal(dialog.blocker?.kind, 'dialog');
     const escaped = await withWindow('act', { type: 'press', key: 'Escape' });
     assert.equal(escaped.dialogClosed?.name, '操作说明', JSON.stringify(escaped));
+    const drafts = await checkDrafts(dispatch, windows, url);
     return { rankedCorrect: true, falseSuccessRejected: true, wrongIdRejected: true, actualClicks: ['A-821'],
       hiddenFrameScoped: true, fullLayouts, firstReadMs: readMs, scopedRoundTripMs: paused.elapsedMs,
       scopedAxReads: axReads, openedDetail: true, openedWindow: true, followedWindowTurns: 2,
-      enter: true, escape: true, nativeSelect: true, hover: true };
+      enter: true, escape: true, nativeSelect: true, hover: true, drafts };
   } finally {
     server.closeAllConnections();
     server.close();
