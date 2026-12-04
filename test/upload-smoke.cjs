@@ -8,7 +8,10 @@ const path = require('node:path');
 const { app, BrowserWindow } = require('electron');
 const { BrowserEngine } = require('../src/browser.cjs');
 
-if (!process.env.TASKMASTER_DATA_DIR) throw Error('Set an isolated TASKMASTER_DATA_DIR for this test.');
+if (!process.env.TASKMASTER_DATA_DIR) {
+  console.error('Set TASKMASTER_DATA_DIR to an isolated test directory before running the upload smoke test.');
+  process.exit(2);
+}
 app.setPath('userData', process.env.TASKMASTER_DATA_DIR);
 app.commandLine.appendSwitch('site-per-process');
 app.commandLine.appendSwitch('no-proxy-server');

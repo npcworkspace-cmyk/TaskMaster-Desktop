@@ -15,6 +15,11 @@ function pageOrigin(value) {
   return url && ['http:', 'https:'].includes(url.protocol) ? url.origin : undefined;
 }
 
+function errorLocation(error) {
+  return typeof error?.stack === 'string' ?
+    error.stack.match(/[/\\](?:src|tools)[/\\]([a-z\d-]+\.cjs:\d+:\d+)\)?\s*$/im)?.[1] : undefined;
+}
+
 function actionName(action, args) {
   const name = identifier(action) || 'unknown';
   const subtype = name === 'act' && actionTypes.has(args.type) ? args.type :
@@ -67,13 +72,11 @@ async function trackOperation(log, { source, action, args, client, windowDetails
       elapsedMs: Math.round(performance.now() - started), code: identifier(result?.code), detail: operationDetail(args, result) });
     return result;
   } catch (error) {
-    const location = typeof error?.stack === 'string' &&
-      error.stack.match(/[/\\](?:src|tools)[/\\]([a-z\d-]+\.cjs:\d+:\d+)\)?\s*$/im)?.[1];
     log.record({ ...before, ...fields, origin: fields.origin || before.origin, phase: 'finished', status: 'failed',
       elapsedMs: Math.round(performance.now() - started), code: identifier(error?.code) || 'operation_failed',
-      detail: [operationDetail(args), location].filter(Boolean).join(' · ') });
+      detail: [operationDetail(args), errorLocation(error)].filter(Boolean).join(' · ') });
     throw error;
   }
 }
 
-module.exports = { actionName, identifier, operationDetail, pageOrigin, trackOperation };
+module.exports = { actionName, errorLocation, identifier, operationDetail, pageOrigin, trackOperation };

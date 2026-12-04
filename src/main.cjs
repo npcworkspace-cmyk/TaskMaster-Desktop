@@ -21,7 +21,7 @@ const { openBrowserLibrary } = require('./browser-library.cjs');
 const { removeManagedFile } = require('./managed-cleanup.cjs');
 const { NativeDialogs } = require('./native-dialogs.cjs');
 const { createActivityLog } = require('./activity-log.cjs');
-const { actionName, identifier, pageOrigin, operationDetail, trackOperation } = require('./operation-diagnostics.cjs');
+const { actionName, errorLocation, identifier, pageOrigin, operationDetail, trackOperation } = require('./operation-diagnostics.cjs');
 
 app.setName('TaskMaster Desktop');
 const isSmoke = process.argv.includes('--smoke') && !!process.env.TASKMASTER_DATA_DIR;
@@ -165,11 +165,11 @@ function markRealtimeActivity(entry) {
 function updateView() {
   if (!host || host.isDestroyed()) return;
   const entry = activeId && windows.get(activeId);
-  if (!entry || !layout || layout.width < 1 || layout.height < 1 || shellObscured || !host.isVisible() || host.isMinimized()) {
-    if (entry) {
-      stopScreen(entry);
-      parkView(entry);
-    }
+  const page = entry?.view.webContents;
+  if (!page || page.isDestroyed()) return;
+  if (!layout || layout.width < 1 || layout.height < 1 || shellObscured || !host.isVisible() || host.isMinimized()) {
+    stopScreen(entry);
+    parkView(entry);
     return;
   }
   const { width, height } = host.getContentBounds();
@@ -188,7 +188,7 @@ function updateView() {
       entry.quietHost.setContentSize(width, height);
       entry.view.setBounds({ x: 0, y: 0, width, height });
     }
-    entry.view.webContents.invalidate();
+    page.invalidate();
     return;
   }
   if (entry.surfaceLeases) return;
@@ -208,7 +208,8 @@ function stopScreen(entry) {
   release?.(false);
 }
 function parkView(entry) {
-  if (entry.parked) return;
+  const page = entry.view.webContents;
+  if (entry.parked || !page || page.isDestroyed()) return;
   entry.parked = true;
   entry.engine.presented = false;
   entry.view.setVisible(false);
@@ -226,7 +227,8 @@ function disposeQuietHost(entry) {
 }
 
 function useParkedSurface(entry) {
-  if (!entry.parked || !host || host.isDestroyed()) return null;
+  const page = entry.view.webContents;
+  if (!page || page.isDestroyed() || !entry.parked || !host || host.isDestroyed()) return null;
   if (!entry.offscreen && (!host.isVisible() || host.isMinimized())) return null;
   if (!entry.surfaceLeases) {
     if (entry.offscreen) {
@@ -245,9 +247,13 @@ function useParkedSurface(entry) {
     entry.view.setVisible(true);
   }
   entry.surfaceLeases = (entry.surfaceLeases || 0) + 1;
+  let released = false;
   return (update = true) => {
+    if (released) return;
+    released = true;
     entry.surfaceLeases -= 1;
-    if (entry.surfaceLeases || entry.view.webContents.isDestroyed()) return;
+    // Electron clears view.webContents before emitting destroyed on the page.
+    if (entry.surfaceLeases || page.isDestroyed() || host.isDestroyed()) return;
     entry.view.setVisible(false);
     if (entry.quietLease) {
       entry.quietLease = false;
@@ -280,7 +286,7 @@ async function refreshPreview(entry) {
   if (quitting || !entry || windows.get(entry.id) !== entry || !host || host.isDestroyed() ||
       !host.isVisible() || host.isMinimized() || entry.previewing || entry.url === 'about:blank') return;
   const page = entry.view.webContents;
-  if (page.isDestroyed()) return;
+  if (!page || page.isDestroyed()) return;
   if (previewsPaused || backgroundOwns(entry.id)) return;
   const generation = previewGeneration;
   entry.previewing = true;
@@ -387,6 +393,10 @@ function mountWindow({ id = randomUUID(), title = '新标签页', profileId, off
     },
   });
   logWindowEvent(entry, 'tab.opened');
+  page.on('render-process-gone', (_event, details) => {
+    logWindowEvent(entry, 'tab.rendererStopped', 'failed', { code: identifier(details.reason),
+      detail: 'exitCode=' + details.exitCode });
+  });
   const partitionSession = page.session;
   if (entry.offscreen) {
     page.setFrameRate(24);
@@ -537,7 +547,7 @@ async function closeWindow(id, keepTabs = false) {
   return withWindow(entry, async () => {
     canClose(entry, keepTabs);
     const page = entry.view.webContents;
-    if (page.isDestroyed()) return { id, closed: true };
+    if (!page || page.isDestroyed()) return { id, closed: true };
     if (keepTabs) closedTabs.set(id, { ...storedWindow(entry), closed: true });
     entry.closingTab = true;
     await nativeDialogs?.dismiss();
@@ -1173,6 +1183,10 @@ function startTray() {
 
 async function start() {
   activityLog = createActivityLog(dataPath('activity-logs'));
+  process.on('uncaughtExceptionMonitor', error => {
+    activityLog.record({ source: 'system', action: 'uncaughtException', phase: 'event', status: 'failed',
+      code: identifier(error?.code) || identifier(error?.name) || 'uncaught_exception', detail: errorLocation(error) });
+  });
   activityLog.record({ source: 'system', action: 'startup', phase: 'started', status: 'started', detail: 'version=' + app.getVersion() });
   await mkdir(app.getPath('userData'), { recursive: true });
   if (isSmoke) {
@@ -1268,7 +1282,8 @@ app.on('before-quit', event => {
     crawlBrowser?.close();
     demo?.close();
     for (const entry of windows.values()) {
-      if (!entry.view.webContents.isDestroyed()) entry.view.webContents.close();
+      const page = entry.view.webContents;
+      if (page && !page.isDestroyed()) page.close();
       disposeQuietHost(entry);
     }
     if (activityLog) {

@@ -59,7 +59,8 @@ async function verifyReleaseChecks(executable) {
   try {
     const { stdout } = await run(executable, ['--smoke'], { env, windowsHide: true, timeout: 60000 });
     const result = JSON.parse(stdout.trim().split('\n').at(-1));
-    assert.ok(result.nativeDialogs && result.operationLog?.privateDataOmitted && result.operationLog?.persisted);
+    assert.ok(result.nativeDialogs && result.visibleOffscreenClose?.previewReleased &&
+      result.operationLog?.privateDataOmitted && result.operationLog?.persisted);
     console.log(JSON.stringify(result));
   } catch (error) {
     if (error.stderr) console.error(error.stderr);

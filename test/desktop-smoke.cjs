@@ -141,6 +141,32 @@ async function checkBulkClose({ execute, shellRequest, windows, dispatch, create
   assert.equal(reopened.id, savedTab.id, 'global close preserves a Profile already closed with a saved session');
   return { profileCard: true, expandedProfile: true, allProfiles: true, protectedTab: true, savedSession: true };
 }
+async function checkVisibleOffscreenClose({ gateway, windows, shellRequest, demoBase }) {
+  const client = makeClient(gateway.endpointFile);
+  const failures = [];
+  const onException = error => failures.push(error);
+  process.on('uncaughtException', onException);
+  try {
+    const tab = await client.send('open', { url: demoBase });
+    const entry = windows.get(tab.id);
+    assert.equal(tab.offscreen, true);
+    await shellRequest('select', { id: tab.id });
+    await shellRequest('layout', { id: tab.id, x: 10, y: 100, width: 600, height: 400 });
+    const quietHost = await until(() => entry.screenLease && entry.quietHost, 'agent tab is displayed before closing');
+    assert.equal((await client.send('close', { id: tab.id })).closed, true);
+    assert.equal(failures.length, 0, failures.map(error => error.stack).join('\n'));
+    assert.equal(windows.has(tab.id), false);
+    assert.equal(entry.screenLease, undefined);
+    assert.equal(entry.surfaceLeases, 0);
+    assert.equal(quietHost.isDestroyed(), true);
+    assert.ok((await client.send('list', {})).some(item => item.id !== tab.id));
+    return { closed: true, previewReleased: true, mainProcessErrors: 0 };
+  } finally {
+    process.removeListener('uncaughtException', onException);
+    client.close();
+  }
+}
+
 async function checkOperationLogs({ execute, gateway, windows, shellRequest }) {
   const fixture = createServer((_request, response) => {
     response.setHeader('Content-Type', 'text/html; charset=utf-8');
@@ -720,10 +746,15 @@ async function smoke({ host, windows, dispatch, createWindow, shellRequest, demo
   const execute = expression => host.webContents.executeJavaScript(expression).catch(cause => {
     throw Error('Desktop expression failed: ' + expression.slice(0, 150), { cause });
   });
+  if (process.env.TASKMASTER_SMOKE_PREVIEW_CLOSE_ONLY === '1') {
+    console.log(JSON.stringify(await checkVisibleOffscreenClose({ gateway, windows, shellRequest, demoBase })));
+    return;
+  }
   if (process.env.TASKMASTER_SMOKE_RELEASE_CHECKS === '1') {
     const nativeDialogs = await checkNativeDialogs({ gateway, windows, shellRequest, createWindow });
+    const visibleOffscreenClose = await checkVisibleOffscreenClose({ gateway, windows, shellRequest, demoBase });
     const operationLog = await checkOperationLogs({ execute, gateway, windows, shellRequest });
-    console.log(JSON.stringify({ nativeDialogs, operationLog }));
+    console.log(JSON.stringify({ nativeDialogs, visibleOffscreenClose, operationLog }));
     return;
   }
   if (process.env.TASKMASTER_SMOKE_LOGS_ONLY === '1') {
@@ -1140,6 +1171,7 @@ async function smoke({ host, windows, dispatch, createWindow, shellRequest, demo
   const bulkClose = await checkBulkClose({ execute, shellRequest, windows, dispatch, createWindow, demoBase });
   const taskReclamation = await checkTaskReclamation({ execute, shellRequest, windows, createWindow, demoBase, gateway, project });
   const nativeDialogs = await checkNativeDialogs({ gateway, windows, shellRequest, createWindow });
+  const visibleOffscreenClose = await checkVisibleOffscreenClose({ gateway, windows, shellRequest, demoBase });
   const operationLog = await checkOperationLogs({ execute, gateway, windows, shellRequest });
   console.log(JSON.stringify({
     chromium: process.versions.chrome, desktopWindows: 2, sameLabelControls: candidates.length,
@@ -1147,7 +1179,7 @@ async function smoke({ host, windows, dispatch, createWindow, shellRequest, demo
     backgroundScope: 'manual-per-profile', jobStatus: completed.status, quietTrustedClick: true, directPageInput: true,
     scriptVersions: true, handoffNotification: true, automaticCheckpointResume: true, agentMonitoring: true,
     profileWorkspaces: true, addressNavigation, mcpHomepage: true, realtimeOutcomes, firstPass, library, linkNavigation, cleanup,
-    bulkClose, taskReclamation, nativeDialogs, operationLog,
+    bulkClose, taskReclamation, nativeDialogs, visibleOffscreenClose, operationLog,
     snapshotBackend: original.source, rawAxBytes: original.metrics.rawAxBytes,
     compactSnapshotBytes: original.metrics.payloadBytes,
     unchangedSnapshotBytes: Buffer.byteLength(JSON.stringify(unchanged)), compactSnapshotMs: original.elapsedMs,
