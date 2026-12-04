@@ -1418,6 +1418,8 @@ async function smoke({ host, windows, dispatch, createWindow, shellRequest, demo
     return;
   }
   if (process.env.TASKMASTER_SMOKE_RELEASE_CHECKS === '1') {
+    // Measure concurrent opening before the other fixtures create profiles and consume tab capacity.
+    const concurrency = await checkConcurrency({ gateway, windows });
     const nativeDialogs = await checkNativeDialogs({ gateway, windows, shellRequest, createWindow });
     const visibleOffscreenClose = await checkVisibleOffscreenClose({ gateway, windows, shellRequest, demoBase });
     const operationLog = await checkOperationLogs({ execute, gateway, windows, shellRequest });
@@ -1430,7 +1432,6 @@ async function smoke({ host, windows, dispatch, createWindow, shellRequest, demo
     const onePassword = await checkOnePasswordHandoff({ host, windows, createWindow, shellRequest, execute, gateway });
     const library = await checkBrowserLibrary({ shellRequest, createWindow, windows, demoBase, host, execute });
     const settingsNavigation = await checkSettingsNavigation({ host, windows, createWindow, shellRequest, execute, demoBase });
-    const concurrency = await checkConcurrency({ gateway, windows });
     const formBatch = await checkFormBatch({ gateway, windows });
     console.log(JSON.stringify({ nativeDialogs, visibleOffscreenClose, operationLog, diagnostics, closeOutcomes,
       drafts, gestures, focusInput, actionPopups, onePassword, library, settingsNavigation, concurrency, formBatch }));

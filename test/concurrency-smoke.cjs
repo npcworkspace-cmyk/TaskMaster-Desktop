@@ -85,6 +85,9 @@ async function checkConcurrency({ gateway, windows }) {
     try {
       await Promise.race([
         allArrived.promise,
+        opens.then(() => {
+          if (arrival.size !== wave) throw Error(`All opens completed but only ${arrival.size} reached the fixture.`);
+        }),
         delay(8000, undefined, { signal: timer.signal, ref: false }).then(() => {
           throw Error(`Expected all ${wave} opens before releasing any response; arrived ${arrival.size}.`);
         }),
