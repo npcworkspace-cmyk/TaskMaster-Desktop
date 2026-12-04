@@ -8,11 +8,15 @@ const start = [
 const realtime = [
   'For real-time control, use browser_find with the task or target and surrounding row, then browser_act once.',
   'Read the action receipt before deciding the next step. Use a new revision after navigation or a stale-ref error.',
+  'When an action opens a tab, continue from openedWindow.id and inspect its landing page. Use waitFor.openedWindow:true for a delayed popup. Keep the same taskId when working from an existing user tab.',
+  'On failure, browser_diagnostic can read recent action summaries using diagnostic.id. To allow a small local screenshot on an eligible non-sensitive page, add diagnostics:true to the action and request the image when reading the diagnostic.',
   'A native JS dialog returns native_dialog with the message in blocker. Observe again before the next action.',
   'For a comment or post, open the editor, wait for that editable control, fill it, then check the rendered text and the submit control. An authorized publish is a separate click. Confirm the new content and its permalink or explicit success result before retrying.',
   'For a native file input, use browser_act upload with its ref, current revision, and absolute local files. When a requested download completes, read download.path and download.bytes from the receipt.',
   'When observation marks a label or drop zone fileChooser:true, use uploadChooser with a current ref, revision and absolute files. Keep form submission as a separate action.',
   'When semantics do not identify a target, use browser_capture. For clickAt, hoverAt or drag, pass its captureId and pixel coordinates relative to that JPEG. Drag uses a start point and a to point. Use waitFor to verify a visible result.',
+  'With the focusId from clickAt, dblclick, or observe with focus:true, use type to insert text at the caret. pasteImage sends one explicit local image to that editor’s paste handler. Use waitFor to verify it appears.',
+  'Use wheelAt with captureId, point and a nonzero deltaY or deltaX to scroll at the image point. For a virtual surface with no DOM scroll offsets, use waitFor to verify the content change.',
   '1. Visible rows or fields in the current, possibly signed-in tab: browser_extract.',
   '   Continue with offset equal to next, keeping the selector, fields, frame and page unchanged.',
 ];
@@ -26,6 +30,7 @@ const scripted = [
   '4. Custom multi-step offline work: browser_submit_job, only when extract, feed and crawl cannot do the job.',
   '   Read taskmaster://docs/job-contract and check browser_script_versions before creating a script.',
   '   Wait with browser_wait_job and read the returned JSON with browser_job_result.',
+  '   A failed job can return diagnostic.id for its recent steps. For a script’s optional failure image, set diagnostics:true on browser_submit_job and request the image separately.',
 ];
 const collection = [
   'Before a background job, request 批量采集 on the chosen Profile with browser_request_collection.',
@@ -53,8 +58,12 @@ const contract = [
   'Use only when the task needs custom offline browser steps. Use extract, feed or crawl for ordinary collection.',
   'First select 批量采集 in the window’s Profile. Submit the absolute local path to a regular UTF-8 .mjs file, up to 256 KiB.',
   'The module must have a named run export. Prefer export async function run(api). Avoid imports and module-level work.',
-  'The argument contains observe(options), act(action), checkpoint(value), progress(value), and recovered.',
+  'The argument contains observe(options), act(action), extract(options), wait(options), feed(options), checkpoint(value), progress(value), and recovered.',
   'observe returns the window snapshot. act accepts one browser action, such as {type:"click",ref,revision}.',
+  'Use extract({selector,fields,limit,offset}) to read repeated DOM rows, including signed-in pages in the original Profile. Its options and rows/count/next match browser_extract.',
+  'Use wait({condition:{selector:"#table",state:"visible"},timeoutMs:5000}) before reading delayed content. Check verified before continuing.',
+  'For JSON already requested by the current page, feed({mode:"start",prefix:"/api/rows"}) starts a bounded same-origin stream. Trigger the page action, then use feed({mode:"read",after,limit:5,maxBytes:8192}) and continue from next. The returned start.next is the first after value.',
+  'An MJS feed starts on the job’s current page, does not issue requests, excludes authentication paths and hides secret fields. Use feed({mode:"stop"}) to release it. The job also releases it on exit.',
   'Await every action and use returned evidence. Keep URLs and actions within the task scope.',
   'recovered is null for a new job and contains the latest JSON checkpoint when resuming.',
   'Save the next cursor and enough state to skip work already completed. Await checkpoint before proceeding.',

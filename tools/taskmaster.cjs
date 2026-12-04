@@ -14,15 +14,16 @@ const { createEndpointResolver, desktopLauncher } = require('../src/client-wake.
 const { MAX_IMAGE_BYTES, MAX_IMAGE_SIDE } = require('../src/visual.cjs');
 const { MAX_UPLOAD_FILES, MAX_UPLOAD_PATH, validUploadPaths } = require('../src/file-upload.cjs');
 const { alternatePointerTypes, coordinateTypes, pressKeys } = require('../src/realtime-input.cjs');
+const { currentFocusActions, MAX_FOCUS_TEXT } = require('../src/focus-input.cjs');
 const { mcpGuides } = require('./mcp-guides.cjs');
 const { version } = require('../package.json');
 
 const PROTOCOLS = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05'];
 const MAX_BATCH_STEPS = 1;
 const TASK_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,79}$/;
-const coordinateCommands = { 'click-at': 'clickAt', 'hover-at': 'hoverAt', drag: 'drag' };
+const coordinateCommands = { 'click-at': 'clickAt', 'hover-at': 'hoverAt', drag: 'drag', 'wheel-at': 'wheelAt' };
 const RECEIPT_COMMANDS = new Set(['wait', 'click', 'click-match', 'set-checked', 'upload', 'upload-chooser', 'fill', 'press',
-  'hover', 'dblclick', 'right-click', ...Object.keys(coordinateCommands), 'select-option', 'navigate', 'back', 'reload', 'scroll']);
+  'hover', 'dblclick', 'right-click', ...Object.keys(coordinateCommands), 'type', 'paste-image', 'select-option', 'navigate', 'back', 'reload', 'scroll']);
 const GEOMETRY_COMMANDS = new Set([...RECEIPT_COMMANDS, 'observe', 'find', 'batch']);
 const string = { type: 'string' };
 const number = { type: 'number' };
@@ -34,6 +35,7 @@ const frameId = { type: 'string', minLength: 1, description: 'Frame ID from obse
 const groupName = { type: 'string', minLength: 1, maxLength: 200, description: 'Match a normalized group or parent name exactly' };
 const geometry = { type: 'boolean', description: 'Include routine snapshot coordinates where available' };
 const receiptOnly = { type: 'boolean', description: 'When only confirmation is needed, return page identity without a verified snapshot. Blockers and failures keep their evidence.' };
+const diagnostics = { type: 'boolean', description: 'Allow an optional local failure image for an eligible ordinary page. A failure always returns compact diagnostic metadata. Images are only returned on an explicit browser_diagnostic request.' };
 const integer = (minimum, maximum) => ({ type: 'integer', minimum, maximum });
 const download = {
   description: 'Wait for this filename or any download. A completed download returns its absolute saved path and byte count.',
@@ -71,20 +73,20 @@ const actionProperties = {
     { type: 'object', properties: { value: string }, required: ['value'], additionalProperties: false },
     { type: 'object', properties: { label: string }, required: ['label'], additionalProperties: false },
   ] },
-  text: { type: 'string', description: 'With fill, replace the contents of one text field or editable composer. Fill only edits the field. Inspect the result before a separate form submission.' },
+  text: { type: 'string', maxLength: MAX_FOCUS_TEXT, description: 'fill replaces field content. type inserts at the current selection or caret.' },
   url: string,
   revision: string,
   operationId: { type: 'string', description: 'Stable ID to reuse when checking or retrying this action' },
   scope: string,
   direction: { enum: ['up', 'down', 'left', 'right'] },
   amount: { type: 'number' },
-  waitFor: { description: 'Expected outcome. For a business row use targetText on its visible state cell. Use URL, selector or download for other outcomes.', anyOf: [
+  waitFor: { description: 'Expected outcome. For a business row use targetText on its visible state cell. Use openedWindow to wait for an asynchronously opened tab.', anyOf: [
     string, { type: 'object', properties: { text: string, url: string,
       selector: string, state: { enum: ['visible', 'hidden', 'attached', 'detached'] }, frameId,
       targetText: { type: 'string', minLength: 1, description: 'Exact resulting field value in the target row.' },
       targetField: { type: 'string', minLength: 1, maxLength: 100, description: 'Exact column name from the row.' },
       recordId: { type: 'string', minLength: 1, maxLength: 120, description: 'Exact record ID for targetText when available.' },
-      download, timeoutMs: number },
+      download, openedWindow: { const: true }, timeoutMs: number },
       additionalProperties: false },
   ] },
 };
@@ -135,6 +137,7 @@ const tools = [
   }, ['id'], true),
   tool('browser_observe', 'observe', 'Read page semantics and visible dialogs. Supply the last revision to get changes.', {
     id, since: string, scope: string, frameId, limit: integer(1, 200), geometry,
+    focus: { type: 'boolean', description: 'Also check the active editor and return focus.focusId for type or pasteImage.' },
   }, ['id'], true),
   tool('browser_find', 'find', 'Find controls or text by name and context.', {
     id, query: string, role: string, scope: string, frameId, limit: integer(1, 120), geometry,
@@ -151,6 +154,10 @@ const tools = [
     maxHeight: integer(16, MAX_IMAGE_SIDE), maxBytes: integer(4096, MAX_IMAGE_BYTES),
     frameId: { ...frameId, description: 'Top frame ID only. Use a top-page rect for cross-process frames.' },
   }, ['id', 'revision'], true),
+  tool('browser_diagnostic', 'diagnostic', 'Read a local failure diagnostic by the ID returned in diagnostic.id. Returns up to five action summaries with no typed values. Records expire after 15 minutes or on app exit. Request image only when needed. Sensitive or unavailable views omit the image.', {
+    id: { ...string, description: 'Opaque ID from a failed action or background job.' },
+    image: { type: 'boolean', description: 'Include the local JPEG if one was retained.' },
+  }, ['id'], true),
   tool('browser_extract', 'extract', 'Read typed CSS-selected rows in the current tab. Returns rows, total count, and next. Pass next as offset with the same selector, fields, frame and revision until next is null.', {
     id, selector: string, fields, frameId, revision: string, limit: integer(1, 200),
     offset: { ...integer(0, Number.MAX_SAFE_INTEGER), description: 'Zero-based row offset. Use next from the preceding result.' },
@@ -161,11 +168,17 @@ const tools = [
     after: integer(0, Number.MAX_SAFE_INTEGER), limit: integer(1, 20), maxBytes: integer(512, 65536),
   }, ['id', 'mode'], true),
   tool('browser_act', 'act', 'Execute one action on a window. Use captureId and image-pixel points for clickAt, hoverAt and drag. dblclick and rightClick accept a ref or visual points. setChecked requires match with role checkbox and checked. Omit ref and waitFor. upload selects files on a native input. uploadChooser explicitly activates a chooser control. Include waitFor.download for the saved path and bytes.', {
-    id, ...actionProperties, geometry, receiptOnly,
-    type: { enum: [...actionProperties.type.enum, ...coordinateTypes, 'setChecked', 'upload', 'uploadChooser'] },
+    id, ...actionProperties, geometry, receiptOnly, diagnostics,
+    taskId: { ...taskId, description: 'Task for any new tab opened by this action. Include it when using a tab that the user already opened. The original tab stays in its current task or remains unassigned.' },
+    type: { enum: [...actionProperties.type.enum, ...coordinateTypes, ...currentFocusActions, 'setChecked', 'upload', 'uploadChooser'] },
     captureId: { type: 'string', description: 'ID from browser_capture for this same window and current viewport.' },
     point: { ...imagePoint, description: 'Start point in the returned JPEG in pixels, measured from its top-left.' },
     to: { ...imagePoint, description: 'Required for drag. Destination point in the same JPEG.' },
+    deltaX: { type: 'number', minimum: -4000, maximum: 4000, description: 'Horizontal wheelAt distance in CSS pixels.' },
+    deltaY: { type: 'number', minimum: -4000, maximum: 4000, description: 'Vertical wheelAt distance in CSS pixels. Supply a nonzero axis.' },
+    focusId: { type: 'string', description: 'For type or pasteImage. Use the focusId returned after clickAt, dblclick or observe with focus:true.' },
+    imagePath: { type: 'string', maxLength: MAX_UPLOAD_PATH,
+      description: 'For pasteImage. One absolute PNG, JPEG, GIF or WebP path, up to 4 MiB. Verify that the editor handled paste.' },
     ref: { ...actionProperties.ref, description: 'Exact element ref from a recent snapshot. Required for upload. Omit for setChecked.' },
     revision: { ...actionProperties.revision, description: 'Current snapshot revision. Required for upload.' },
     waitFor: { ...actionProperties.waitFor,
@@ -196,8 +209,10 @@ const tools = [
   tool('browser_crawl', 'crawl', 'Start a bounded public-page crawl in a Profile in 批量采集. Default HTTP extracts page text and links or returns the JSON/text body. Use browser render for JavaScript. Neither renderer inherits Profile login. Use extract/feed on a signed-in tab.', {
     id, project: crawlProject,
   }, ['id', 'project']),
-  tool('browser_crawl_rows', 'crawlRows', 'Read a bounded NDJSON page. Rows report requestedUrl, url, status, attempts, elapsedMs and title/text/links for HTML, data for JSON, text for plain text, or error. Continue with next as after. done becomes true when the job ends and all rows are read.', {
+  tool('browser_crawl_rows', 'crawlRows', 'Read a bounded NDJSON page. Rows report requestedUrl, url, status, attempts, elapsedMs and title/text/links for HTML, data for JSON, text for plain text, or error. Set includeLinks:false or maxTextChars to reduce the reply. Saved results are unchanged. Continue with next as after. done becomes true when the job ends and all rows are read.', {
     id, jobId: string, after: integer(0, 5000), limit: integer(1, 100),
+    includeLinks: { type: 'boolean', description: 'Defaults to true. Set false to omit each row’s links.' },
+    maxTextChars: { ...integer(0, 65536), description: 'Maximum text length per row. 0 returns empty text when the row has text. Truncated text is marked with truncated:true.' },
   }, ['id', 'jobId'], true),
   tool('browser_jobs', 'jobs', 'List jobs or look up one job. Includes status, timestamps, progress, hasCheckpoint, error and resultFile when ready. Use browser_wait_job to wait and browser_job_result for MJS JSON output.', { id, jobId: string }, [], true),
   tool('browser_wait_job', 'waitJob', 'Wait up to 30 seconds for this job to settle. Returns ready and job status. If ready is false, the job is still running; repeat with the same jobId if needed.', {
@@ -206,8 +221,8 @@ const tools = [
   tool('browser_job_result', 'jobResult', 'Read a completed MJS job’s managed JSON result in bounded text chunks. Continue with next as offset until done. For crawl jobs use browser_crawl_rows.', {
     jobId: string, offset: integer(0, 524288), limit: integer(1, 20000),
   }, ['jobId'], true),
-  tool('browser_submit_job', 'submitJob', 'Run custom offline steps after user enables 批量采集. Read taskmaster://docs/job-contract first. Named run({observe,act,checkpoint,progress,recovered}) export, no imports.', {
-    id, filename: { ...string, description: 'Absolute path to a local UTF-8 .mjs file of at most 256 KiB.' }, project,
+  tool('browser_submit_job', 'submitJob', 'Run custom offline steps after user enables 批量采集. Read taskmaster://docs/job-contract first. Named run({observe,act,extract,wait,feed,checkpoint,progress,recovered}) export, no imports.', {
+    id, filename: { ...string, description: 'Absolute path to a local UTF-8 .mjs file of at most 256 KiB.' }, project, diagnostics,
   }, ['id', 'filename', 'project']),
   tool('browser_resume_job', 'resumeJob', 'Resume from a checkpoint after the user switches the Profile to collection mode.', {
     id, jobId: string,
@@ -221,9 +236,9 @@ const tools = [
 
 const toolsets = {
   interactive: new Set(['list', 'profiles', 'open', 'close', 'finishTask', 'service', 'requestCollection', 'waitCollection',
-    'observe', 'find', 'wait', 'capture', 'extract', 'feed', 'act', 'batch', 'status', 'requestVerification', 'waitHandoff']),
+    'observe', 'find', 'wait', 'capture', 'diagnostic', 'extract', 'feed', 'act', 'batch', 'status', 'requestVerification', 'waitHandoff']),
   crawl: new Set(['list', 'profiles', 'open', 'close', 'finishTask', 'service', 'requestCollection', 'waitCollection',
-    'feed', 'status', 'crawl', 'crawlRows', 'jobs', 'waitJob', 'resumeJob', 'stopJob', 'requestVerification', 'waitHandoff']),
+    'feed', 'status', 'crawl', 'crawlRows', 'jobs', 'waitJob', 'diagnostic', 'resumeJob', 'stopJob', 'requestVerification', 'waitHandoff']),
   full: null,
 };
 
@@ -247,6 +262,10 @@ function mcpContent(action, data) {
   if (action === 'capture') {
     const { metadata, image } = imageParts(data);
     return [{ type: 'text', text: JSON.stringify(metadata) }, image];
+  }
+  if (action === 'diagnostic' && data?.image) {
+    const { image: payload, ...metadata } = data;
+    return [{ type: 'text', text: JSON.stringify(metadata) }, imageParts(payload).image];
   }
   return [{ type: 'text', text: JSON.stringify(data) }];
 }
@@ -287,7 +306,7 @@ function makeClient(endpointFile, { launch, identity: defaultIdentity } = {}) {
           try {
             const data = JSON.parse(Buffer.concat(chunks, bytes).toString('utf8'));
             if (response.statusCode !== 200) {
-              reject(Object.assign(Error(data.error || 'Browser command failed'), { code: data.code }));
+              reject(Object.assign(Error(data.error || 'Browser command failed'), { code: data.code, diagnostic: data.diagnostic }));
             } else {
               resolve(data.result);
             }
@@ -397,7 +416,7 @@ async function serveMcp(client, input = process.stdin, output = process.stdout, 
     try {
       const args = params.arguments ?? {};
       if (typeof args !== 'object' || Array.isArray(args)) return error(-32602, 'Expected a tool argument object');
-      const taskBoundary = entry.action === 'open' || entry.action === 'finishTask';
+      const taskBoundary = entry.action === 'open' || entry.action === 'finishTask' || (entry.action === 'act' && args.taskId !== undefined);
       if (taskBoundary && args.taskId !== undefined && (typeof args.taskId !== 'string' || !TASK_ID.test(args.taskId))) {
         return error(-32602, 'Expected taskId to contain 1–80 letters, digits, hyphens or underscores, starting with a letter or digit');
       }
@@ -412,7 +431,8 @@ async function serveMcp(client, input = process.stdin, output = process.stdout, 
       return result({ content: mcpContent(entry.action, data) });
     } catch (cause) {
       const text = cause.code ? `${cause.code}: ${cause.message}` : cause.message;
-      return result({ isError: true, content: [{ type: 'text', text }] });
+      return result({ isError: true, content: [{ type: 'text', text }, ...(cause.diagnostic ?
+        [{ type: 'text', text: JSON.stringify({ diagnostic: cause.diagnostic }) }] : [])] });
     }
   }
 
@@ -464,7 +484,10 @@ const usage = `TaskMaster Desktop browser commands
   upload-chooser <id> <ref> <absolute-path> [<absolute-path> ...] --revision <revision>
   click-at|hover-at <id> <x> <y> --capture <capture-id>
   drag <id> <x> <y> <to-x> <to-y> --capture <capture-id>
+  wheel-at <id> <x> <y> --capture <capture-id> [--delta-x <pixels>] [--delta-y <pixels>]
   dblclick|right-click <id> <ref> --revision <revision>
+  type <id> <focus-id> <text>
+  paste-image <id> <focus-id> <absolute-image-path> [--wait-for <text-or-json>]
   fill <id> <ref> <text> [--revision <revision>]
   press <id> <key> [--ref <ref>] [--frame <frame-id>] [--revision <revision>] [--wait-for <text-or-json>]
   select-option <id> <ref> <value-or-label> [--label] [--revision <revision>]
@@ -477,7 +500,7 @@ const usage = `TaskMaster Desktop browser commands
   request-verification <id> <reason> [--job <job-id>]
   wait-handoff <id> [--after <revision>] [--timeout <milliseconds>]
   crawl <id> '<project-json>'
-  crawl-rows <id> <job-id> [--after <rows>] [--limit <rows>]
+  crawl-rows <id> <job-id> [--after <rows>] [--limit <rows>] [--no-links] [--max-text-chars <characters>]
   jobs [id]
   submit-job <id> <filename> --project '<json-object>'
   resume-job <id> <job-id>
@@ -574,7 +597,16 @@ function getCommand(command, positionals, values) {
       y: optionInteger(positionals[index + 1], 'y', 0, MAX_IMAGE_SIDE - 1) });
     return ['act', { id: window, type: coordinateCommands[command], captureId: values.capture, point: pointAt(1),
       ...(command === 'drag' && { to: pointAt(3) }), operationId: values.op, waitFor: conditionValue(values['wait-for'], '--wait-for'),
+      ...(command === 'wheel-at' && { deltaX: optionInteger(values['delta-x'], '--delta-x', -4000, 4000),
+        deltaY: optionInteger(values['delta-y'], '--delta-y', -4000, 4000) }),
       ...(values.receipt && { receiptOnly: true }), ...(values.geometry && { geometry: true }) }];
+  }
+  if (command === 'type' || command === 'paste-image') {
+    if (positionals.length !== 3) throw Error('Provide the window, current focus ID, and text or image path');
+    return ['act', { id: window, type: command === 'type' ? 'type' : 'pasteImage', focusId: arg,
+      ...(command === 'type' ? { text } : { imagePath: text }), operationId: values.op,
+      waitFor: conditionValue(values['wait-for'], '--wait-for'), ...(values.geometry && { geometry: true }),
+      ...(values.receipt && { receiptOnly: true }) }];
   }
   if (!Object.hasOwn(withWindow, command) || positionals.length !== withWindow[command]) {
     throw Error(`Invalid command or arguments: ${command}`);
@@ -583,7 +615,8 @@ function getCommand(command, positionals, values) {
   const args = { id: window, ...(values.geometry && { geometry: true }), ...(values.receipt && { receiptOnly: true }) };
   if (command === 'observe') {
     const { since, scope } = values;
-    return [command, { ...args, since, scope, frameId: values.frame, limit: optionInteger(values.limit, '--limit', 1, 200) }];
+    return [command, { ...args, since, scope, frameId: values.frame, ...(values.focus && { focus: true }),
+      limit: optionInteger(values.limit, '--limit', 1, 200) }];
   }
   if (command === 'find') return [command, { ...args, query: arg, scope: values.scope, role: values.role,
     frameId: values.frame, limit: optionInteger(values.limit, '--limit', 1, 120), ...(values.focused && { focused: true }),
@@ -604,7 +637,9 @@ function getCommand(command, positionals, values) {
   }
   if (command === 'crawl') return [command, { ...args, project: objectValue(arg, 'crawl project') }];
   if (command === 'crawl-rows') return ['crawlRows', { ...args, jobId: arg,
-    after: optionInteger(values.after, '--after', 0, 5000), limit: optionInteger(values.limit, '--limit', 1, 100) }];
+    after: optionInteger(values.after, '--after', 0, 5000), limit: optionInteger(values.limit, '--limit', 1, 100),
+    ...(values['no-links'] ? { includeLinks: false } : {}),
+    maxTextChars: optionInteger(values['max-text-chars'], '--max-text-chars', 0, 65536) }];
   if (command === 'status') return [command, args];
   if (command === 'request-verification') return ['requestVerification', { id: window, reason: arg, jobId: values.job }];
   if (command === 'wait-handoff') return ['waitHandoff', { id: window, after: optionInteger(values.after, '--after', 0, Number.MAX_SAFE_INTEGER),
@@ -668,9 +703,11 @@ async function runCli(argv = process.argv.slice(2)) {
       since: { type: 'string' }, scope: { type: 'string' }, limit: { type: 'string' },
       revision: { type: 'string' }, 'wait-for': { type: 'string' }, project: { type: 'string' },
       direction: { type: 'string' }, amount: { type: 'string' }, op: { type: 'string' },
+      'delta-x': { type: 'string' }, 'delta-y': { type: 'string' }, focus: { type: 'boolean' },
       role: { type: 'string' }, timeout: { type: 'string' }, rect: { type: 'string' }, capture: { type: 'string' }, quality: { type: 'string' },
       'max-width': { type: 'string' }, 'max-height': { type: 'string' }, 'max-bytes': { type: 'string' },
       fields: { type: 'string' }, after: { type: 'string' }, offset: { type: 'string' },
+      'no-links': { type: 'boolean' }, 'max-text-chars': { type: 'string' },
       prefix: { type: 'string' }, output: { type: 'string' }, toolset: { type: 'string' },
       frame: { type: 'string' }, focused: { type: 'boolean' }, geometry: { type: 'boolean' }, receipt: { type: 'boolean' },
       exact: { type: 'boolean' }, context: { type: 'string' }, name: { type: 'string' }, checked: { type: 'string' },
@@ -685,6 +722,10 @@ async function runCli(argv = process.argv.slice(2)) {
     }
     if (values.output && command !== 'capture') throw Error('--output is only available for capture');
     if (values.capture !== undefined && !Object.hasOwn(coordinateCommands, command)) throw Error('--capture is only for coordinate actions');
+    if (values.focus !== undefined && command !== 'observe') throw Error('--focus is only for observe');
+    if ((values['delta-x'] !== undefined || values['delta-y'] !== undefined) && command !== 'wheel-at') {
+      throw Error('--delta-x and --delta-y are only for wheel-at');
+    }
     if ((values.profile !== undefined || values['new-profile'] !== undefined) && command !== 'open') {
       throw Error('--profile and --new-profile are only available for open');
     }

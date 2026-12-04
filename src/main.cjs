@@ -22,6 +22,7 @@ const { createExtensionCatalog } = require('./extension-catalog.cjs');
 const { removeManagedFile } = require('./managed-cleanup.cjs');
 const { NativeDialogs } = require('./native-dialogs.cjs');
 const { createActivityLog } = require('./activity-log.cjs');
+const { createFailureDiagnostics, captureFailureImage, privateDiagnosticAction } = require('./failure-diagnostics.cjs');
 const { actionName, errorLocation, identifier, pageOrigin, operationDetail, trackOperation } = require('./operation-diagnostics.cjs');
 
 app.setName('TaskMaster Desktop');
@@ -44,6 +45,8 @@ let profiles, vault, tray;
 let library, cleaning, previewGeneration = 0, previewsPaused = false;
 let extensionCatalog;
 let activityLog;
+const failureDiagnostics = createFailureDiagnostics();
+const diagnosticInputTabs = new WeakSet();
 let stateWrite = Promise.resolve();
 let previewIndex = 0;
 let selectionRevision = 0;
@@ -85,6 +88,37 @@ function loggedOperation(source, action, args, client, run) {
   return activityLog ? trackOperation(activityLog, {
     source, action, args, client, windowDetails: result => operationWindow(args, result),
   }, run) : run();
+}
+
+async function diagnoseAction(action, args, client, run) {
+  const entry = windows.get(args.id);
+  if (!entry || !['act', 'batch'].includes(action) || quitting) return run();
+  const input = action === 'batch' ? args.steps?.[0] || {} : args;
+  if (privateDiagnosticAction(input.type)) diagnosticInputTabs.add(entry);
+  const scope = 'window:' + entry.id + ':' + (client?.id || 'local');
+  const started = performance.now();
+  const note = (failed, result) => failureDiagnostics.note(scope, {
+    type: input.type, ref: input.ref, code: result?.code, failed, elapsedMs: performance.now() - started,
+  });
+  try {
+    const result = await run();
+    const outcome = action === 'batch' ? result?.results?.[0] : result;
+    const failed = outcome?.ok === false || outcome?.verified === false || Boolean(outcome?.blocker);
+    note(failed, outcome);
+    if (!failed || outcome.diagnostic || quitting) return result;
+    let capture;
+    if (input.diagnostics === true && outcome.blocker?.kind !== 'dialog' && windows.get(entry.id) === entry) {
+      try { capture = captureFailureImage(entry, input.type, { privateInput: () => diagnosticInputTabs.has(entry) }); }
+      catch { /* Optional image capture must not affect the browser receipt. */ }
+    }
+    const diagnostic = failureDiagnostics.failure(scope, { capture });
+    const enhanced = { ...outcome, diagnostic };
+    return action === 'batch' ? { ...result, results: [enhanced] } : enhanced;
+  } catch (error) {
+    note(true, error);
+    if (!quitting && error instanceof Error) error.diagnostic = failureDiagnostics.failure(scope);
+    throw error;
+  }
 }
 
 function logWindowEvent(entry, action, status = 'info', fields) {
@@ -441,11 +475,22 @@ function mountWindow({ id = randomUUID(), title = '新标签页', profileId, off
         sandbox: true, contextIsolation: true, nodeIntegration: false, backgroundThrottling: false, offscreen: entry.offscreen,
       } },
       createWindow(options) {
+        const triggeredBy = entry.actionTaskScope;
         const child = mountWindow({ profileId, offscreen: entry.offscreen, guest: options.webContents,
-          taskScope: entry.taskScope || entry.actionTaskScope, familyId: entry.familyId,
+          taskScope: entry.taskScope, familyId: entry.familyId,
           openedForJob: entry.activeJobId || entry.openedForJob });
-        child.navigationReady = once(child.view.webContents, 'dom-ready', { signal: AbortSignal.timeout(1700) }).catch(() => undefined);
-        entry.engine.openedWindow({ id: child.id, url });
+        const childPage = child.view.webContents;
+        entry.engine.openedWindow({ id: child.id, url }, { read: async () => {
+          const signal = AbortSignal.timeout(350);
+          while (!signal.aborted && !childPage.isDestroyed() &&
+            (childPage.isLoadingMainFrame() || childPage.getURL() === 'about:blank' || !childPage.getTitle())) {
+            await once(childPage, 'did-stop-loading', { signal }).catch(() => undefined);
+          }
+          if (windows.get(child.id) !== child || childPage.isDestroyed()) return undefined;
+          const loaded = childPage.getURL();
+          return { id: child.id, url: loaded && loaded !== 'about:blank' ? loaded : url,
+            title: childPage.getTitle() || child.title };
+        }, claim: () => { if (triggeredBy && windows.get(child.id) === child) child.taskScope = triggeredBy; } });
         saveWindows();
         if (front) {
           selectWindow(child.id);
@@ -665,8 +710,11 @@ function sameTask(left, right) {
 }
 
 async function finishTask(sessionId, taskId, disconnect) {
-  const entries = [...windows.values()].filter(({ taskScope }) => taskScope?.sessionId === sessionId &&
-    (disconnect || taskScope.taskId === taskId));
+  const belongs = scope => scope?.sessionId === sessionId && (disconnect || scope.taskId === taskId);
+  const producing = [...windows.values()].filter(entry => entry.actionTaskScope &&
+    (belongs(entry.actionTaskScope) || belongs(entry.taskScope)));
+  await Promise.allSettled(producing.map(entry => entry.queue));
+  const entries = [...windows.values()].filter(entry => belongs(entry.taskScope));
   return closeSelectedTabs(entries, entry => !profileChanges.has(entry.profileId), true);
 }
 
@@ -674,6 +722,25 @@ function withWindow(entry, callback) {
   const result = entry.queue.then(callback);
   entry.queue = result.catch(() => {});
   return result;
+}
+
+function acquireJobFeed(entry, verifiedHandoff) {
+  return withWindow(entry, () => {
+    if (windows.get(entry.id) !== entry ||
+        (entry.handoff.verification && entry.handoff.verification !== verifiedHandoff)) throw Error('请先交还原任务窗口。');
+    entry.feed ||= new NetworkJsonTap({ engine: entry.engine });
+    const tap = entry.feed;
+    if (entry.jobFeed || tap.status().active) throw Error('此窗口已有数据流，请先停止后再启动后台任务的数据流。');
+    const lease = {
+      request: options => tap.request(options),
+      async close() {
+        try { return await tap.request({ mode: 'stop' }); }
+        finally { if (entry.jobFeed === lease) entry.jobFeed = undefined; }
+      },
+    };
+    entry.jobFeed = lease;
+    return lease;
+  });
 }
 
 async function changeProfile(id, work) {
@@ -735,6 +802,7 @@ async function deleteProfile(id) {
 function cleanFiles(includeResults) {
   if (cleaning) return cleaning;
   cleaning = (async () => {
+    failureDiagnostics.clear();
     previewsPaused = true;
     previewGeneration++;
     let screenshots = 0;
@@ -763,7 +831,12 @@ function cleanFiles(includeResults) {
 }
 function allJobs(id) {
   return [...(jobs?.list(id) || []), ...(crawls?.summaries(id) || [])]
-    .sort((left, right) => String(right.createdAt).localeCompare(String(left.createdAt)));
+    .sort((left, right) => String(right.createdAt).localeCompare(String(left.createdAt)))
+    .map(jobDiagnostic);
+}
+function jobDiagnostic(job) {
+  const diagnostic = job.status === 'failed' && failureDiagnostics.job(job.id);
+  return diagnostic ? { ...job, diagnostic } : job;
 }
 function waitJob({ jobId, timeoutMs = 25000 }) {
   const job = allJobs().find(item => item.id === jobId);
@@ -800,12 +873,21 @@ function updateSuspendBlocker() {
 }
 function backgroundChanged(job) {
   const activeJob = ['queued', 'running', 'stopping'].includes(job.status);
+  const entry = windows.get(job.windowId);
+  if (job.status === 'failed' && !quitting) {
+    const crawl = isCrawl(job.id);
+    let capture;
+    if (!crawl && job.diagnostics === true) {
+      try { capture = captureFailureImage(entry, 'click', { privateInput: () => diagnosticInputTabs.has(entry) }); }
+      catch { /* The job failure remains independently visible. */ }
+    }
+    failureDiagnostics.failure('job:' + job.id, { jobId: job.id, capture, kind: crawl ? 'crawl' : 'job' });
+  }
   if (!activeJob) {
     const waiters = jobWaiters.get(job.id);
-    if (waiters) for (const finish of waiters) finish(true, isCrawl(job.id) ? crawlSummary(job) : job);
+    if (waiters) for (const finish of waiters) finish(true, jobDiagnostic(isCrawl(job.id) ? crawlSummary(job) : job));
   }
   emit('jobs', allJobs());
-  const entry = windows.get(job.windowId);
   const progress = job.progress;
   activityLog?.record({ source: 'job', action: isCrawl(job.id) ? 'job.crawl' : 'job.script',
     phase: activeJob ? 'event' : 'finished', status: job.status, ...logWindow(entry), windowId: job.windowId,
@@ -862,7 +944,7 @@ function setProfileMode(id, mode) {
 async function dispatch(action, args = {}, source = 'external', client) {
   const channel = source !== 'external' ? 'desktop' : client?.id?.startsWith('cli-') ? 'cli' : 'agent';
   return loggedOperation(channel, action, args, client,
-    () => dispatchBrowser(action, args, source, client));
+    () => diagnoseAction(action, args, client, () => dispatchBrowser(action, args, source, client)));
 }
 
 async function dispatchBrowser(action, args, source, client) {
@@ -894,6 +976,7 @@ async function dispatchBrowser(action, args, source, client) {
     return finishTask(sessionId, args.taskId, action === 'disconnectTaskSession');
   }
   if (action === 'close') return closeWindow(args.id);
+  if (action === 'diagnostic') return failureDiagnostics.read(args.id, args.image === true);
   if (action === 'jobs') return allJobs(args.id).filter(job => !args.jobId || args.jobId === job.id);
   if (action === 'waitJob') return waitJob(args);
   if (action === 'jobResult') return jobs.result(args);
@@ -937,7 +1020,10 @@ async function dispatchBrowser(action, args, source, client) {
   if (source === 'external' && LIVE_FEEDBACK.has(action)) markRealtimeActivity(entry);
   if (action === 'submitJob' || action === 'resumeJob' || action === 'rerunScript' || action === 'crawl') {
     return withWindow(entry, async () => {
-      if (backgroundOwns(entry.id) || (entry.handoff.verification && source !== 'human')) {
+      const verifiedHandoff = source === 'human' && action === 'resumeJob' && entry.finishingVerification &&
+        args.verification === entry.handoff.verification && args.verification?.jobId === args.jobId
+        ? args.verification : undefined;
+      if (backgroundOwns(entry.id) || (entry.handoff.verification && !verifiedHandoff)) {
         throw Error('请等当前任务结束，或先完成人工验证。');
       }
       if (action === 'crawl' && !entry.collectionEnabled) {
@@ -948,7 +1034,7 @@ async function dispatchBrowser(action, args, source, client) {
       if (action === 'crawl') return crawls.submit(args).then(crawlSummary);
       if (action === 'resumeJob' && isCrawl(args.jobId)) return crawls.resume(args).then(crawlSummary);
       if (action === 'rerunScript') return jobs.rerunScript(args);
-      return action === 'submitJob' ? jobs.submit(args) : jobs.resume(args);
+      return action === 'submitJob' ? jobs.submit(args) : jobs.resume(args, { verifiedHandoff });
     });
   }
   if (action === 'observe') return withWindow(entry, () => entry.engine.observe(args));
@@ -956,8 +1042,11 @@ async function dispatchBrowser(action, args, source, client) {
   if (action === 'extract') return withWindow(entry, () => entry.engine.extract(args));
   if (action === 'wait') return entry.engine.wait(args);
   if (action === 'feed') {
-    entry.feed ||= new NetworkJsonTap({ engine: entry.engine });
-    return withWindow(entry, () => entry.feed.request(args));
+    return withWindow(entry, () => {
+      if (entry.jobFeed) throw Error('当前数据流由后台任务使用。');
+      entry.feed ||= new NetworkJsonTap({ engine: entry.engine });
+      return entry.feed.request(args);
+    });
   }
   if (action === 'capture') return withWindow(entry, () => entry.engine.enqueue(async () => {
     const release = useParkedSurface(entry);
@@ -975,11 +1064,12 @@ async function dispatchBrowser(action, args, source, client) {
     if (act.type === 'navigate') act.url = webUrl(act.url);
     let result;
     entry.externalInput = source !== 'human';
-    if (sessionId) entry.actionTaskScope = { sessionId };
+    if (sessionId) entry.actionTaskScope = { sessionId,
+      taskId: args.taskId ?? (entry.taskScope?.sessionId === sessionId ? entry.taskScope.taskId : undefined) };
     try {
       result = source === 'human' && act.type === 'navigate'
         ? { ...await loadBrowserPage(entry, act.url), type: act.type }
-        : await entry.engine.act(act);
+        : await entry.engine.act(act, entry.actionTaskScope);
     } finally {
       entry.externalInput = false;
       entry.actionTaskScope = undefined;
@@ -1029,13 +1119,15 @@ async function surfaceInput(entry, input) {
 async function completeVerification(entry) {
   if (!entry.handoff.verification || entry.finishingVerification) return false;
   entry.finishingVerification = true;
+  const verification = entry.handoff.verification;
   try {
-    const pendingJobId = entry.handoff.verification.jobId;
+    const pendingJobId = verification.jobId;
     let resumedJobId, resumeError;
     if (pendingJobId) {
-      try { resumedJobId = (await dispatch('resumeJob', { id: entry.id, jobId: pendingJobId }, 'human')).id; }
+      try { resumedJobId = (await dispatch('resumeJob', { id: entry.id, jobId: pendingJobId, verification }, 'human')).id; }
       catch (error) { resumeError = error.message; }
     }
+    if (entry.handoff.verification !== verification) return false;
     entry.handoff.complete({ ...(resumedJobId ? { resumedJobId } : {}), ...(resumeError ? { resumeError } : {}) });
     report(entry, { status: resumeError ? 'failed' : 'ready', task: resumeError || '' });
     return true;
@@ -1201,7 +1293,11 @@ async function handleShellRequest(action, args) {
       return setProfileMode(entry.profileId, entry.collectionEnabled ? 'realtime' : 'collection');
     }
     case 'manual': return completeVerification(entryFor(args.id));
-    case 'surfaceInput': return surfaceInput(entryFor(args.id), args.event);
+    case 'surfaceInput': {
+      const entry = entryFor(args.id);
+      if (['keyDown', 'text'].includes(args.event?.type)) diagnosticInputTabs.add(entry);
+      return surfaceInput(entry, args.event);
+    }
     case 'openDownload': {
       const download = entryFor(args.id).download;
       if (download) shell.showItemInFolder(download.path);
@@ -1288,7 +1384,12 @@ async function start() {
     }
     return shellRequest(action, args);
   });
-  jobs = new JobManager({ root: dataPath('jobs'), getWindow: id => windows.get(id), onChange: backgroundChanged });
+  jobs = new JobManager({ root: dataPath('jobs'), getWindow: id => windows.get(id),
+    openFeed: acquireJobFeed, onChange: backgroundChanged, onAction: ({ jobId, windowId, ...step }) => {
+      const entry = windows.get(windowId);
+      if (entry && privateDiagnosticAction(step.type)) diagnosticInputTabs.add(entry);
+      failureDiagnostics.note('job:' + jobId, step);
+    } });
   crawlBrowser = new CrawlBrowserPool();
   crawls = new CrawlManager({
     root: dataPath('crawler'), getWindow: id => windows.get(id), onChange: backgroundChanged,

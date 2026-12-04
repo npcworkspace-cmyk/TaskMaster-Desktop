@@ -17,6 +17,7 @@ const TEXT_BOUNDARIES = new Set(['article', 'aside', 'br', 'div', 'h1', 'h2', 'h
 const MAX_LINKS = 240;
 const MAX_TEXT = 65536;
 const MAX_ORIGIN_REQUESTS = 8;
+const ROW_PAGE_BYTES = 64 * 1024;
 
 class Halt extends Error {
   constructor(status, message) {
@@ -31,6 +32,10 @@ function integer(value, fallback, minimum, maximum, name) {
     throw new Error(name + ' 必须在 ' + minimum + ' 到 ' + maximum + ' 之间。');
   }
   return value;
+}
+
+function clipText(text, limit) {
+  return text?.slice(0, limit).replace(/[\ud800-\udbff]$/u, '');
 }
 
 function normalizeProject(project, browserAvailable) {
@@ -444,6 +449,7 @@ class CrawlManager {
     const run = this.runs.get(jobId);
     if (!run) throw new Error('这个采集任务没有在运行。');
     run.record.status = 'stopping';
+    run.record.updatedAt = new Date().toISOString();
     this.emit(run.record);
     run.controller.abort(new Halt('stopped'));
     await run.result;
@@ -479,12 +485,14 @@ class CrawlManager {
     return result;
   }
 
-  async rows({ id, jobId, after, limit } = {}) {
+  async rows({ id, jobId, after, limit, includeLinks = true, maxTextChars } = {}) {
     const record = this.records.get(jobId);
     if (!record || record.windowId !== id) throw new Error('找不到此窗口的采集结果。');
     if (!record.resultFile) throw Error('此采集结果已清理。');
     const start = integer(after, 0, 0, 5000, '结果起始位置');
     const length = integer(limit, 20, 1, 100, '结果行数');
+    const textLimit = integer(maxTextChars, undefined, 0, MAX_TEXT, '每行正文字符数');
+    if (typeof includeLinks !== 'boolean') throw Error('includeLinks 需要布尔值。');
     const rows = [];
     let cursor = 0;
     let bytes = 0;
@@ -500,12 +508,27 @@ class CrawlManager {
       if (cursor % 32 === 0 && cursor <= record.progress.done) offsets.set(cursor, item.offset);
       if (cursor <= start) continue;
       let { row } = item;
-      if (item.size > 64 * 1024) {
-        const { data, links, text, ...metadata } = row;
-        row = { ...metadata, text: text?.slice(0, 16000), truncated: true };
+      let size = item.size - 1;
+      const clipped = textLimit !== undefined && typeof row.text === 'string' && row.text.length > textLimit;
+      if (clipped || !includeLinks) {
+        row = { ...row };
+        if (clipped) {
+          row.text = clipText(row.text, textLimit);
+          row.truncated = true;
+        }
+        if (!includeLinks) delete row.links;
+        size = Buffer.byteLength(JSON.stringify(row));
       }
-      const size = Buffer.byteLength(JSON.stringify(row));
-      if (rows.length >= length || (rows.length && bytes + size > 64 * 1024)) {
+      if (size > ROW_PAGE_BYTES) {
+        const { data, links, text, ...metadata } = row;
+        row = { ...metadata, text: clipText(text, 16000), truncated: true };
+        size = Buffer.byteLength(JSON.stringify(row));
+        if (size > ROW_PAGE_BYTES && row.text) {
+          row.text = clipText(row.text, 8000);
+          size = Buffer.byteLength(JSON.stringify(row));
+        }
+      }
+      if (rows.length >= length || (rows.length && bytes + size > ROW_PAGE_BYTES)) {
         more = true;
         break;
       }
@@ -695,9 +718,14 @@ class CrawlManager {
         rowsPerSecond: Number(((done - baseline) / seconds).toFixed(2)) };
       if (notify && Date.now() - run.lastEmit >= 125) {
         run.lastEmit = Date.now();
+        record.updatedAt = new Date(run.lastEmit).toISOString();
         this.emit(record);
       }
     };
+    const heartbeat = setInterval(() => {
+      if (!signal.aborted && record.status === 'running') update();
+    }, 1000);
+    heartbeat.unref();
     try {
       enqueue(project.seeds);
       for await (const item of readLines(record.resultFile)) {
@@ -751,6 +779,7 @@ class CrawlManager {
       };
     } finally {
       clearTimeout(timeout);
+      clearInterval(heartbeat);
       try {
         await handle?.close();
         update(false);

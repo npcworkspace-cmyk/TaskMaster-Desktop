@@ -37,6 +37,7 @@ const logActions = {
   'act.click': '点击网页', 'act.fill': '填写表单', 'act.press': '按键', 'act.selectOption': '选择选项',
   'act.setChecked': '设置勾选状态', 'act.upload': '选择文件', 'act.uploadChooser': '打开文件选择',
   'act.scroll': '滚动页面', 'act.clickAt': '按截图点击', 'act.hoverAt': '按截图悬停', 'act.drag': '拖拽',
+  'act.type': '在当前焦点输入', 'act.wheelAt': '按截图滚动', 'act.pasteImage': '粘贴图片',
   'act.dblclick': '双击', 'act.rightClick': '右键点击',
   'tab.opened': '打开标签页', 'tab.close': '关闭标签页', 'tab.closed': '关闭标签页', 'tab.load': '加载页面',
   'tab.navigate': '访问页面', 'tab.navigateInPage': '切换页面内地址', 'tab.rendererStopped': '网页进程异常退出',

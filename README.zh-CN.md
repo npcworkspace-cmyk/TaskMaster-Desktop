@@ -87,6 +87,10 @@ CLI/MCP 共用窗口和引用版本。安装版可运行 `taskmaster.cmd wake` �
 
 验证码或安全核验由用户处理。Agent 可以用 `browser_request_verification` 标记窗口，再用 `browser_wait_handoff` 等待实际交还。软件会显示红色卡片提示，交还时立即完成等待，返回事件游标。若请求时关联了当前窗口内可从断点恢复的任务，交还会尝试自动恢复并返回已恢复任务号。外部客户端要在当前会话中保持等待，才能立即收到回执。
 
+操作打开新标签时，回执的 `openedWindow` 提供 `id`、落地网址及标题。延迟打开的页面可用 `waitFor: {openedWindow: true}` 等待。在用户原有标签上操作时，可传本次 `taskId`，让明确关联的子标签在任务收尾时一起关闭。
+
+实时动作失败和后台任务失败时，可凭回执里的 `diagnostic.id` 调用 `browser_diagnostic`，读取最近五步动作摘要。记录在本机保留 15 分钟，也会在退出软件时清除。对允许采集的普通页面，可传 `diagnostics: true` 生成小截图，再按需读取图片。
+
 `find` 按当前任务查找少量候选，带回控件所在行的上下文和页面版本。`click --op` 可携带调用方生成的动作 ID，超时重连时同一 ID 只重放已有回执。近期回执保存在当前执行器内。`wait` 可等待文本、页面地址、元素状态或文件完成。`capture` 给出按元素或视口矩形裁切的 JPEG。`extract` 按 CSS 选择器和字段类型读当前页的数据，支持分批读取。
 
 `observe` 和 `find` 支持 `--frame`，MCP 使用 `frameId`。页面语义包含可见对话框、其中的操作控件和子框架来源。一次点击实际被遮挡时，回执会尽量返回命中的元素或对话框、对应框架，以及可以重新验证的控件引用。浏览器判定或 DOM 证据匹配的疑似广告框架也会带上置信度和证据代码，供 Agent 判断是否相关。
@@ -118,6 +122,10 @@ MCP 和 CLI 默认保留遮挡等异常命中证据，省略正常命中控件�
 上传区在普通快照中带有 `fileChooser: true` 时，用 `type: "uploadChooser"` 和同一套参数。浏览器会拦截这个控件实际打开的文件选择器，并核对它是否属于目标上传区。
 
 画布或只在悬停时展开的页面可用 `browser_capture` 获取带 `captureId` 的 JPEG。用 `clickAt`、`hoverAt` 或 `drag`，传该 ID 和 `point: {x, y}`。点位从 JPEG 左上角按像素计算，拖拽还需要 `to`。双击 `dblclick` 和右键 `rightClick` 也支持元素引用。截图过期就重新拍，操作后通过 `waitFor` 核验预期变化。扩展键盘输入支持方向键、Tab、退格和常用编辑快捷键。
+
+点击或双击进入编辑区后，回执中的 `focus.focusId` 可直接用于 `type`，在当前光标或选区插入文字。已有人工焦点可用 `browser_observe({focus: true})` 获取。焦点移动后旧 ID 会失效。`pasteImage` 用同一焦点和一个明确的本机图片路径，把图片交给页面的粘贴处理，系统剪贴板保持原样。用 `waitFor` 核验图片出现在编辑区。
+
+滚动独立列表或弹窗时，用 `wheelAt`、当前 `captureId`、目标 `point`，以及非零 `deltaY` 或 `deltaX`。画布内的虚拟滚动可用 `waitFor` 核验新内容。
 
 Agent 操作触发原生 `alert`、`confirm` 或 `prompt` 时，软件会取消弹窗并回传 `native_dialog` 和弹窗文字。拿到回执后先重新读取页面。网页的未保存内容提示仍由关闭标签的保护流程处理。
 

@@ -10,7 +10,8 @@ const { classifyPageResource, RESOURCE_EVIDENCE_ATTRIBUTES } = require('./page-r
 const { canFocus, measureFocusedCandidates, focusSignature } = require('./focused-find.cjs');
 const { uploadFiles } = require('./file-upload.cjs');
 const { chooserCandidate, chooserControls, ownedUploadInput } = require('./file-chooser.cjs');
-const { alternatePointerTypes, keyInput, sendPointer, usesCoordinates, validGesture } = require('./realtime-input.cjs');
+const { alternatePointerTypes, keyInput, scrollChain, sendPointer, usesCoordinates, validGesture } = require('./realtime-input.cjs');
+const { activeNode, currentFocusActions, editorState, imageFile, selectedImage, validFocusInput } = require('./focus-input.cjs');
 const { normalized, includesIdentity, recordIds, recordFields, rowId, rowIdentity, rowTextEvidence,
   stateField, exactRowState, readLiveRow } = require('./action-evidence.cjs');
 
@@ -520,9 +521,10 @@ function parseCondition(input) {
     throw contextError('invalid_condition', 'Use visible, hidden, attached or detached as the selector state.');
   }
   const download = condition.download === true ? true : compact(condition.download, 256);
+  const openedWindow = condition.openedWindow === true;
   return { text, targetText, targetField: compact(condition.targetField, 100), recordId: compact(condition.recordId, 120),
-    url, selector, state, download, frameId: condition.frameId,
-    explicit: Boolean(text || targetText || url || download || selector), timeoutMs: condition.timeoutMs };
+    url, selector, state, download, openedWindow, frameId: condition.frameId,
+    explicit: Boolean(text || targetText || url || download || selector || openedWindow), timeoutMs: condition.timeoutMs };
 }
 
 // The declarations called on live page nodes are fixed. Command arguments remain inert data.
@@ -737,7 +739,6 @@ class BrowserEngine {
     this.actionReceipts = new Map();
     this.visualCaptures = new Map();
     this.revisionFrames = new Map();
-    this.windowSequence = 0;
   }
 
   enqueue(run) {
@@ -759,8 +760,9 @@ class BrowserEngine {
     return result;
   }
 
-  openedWindow(window) {
-    this.latestOpenedWindow = { ...window, sequence: ++this.windowSequence };
+  openedWindow(window, handlers) {
+    this.latestOpenedWindow = window;
+    if (this.popupEvidence && this.popupEvidence.length < 9) this.popupEvidence.push({ ...window, ...handlers });
     this.signals.changed();
   }
 
@@ -796,6 +798,7 @@ class BrowserEngine {
       this.cache.clear();
       this.focusedFinds.clear();
       this.visualCaptures.clear();
+      this.focusAnchor = undefined;
       this.revisionFrames.clear();
       this.currentRevision = null;
     }
@@ -994,6 +997,9 @@ class BrowserEngine {
     return this.enqueue(async () => {
       const current = await this.readCurrent(options.metrics === true, false, options.frameId);
       const snapshot = { ...this.snapshot(current, options), elapsedMs: Math.round(performance.now() - start) };
+      if (options.focus === true) {
+        snapshot.focus = await this.rememberFocus().catch(() => undefined);
+      }
       if (current.metrics) snapshot.metrics = { ...current.metrics, payloadBytes: Buffer.byteLength(JSON.stringify(snapshot)) };
       return snapshot;
     });
@@ -1186,7 +1192,7 @@ class BrowserEngine {
     if (input?.sceneChanged === true) return this.waitForScene(since, timeoutMs ?? input.timeoutMs, { watch, signal });
     const condition = parseCondition(input);
     condition.frameId ||= frameId;
-    if (!condition.explicit || condition.targetText) throw contextError('invalid_condition', 'Give a page observation condition.');
+    if (!condition.explicit || condition.targetText || condition.openedWindow) throw contextError('invalid_condition', 'Give a page observation condition.');
     const started = performance.now();
     const deadline = started + boundedNumber(timeoutMs ?? condition.timeoutMs, watch ? 180000 : 5000, 50, watch ? WATCH_MAX_MS : 25000);
     const downloads = downloadObserver(this.contents, condition.download, () => this.signals.changed());
@@ -1308,6 +1314,36 @@ class BrowserEngine {
     await capture.verify?.();
     if (capture.version !== this.signals.visualVersion) throw contextError('stale_ref', 'The page changed after the screenshot.');
     return points;
+  }
+
+  async visualRoute(point, page) {
+    let sessionId;
+    for (let depth = 0; depth < 12; depth += 1) {
+      const frameId = this.frameSessions.sessions.get(sessionId)?.rootFrameId || page.frameId;
+      const route = { frameId, sessionId, point };
+      const children = [...this.frameSessions.sessions.values()].filter(child => child.parentSessionId === sessionId);
+      if (!children.length) return route;
+      const hit = await this.command('DOM.getNodeForLocation', { x: Math.floor(point.x), y: Math.floor(point.y) }, sessionId);
+      const owner = hit.backendNodeId && await this.command('DOM.describeNode',
+        { backendNodeId: hit.backendNodeId, depth: 0 }, sessionId).catch(() => null);
+      const child = children.find(item => item.rootFrameId === (owner?.node?.frameId || hit.frameId));
+      if (!child) return route;
+      const { backendNodeId } = await this.command('DOM.getFrameOwner', { frameId: child.rootFrameId }, sessionId);
+      const [{ model }, size] = await Promise.all([this.command('DOM.getBoxModel', { backendNodeId }, sessionId),
+        this.pageEval(child.rootFrameId, frameWindowSize, [], child.sessionId)]);
+      const [x0, y0, x1, y1, x2, y2, x3, y3] = model.content;
+      if (!model.content.every(Number.isFinite) || !size?.width || !size?.height || x1 <= x0 || y3 <= y0 ||
+          Math.abs(y1 - y0) > 1 || Math.abs(x3 - x0) > 1 || Math.abs(x2 - x1) > 1 || Math.abs(y2 - y3) > 1 ||
+          point.x < x0 || point.x >= x1 || point.y < y0 || point.y >= y3) {
+        throw contextError('frame_geometry_unavailable', 'The screenshot point cannot be mapped into this frame.');
+      }
+      const frame = page.framesById.get(child.rootFrameId);
+      if (!frame) throw contextError('frame_unavailable', 'The screenshot frame is no longer available.');
+      await this.checkTargetDocument({ document: documentKey(frame), sessionId: child.sessionId });
+      point = { x: (point.x - x0) * size.width / (x1 - x0), y: (point.y - y0) * size.height / (y3 - y0) };
+      sessionId = child.sessionId;
+    }
+    throw contextError('frame_unavailable', 'The screenshot frame nesting exceeds the input limit.');
   }
 
   async preview() {
@@ -1525,9 +1561,76 @@ class BrowserEngine {
     });
   }
 
-  async press(target, key) {
+  async activeEditor() {
+    const { frames } = await this.frameSessions.read();
+    let frame = frames[0];
+    for (let depth = 0; frame && depth < 24; depth += 1) {
+      const { id: frameId, sessionId } = frame;
+      const { executionContextId } = await this.command('Page.createIsolatedWorld', { frameId, worldName: 'TaskMaster.read' }, sessionId);
+      const evaluated = await this.command('Runtime.evaluate', {
+        contextId: executionContextId, expression: `(${activeNode.toString()})()`, returnByValue: false
+      }, sessionId);
+      const objectId = evaluated.result?.objectId;
+      if (!objectId) return undefined;
+      try {
+        const { node } = await this.command('DOM.describeNode', { objectId, depth: 0 }, sessionId);
+        if (['IFRAME', 'FRAME'].includes(node.nodeName)) {
+          const descendant = frames.find(item => item.id === node.frameId);
+          if (descendant) {
+            frame = descendant;
+          } else {
+            const children = frames.filter(item => item.parentId === frameId);
+            const owners = await Promise.all(children.map(child =>
+              this.command('DOM.getFrameOwner', { frameId: child.id }, sessionId).catch(() => null)));
+            frame = children[owners.findIndex(owner => owner?.backendNodeId === node.backendDOMNodeId)];
+          }
+          continue;
+        }
+        const target = { document: documentKey(frame), frameId, sessionId, backendId: node.backendNodeId };
+        return await this.withNode(target, call => call(editorState, [false])) ? target : undefined;
+      } finally {
+        await this.releaseRuntimeObjects(sessionId, evaluated.result);
+      }
+    }
+  }
+
+  async rememberFocus() {
+    const active = await this.activeEditor();
+    this.focusAnchor = active && { ...active, focusId: randomUUID() };
+    return active && { focusId: this.focusAnchor.focusId, frameId: active.frameId };
+  }
+
+  async editFocus(options, onDispatch, signal) {
+    const target = this.focusAnchor;
+    if (!target || target.focusId !== options.focusId) {
+      throw contextError('stale_focus', 'Read the current editing focus before sending input.');
+    }
+    const image = options.type === 'pasteImage' ? await imageFile(options.imagePath) : undefined;
+    const active = await this.activeEditor();
+    if (!active || active.document !== target.document || active.backendId !== target.backendId ||
+        active.sessionId !== target.sessionId) throw contextError('stale_focus', 'Editing focus moved before input.');
+    return this.withNode(target, async call => {
+      await this.checkTargetDocument(target);
+      const before = await call(editorState, [!image]);
+      if (!before) throw contextError('stale_focus', 'The focused editor is no longer available.');
+      signal?.throwIfAborted();
+      onDispatch();
+      if (image) {
+        await call(selectedImage, [image.name, image.mime, image.encoded], true);
+        return false;
+      }
+      const { start, end, value } = before;
+      await this.command('Input.insertText', { text: options.text }, target.sessionId);
+      if (!Number.isInteger(start) || !Number.isInteger(end) || value.length >= 80000) return false;
+      const after = await call(editorState, [true]).catch(() => null);
+      return after?.value === value.slice(0, start) + options.text + value.slice(end);
+    });
+  }
+
+  async press(target, key, onInput) {
     const { commands, ...input } = keyInput(key);
     const send = async sessionId => {
+      onInput?.();
       await this.command('Input.dispatchKeyEvent', { ...input, type: 'keyDown', ...(key === 'Enter' ? { text: '\r' } : {}),
         ...(commands && { commands }) }, sessionId);
       await this.command('Input.dispatchKeyEvent', { ...input, type: 'keyUp' }, sessionId);
@@ -1783,7 +1886,7 @@ class BrowserEngine {
     });
   }
 
-  async act(options = {}) {
+  async act(options = {}, owner) {
     const run = () => this.nativeDialogs
       ? this.nativeDialogs.runAction(options, signal => this.runAction(options, signal))
       : this.runAction(options);
@@ -1795,7 +1898,8 @@ class BrowserEngine {
       const fingerprint = digest([options.type, options.ref, options.url, options.text, options.revision, options.direction,
         options.amount, options.frameId, options.waitFor, options.scope, options.limit, options.since, options.fullAfter,
         options.receiptOnly === true, options.match, options.checked, options.key, options.option, options.files,
-        options.captureId, options.point, options.to]);
+        options.captureId, options.point, options.to, options.deltaX, options.deltaY, options.focusId, options.imagePath,
+        owner?.sessionId, owner?.taskId]);
       const existing = this.actionReceipts.get(operationId);
       if (existing) {
         if (existing.fingerprint !== fingerprint) return { ok: false, verified: false, code: 'operation_id_conflict',
@@ -1823,6 +1927,7 @@ class BrowserEngine {
       const usingChooser = type === 'uploadChooser';
       const selectingFiles = type === 'upload' || usingChooser;
       const visualPointer = usesCoordinates(options);
+      const editsFocus = currentFocusActions.includes(type);
       const alternatePointer = alternatePointerTypes.includes(type);
       const selectsTarget = !visualPointer && (settingCheckbox || selectingFiles || alternatePointer ||
         ['click', 'fill', 'hover', 'selectOption'].includes(type) || (type === 'press' && Boolean(ref)));
@@ -1843,14 +1948,33 @@ class BrowserEngine {
       let boundField;
       let textEvidence;
       let focusedBefore = false;
-      let openedAfter;
       let expectedTabUrl;
       let openedDetail;
       let selection;
-      const windowOpened = () => openedAfter !== undefined && this.latestOpenedWindow?.sequence > openedAfter ? this.latestOpenedWindow : undefined;
-      const verifiedTab = () => Boolean(expectedTabUrl && windowOpened()?.url === expectedTabUrl);
-      const finish = (result) => {
+      const popups = [];
+      let popupFinalizing = false;
+      const popupInput = ['click', 'clickAt', 'dblclick'].includes(type) || (type === 'press' && key === 'Enter');
+      const markPopupInput = () => { if (popupInput) this.popupEvidence = popups; };
+      const windowOpened = () => {
+        if (popups.length >= 9) return undefined;
+        const matching = expectedTabUrl ? popups.filter(window => window.url === expectedTabUrl) : popups;
+        return matching.length === 1 ? matching[0] : undefined;
+      };
+      const verifiedTab = () => Boolean(windowOpened());
+      const finish = async (result) => {
         const opened = windowOpened();
+        let openedWindow;
+        if (opened) {
+          popupFinalizing = true;
+          try {
+            openedWindow = opened.read ? await opened.read().catch(() => undefined) : { id: opened.id, url: opened.url, title: '' };
+            if (windowOpened() !== opened) openedWindow = undefined;
+            if (openedWindow) opened.claim?.();
+          } finally { if (this.popupEvidence === popups) this.popupEvidence = undefined; }
+        }
+        if (!openedWindow && (result.state === 'opened_window' || (result.verified && waitFor?.openedWindow === true))) {
+          result = { ...result, state: undefined, verified: false, feedback: 'The browser could not identify one opened tab.' };
+        }
         const state = result.state || (result.blocker?.kind === 'dialog' ? 'awaiting_confirmation'
           : result.verified ? 'confirmed' : result.dialogClosed ? 'dialog_closed'
             : dispatched || result.code === 'outcome_unknown' ? 'unknown' : 'blocked');
@@ -1861,17 +1985,20 @@ class BrowserEngine {
           ...(textEvidence && result.verified ? { evidence: textEvidence } : {}),
           ...(focusedBefore ? { scopedPreflight: true } : {}) };
         return { ...result, outcome, type,
-          ...(opened ? { openedWindowId: opened.id, openedWindowUrl: opened.url } : {}),
+          ...(openedWindow ? { openedWindow, openedWindowId: openedWindow.id, openedWindowUrl: opened.url } : {}),
           ...(openedDetail ? { openedDetail } : {}), ...(selection ? { selection } : {}),
           elapsedMs: Math.round(performance.now() - start) };
       };
       try {
         signal?.throwIfAborted();
-        if (!selectsTarget && !visualPointer && !['navigate', 'back', 'reload', 'scroll', 'press'].includes(type)) {
+        if (!selectsTarget && !visualPointer && !editsFocus && !['navigate', 'back', 'reload', 'scroll', 'press'].includes(type)) {
           throw contextError('invalid_action', 'Use a documented browser action type.');
         }
         if (visualPointer && !validGesture(options)) {
           throw contextError('invalid_target', 'Use a current captureId and image coordinates. Drag needs a destination in the same screenshot.');
+        }
+        if (editsFocus && !validFocusInput(options)) {
+          throw contextError('invalid_target', 'Use the current focusId and either text or one local image path.');
         }
         if (selectingFiles && (typeof ref !== 'string' || !ref || typeof revision !== 'string' || !revision ||
             match !== undefined || waitFor !== undefined)) {
@@ -1888,9 +2015,21 @@ class BrowserEngine {
         }
         const condition = parseCondition(waitFor);
         const { explicit } = condition;
-        if (condition.targetText && (type !== 'click' || condition.text || condition.url || condition.selector || condition.download)) {
+        if (type === 'type' && options.receiptOnly === true && waitFor === undefined) {
+          releaseSurface = this.nativeSurface?.();
+          if (!releaseSurface && (this.presented === false || this.view.getVisible?.() === false)) {
+            throw contextError('input_surface_unavailable', 'The trusted input surface is unavailable.');
+          }
+          const verified = await this.editFocus(options, () => { attempted = dispatched = true; }, signal);
+          return finish({ ok: true, verified,
+            feedback: verified ? 'Text insertion was verified in the focused editor.'
+              : 'Text was sent. Read the focused editor to confirm the update.',
+            page: { url: this.contents.getURL(), title: this.contents.getTitle(), source: 'chromium-standard' } });
+        }
+        if (condition.targetText && (type !== 'click' || condition.text || condition.url || condition.selector || condition.download || condition.openedWindow)) {
           throw contextError('invalid_condition', 'Use targetText as the sole outcome for a click in a business row.');
         }
+        if (condition.openedWindow && !popupInput) throw contextError('invalid_condition', 'Wait for a new tab after a click or Enter.');
         if ((condition.targetField || condition.recordId) && !condition.targetText) {
           throw contextError('invalid_condition', 'targetField and recordId require an exact targetText outcome.');
         }
@@ -1913,6 +2052,7 @@ class BrowserEngine {
         const timeout = boundedNumber(condition.timeoutMs, explicit ? 2500 : 550, 50, 6000);
         downloads = downloadObserver(this.contents, condition.download, () => this.signals.changed());
         const matches = async (page, liveRow) => {
+          if (condition.openedWindow && !verifiedTab()) return false;
           const refFrame = condition.frameId || target?.frameId;
           const route = condition.frameId ? page.framesById.get(condition.frameId) : null;
           const content = refFrame && refFrame !== page.frameId ? page.textByFrame.get(refFrame) || '' : page.text;
@@ -2061,33 +2201,45 @@ class BrowserEngine {
           /查看|详情|展开|打开|编辑|\b(?:details?|view|expand|open|edit)\b/i.test(target.data.name);
         const openPanels = detailAction ? await this.withNode(target, call => call(controlPanels)) : null;
         const panelIds = new Set(Array.isArray(openPanels) ? openPanels.map(panel => panel.id) : []);
-        if (type === 'click' && !explicit && target?.data.role === 'link') {
+        if (popupInput && target?.data.role === 'link') {
           expectedTabUrl = await this.withNode(target, call => call(linkDestination));
         }
         signal?.throwIfAborted();
         downloads.attach();
-        if (!visualPointer && (selectsTarget || type === 'scroll' || type === 'press')) {
+        if (!visualPointer && (selectsTarget || editsFocus || type === 'scroll' || type === 'press')) {
           releaseSurface = this.nativeSurface?.();
         }
         const nativeInput = Boolean(releaseSurface) || (this.presented !== false && this.view.getVisible?.() !== false);
-        if ((selectsTarget || visualPointer || type === 'press') && !nativeInput) {
+        if ((selectsTarget || visualPointer || editsFocus || type === 'press') && !nativeInput) {
           throw contextError('input_surface_unavailable', 'The trusted input surface is unavailable.');
         }
-        let initialScroll, scrollFrame;
+        let initialScroll, scrollFrame, wheelRoute, wheelBefore;
         let verified = false;
-        if (type === 'click' || visualPointer || alternatePointer || type === 'press') openedAfter = this.windowSequence;
         if (visualPointer) {
           const [point, to] = await this.visualPoints(options, before.revision);
+          const route = type === 'drag' ? { point, frameId: before.frameId } : await this.visualRoute(point, before);
+          if (route.sessionId) await this.visualPoints(options, before.revision);
           signal?.throwIfAborted();
-          await sendPointer((method, params) => this.command(method, params), type, point, {
-            to, onDispatch: () => { attempted = dispatched = true; }, beforeRepeat: () => this.visualPoints(options, before.revision)
-          });
+          if (type === 'wheelAt') {
+            wheelRoute = route;
+            wheelBefore = await this.pageEval(route.frameId, scrollChain, [route.point], route.sessionId);
+            await this.visualPoints(options, before.revision);
+            attempted = dispatched = true;
+            await this.command('Input.dispatchMouseEvent', { ...route.point, type: 'mouseWheel',
+              deltaX: options.deltaX ?? 0, deltaY: options.deltaY ?? 0 }, route.sessionId);
+          } else {
+            await sendPointer((method, params) => this.command(method, params, route.sessionId), type, route.point, {
+            to, onDispatch: () => { attempted = dispatched = true; markPopupInput(); }, beforeRepeat: () => this.visualPoints(options, before.revision)
+            });
+          }
           verified = type === 'hoverAt';
+        } else if (editsFocus) {
+          verified = await this.editFocus(options, () => { attempted = dispatched = true; }, signal);
         } else if (type === 'press') {
           const frame = before.framesById.get(options.frameId || before.frameId);
           if (!target && !frame) throw contextError('frame_unavailable', 'The requested keyboard frame is no longer available.');
           attempted = true;
-          verified = await this.press(target || { document: documentKey(frame), sessionId: frame.sessionId }, key);
+          verified = await this.press(target || { document: documentKey(frame), sessionId: frame.sessionId }, key, markPopupInput);
         } else if (type === 'selectOption') {
           attempted = true;
           selection = await this.selectOption(target, option);
@@ -2098,7 +2250,7 @@ class BrowserEngine {
             field: boundField, previous: stateField(liveBefore, boundField)?.value };
           verified = type === 'fill' ? await this.fill(target, text, nativeInput)
             : await this.click(target, nativeInput, priorChecked, liveCheck, type === 'hover', type,
-              alternatePointer ? () => { dispatched = true; } : undefined);
+              type === 'click' || alternatePointer ? () => { dispatched = true; markPopupInput(); } : undefined);
           if (verified?.alreadySatisfied) {
             rowAfter = recordFields(verified.row);
             textEvidence = { record: verified.row.label, source: 'target_row', text: verified.text, ...(boundField ? { field: boundField } : {}) };
@@ -2213,7 +2365,12 @@ class BrowserEngine {
         let modal = newModal();
         let closedDialog = didCloseDialog();
         const readOutcome = async () => {
-          if (!explicit && (visualPointer || alternatePointer)) return verified;
+          if (!explicit && type === 'wheelAt' && after.key === before.key) {
+            const positions = await this.pageEval(wheelRoute.frameId, scrollChain, [wheelRoute.point], wheelRoute.sessionId);
+            return Array.isArray(positions) && positions.some((position, index) => wheelBefore[index] &&
+              (position[0] !== wheelBefore[index][0] || position[1] !== wheelBefore[index][1]));
+          }
+          if (!explicit && (visualPointer || alternatePointer || editsFocus)) return verified;
           if (!settingCheckbox) return explicit ? confirmed() : verified || changed();
           if (modal || after.truncated) return false;
           // A checkbox can rename itself to describe the next action.
@@ -2229,7 +2386,8 @@ class BrowserEngine {
         };
         let outcome = await readOutcome();
         const conditionCanVerify = (!alreadyMatched || Boolean(closingDialog) ||
-          ['fill', 'navigate', 'back', 'reload'].includes(type)) && (explicit || (!visualPointer && !alternatePointer));
+          ['fill', 'navigate', 'back', 'reload'].includes(type)) &&
+          (explicit || type === 'wheelAt' || (!visualPointer && !alternatePointer && !editsFocus));
         while (conditionCanVerify && !downloadOnly && performance.now() < deadline && !outcome && !closedDialog) {
           if (modal) break;
           await this.signals.wait(version, Math.min(this.signals.ready ? 450 : 100, deadline - performance.now()), signal);
@@ -2245,7 +2403,7 @@ class BrowserEngine {
         }
         if (explicit) verified = !modal && outcome;
         else if (type === 'back' || type === 'reload') verified = newDocument();
-        else if (type === 'scroll') verified = outcome;
+        else if (type === 'scroll' || type === 'wheelAt') verified = outcome;
         else if (type === 'click' || settingCheckbox) verified = !modal && outcome;
         let feedback = verified ? (explicit ? 'The expected page state was verified.' : 'The browser reported the resulting state.')
           : 'The action ran, but its effect could not be verified.';
@@ -2263,7 +2421,12 @@ class BrowserEngine {
         const state = verified && !explicit ? (openedDetail ? 'opened_detail' : verifiedTab() ? 'opened_window' :
           ['hover', 'hoverAt'].includes(type) ? 'pointer_moved' : type === 'press' ? 'key_sent' :
             type === 'selectOption' && !dispatched ? 'already_satisfied' : undefined) : undefined;
-        return finish({ ok: true, verified, ...(state ? { state } : {}), feedback, ...(download ? { download } : {}), ...(blocker ? { blocker } : {}),
+        const inputFocus = dispatched && !blocker && ['clickAt', 'dblclick'].includes(type)
+          ? await this.rememberFocus().catch(() => undefined) : undefined;
+        const focused = inputFocus && !explicit && !verified;
+        return finish({ ok: true, verified: Boolean(verified || focused), ...(inputFocus && { focus: inputFocus }),
+          ...(state || focused ? { state: state || 'focus_acquired' } : {}),
+          feedback: focused ? 'The browser identified the current editing focus.' : feedback, ...(download ? { download } : {}), ...(blocker ? { blocker } : {}),
           ...(settingCheckbox && verified ? { changed: true, checked } : {}),
           ...(resolvedMatch ? { target: resolvedMatch } : {}),
           ...(dialogClosed ? { dialogClosed } : {}),
@@ -2283,6 +2446,7 @@ class BrowserEngine {
           ...(blocker ? { blocker } : {}), ...(snapshot ? { snapshot } : {}),
           error: known ? error.message : (attempted ? 'The browser could not confirm the outcome. Observe before retrying.' : 'The browser could not complete this operation.') });
       } finally {
+        if (!popupFinalizing && this.popupEvidence === popups) this.popupEvidence = undefined;
         releaseSurface?.();
         downloads?.close();
       }

@@ -60,6 +60,9 @@ const bridge = `
     const api = Object.freeze({
       observe: (options) => request('observe', options),
       act: (action) => request('act', action),
+      extract: (options) => request('extract', options),
+      wait: (options) => request('wait', options),
+      feed: (options) => request('feed', options),
       checkpoint: (value) => request('checkpoint', value),
       progress: (value) => request('progress', value),
       recovered: parse(recoveredJson),

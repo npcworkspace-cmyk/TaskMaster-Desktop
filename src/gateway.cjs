@@ -8,6 +8,7 @@ const { randomBytes, timingSafeEqual } = require('node:crypto');
 const { SNAPSHOT_ACTIONS, RECEIPT_ACTIONS, projectBrowserResponse } = require('./browser-response.cjs');
 const { MAX_UPLOAD_FILES, validUploadPaths } = require('./file-upload.cjs');
 const { coordinateTypes, usesCoordinates, validGesture } = require('./realtime-input.cjs');
+const { currentFocusActions, validFocusInput } = require('./focus-input.cjs');
 
 const HOST = '127.0.0.1';
 const ROUTE = '/command';
@@ -20,7 +21,7 @@ const COLLECTION_REASON_LIMIT = 400;
 const AGENT_NAME_LIMIT = 64;
 const ACTIONS = new Set(['list', 'profiles', 'open', 'close', 'finishTask', 'disconnectTaskSession', 'service', 'requestCollection', 'waitCollection',
   'observe', 'find', 'wait', 'capture', 'extract', 'feed', 'act', 'batch', 'status', 'requestVerification', 'waitHandoff',
-  'crawl', 'crawlRows', 'jobs', 'waitJob', 'jobResult', 'submitJob', 'resumeJob', 'stopJob', 'scriptVersions', 'rerunScript']);
+  'crawl', 'crawlRows', 'jobs', 'waitJob', 'jobResult', 'submitJob', 'resumeJob', 'stopJob', 'scriptVersions', 'rerunScript', 'diagnostic']);
 
 function defaultEndpointFile(env = process.env) {
   if (env.TASKMASTER_ENDPOINT_FILE) return path.resolve(env.TASKMASTER_ENDPOINT_FILE);
@@ -95,6 +96,14 @@ function validTaskId(value) {
 }
 
 function validateServiceAction(action, args) {
+  if (action === 'diagnostic' && (Object.keys(args).some(key => !['id', 'image'].includes(key)) ||
+      typeof args.id !== 'string' || !/^[a-f\d]{8}-[a-f\d]{4}-[a-f\d]{4}-[a-f\d]{4}-[a-f\d]{12}$/i.test(args.id) ||
+      (args.image !== undefined && typeof args.image !== 'boolean'))) {
+    return 'Provide the diagnostic ID and an optional image boolean';
+  }
+  if (args.diagnostics !== undefined && (typeof args.diagnostics !== 'boolean' || !['act', 'submitJob'].includes(action))) {
+    return 'Provide diagnostics as a boolean on act or submitJob';
+  }
   if (['profiles', 'service', 'disconnectTaskSession'].includes(action) && Object.keys(args).length) {
     return action + ' does not take any arguments';
   }
@@ -107,13 +116,14 @@ function validateServiceAction(action, args) {
       !optionalText(args.newProfile, PROFILE_VALUE_LIMIT) || (args.profile !== undefined && args.newProfile !== undefined))) {
     return 'open expects at most one existing profile or new profile name and an optional URL';
   }
+  if (['act', 'batch'].includes(action) && !validTaskId(args.taskId)) return 'Use a taskId of up to 80 letters, digits, hyphens or underscores';
   if (action === 'requestCollection' && (Object.keys(args).some(key => !['id', 'reason'].includes(key)) ||
       !nonemptyText(args.id) || args.id.length > 128 || !nonemptyText(args.reason) || args.reason.length > COLLECTION_REASON_LIMIT)) {
     return 'requestCollection expects a window ID and a reason of up to 400 characters';
   }
   if (action === 'act' && ['upload', 'uploadChooser'].includes(args.type)) {
     const { id, ref, revision, frameId, files, scope, operationId } = args;
-    if (Object.keys(args).some(key => !['id', 'type', 'ref', 'revision', 'frameId', 'files', 'scope', 'operationId'].includes(key)) ||
+    if (Object.keys(args).some(key => !['id', 'type', 'ref', 'revision', 'frameId', 'files', 'scope', 'operationId', 'taskId', 'diagnostics'].includes(key)) ||
         !nonemptyText(id) || id.length > 128 || !nonemptyText(ref) || ref.length > 128 ||
         !nonemptyText(revision) || revision.length > 128 || !optionalText(frameId, 128) ||
         !optionalText(scope, 150) || !optionalText(operationId, 120) ||
@@ -127,6 +137,11 @@ function validateServiceAction(action, args) {
       (!usesCoordinates(args) || !validGesture(args))) {
     return 'Use a current captureId with image-pixel point coordinates. Use to only for drag.';
   }
+  if (action === 'act' && (currentFocusActions.includes(args.type) || args.focusId !== undefined || args.imagePath !== undefined) &&
+      (!currentFocusActions.includes(args.type) || !validFocusInput(args))) {
+    return 'Use a current focusId with text for type or one absolute imagePath for pasteImage.';
+  }
+  if (action === 'observe' && args.focus !== undefined && typeof args.focus !== 'boolean') return 'observe expects a boolean focus option.';
 }
 
 function validMatch(match, roles) {
@@ -142,7 +157,7 @@ function validClickMatch(args) {
   if (type !== 'click' || Object.hasOwn(args, 'ref') || !validMatch(match, CLICK_MATCH_ROLES)) return false;
   return nonemptyText(waitFor) || Boolean(waitFor && typeof waitFor === 'object' &&
     (nonemptyText(waitFor.text) || nonemptyText(waitFor.targetText) || nonemptyText(waitFor.url) || nonemptyText(waitFor.selector) ||
-      waitFor.download === true || nonemptyText(waitFor.download)));
+    waitFor.download === true || nonemptyText(waitFor.download) || waitFor.openedWindow === true));
 }
 
 async function startGateway({ dispatch, endpointFile = defaultEndpointFile(), onClientActivity, onRejected }) {
@@ -246,8 +261,9 @@ async function startGateway({ dispatch, endpointFile = defaultEndpointFile(), on
           invalid('Use browser_act for upload or uploadChooser.');
           return;
         }
-        if (browserArgs.steps.some(step => step && (coordinateTypes.includes(step.type) || usesCoordinates(step)))) {
-          invalid('Use browser_act for image-coordinate input.');
+        if (browserArgs.steps.some(step => step && (coordinateTypes.includes(step.type) || usesCoordinates(step) ||
+            currentFocusActions.includes(step.type)))) {
+          invalid('Use browser_act for image-coordinate or current-focus input.');
           return;
         }
         if (browserArgs.steps.some(step => step &&
@@ -277,7 +293,8 @@ async function startGateway({ dispatch, endpointFile = defaultEndpointFile(), on
         notify(failed ? 'failed' : 'completed', action === 'open' ? result?.id : undefined);
       } catch (error) {
         notify('failed');
-        reply(response, 409, { error: error.message, ...(typeof error.code === 'string' && { code: error.code }) });
+        reply(response, 409, { error: error.message, ...(typeof error.code === 'string' && { code: error.code }),
+          ...(error.diagnostic && { diagnostic: error.diagnostic }) });
       }
     });
   });

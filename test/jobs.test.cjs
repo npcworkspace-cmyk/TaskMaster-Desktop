@@ -18,12 +18,12 @@ const project = {
   recovery: 'Skip the recorded cursor',
 };
 
-async function fixture(t, engine) {
+async function fixture(t, engine, options) {
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'taskmaster-jobs-'));
   const filename = path.join(directory, 'input.mjs');
   const root = path.join(directory, 'jobs');
   const windows = { a: { batchEnabled: false, engine }, b: { batchEnabled: false, engine } };
-  const create = () => new JobManager({ root, getWindow: (id) => windows[id] });
+  const create = () => new JobManager({ root, getWindow: (id) => windows[id], ...options });
   const jobs = create();
   t.after(async () => {
     await jobs.close();
@@ -129,6 +129,124 @@ test('resumes the accepted script from a durable checkpoint in its original wind
   const done = await until(() => replacement.list()[0].status !== 'running' && replacement.list()[0]);
   assert.equal(done.status, 'completed', done.error);
   assert.deepEqual(JSON.parse(await fs.readFile(done.resultFile)), { next: 71 });
+});
+
+test('MJS waits in the original Profile, reads its DOM, and releases a passive feed when stopped', async (t) => {
+  const methods = [];
+  let waiting = false;
+  const { jobs, windows, filename } = await fixture(t, {
+    observe() {},
+    act() {},
+    wait(options, { signal }) {
+      methods.push(['wait', options]);
+      waiting = true;
+      return delay(20_000, undefined, { signal });
+    },
+    async extract(options) {
+      methods.push(['extract', options]);
+      return { rows: [{ label: 'Private report' }], count: 1 };
+    },
+  }, {
+    async openFeed(window) {
+      assert.equal(window, windows.a);
+      return {
+        request(options) {
+          methods.push(['feed', options]);
+          return options.mode === 'start' ? { next: 1 } : { rows: [{ data: { total: 7 } }], next: 2 };
+        },
+        async close() { methods.push(['close']); },
+      };
+    },
+  });
+  windows.a.profileId = 'original';
+  windows.a.batchEnabled = true;
+  await fs.writeFile(filename, `
+    export async function run({ extract, wait, feed, checkpoint, recovered }) {
+      if (recovered) {
+        const dom = await extract({ selector: '.report' });
+        return { dom, total: recovered.total };
+      }
+      const { next } = await feed({ mode: 'start', prefix: '/api/report' });
+      const { rows } = await feed({ mode: 'read', after: next });
+      await checkpoint({ total: rows[0].data.total });
+      await wait({ condition: { selector: '.permission' } });
+    }
+  `);
+  const job = await jobs.submit({ id: 'a', filename, project });
+  await until(() => waiting);
+  assert.equal((await jobs.stop(job.id)).status, 'stopped');
+  assert.deepEqual(methods.map(([method]) => method), ['feed', 'feed', 'wait', 'close']);
+  windows.a.handoff = { verification: true };
+  await assert.rejects(jobs.resume({ id: 'a', jobId: job.id }), /人工验证/);
+  const verification = { reason: 'Finish on the original Profile' };
+  windows.a.handoff.verification = verification;
+  await assert.rejects(jobs.resume({ id: 'a', jobId: job.id }, { verifiedHandoff: { ...verification } }), /人工验证/);
+  windows.a.profileId = 'other';
+  await assert.rejects(jobs.resume({ id: 'a', jobId: job.id }, { verifiedHandoff: verification }), /原 Profile/);
+  windows.a.profileId = 'original';
+  await jobs.resume({ id: 'a', jobId: job.id }, { verifiedHandoff: verification });
+  const finished = await until(() => jobs.list()[0]?.status === 'completed' && jobs.list()[0]);
+  assert.deepEqual(JSON.parse(await fs.readFile(finished.resultFile)), {
+    dom: { rows: [{ label: 'Private report' }], count: 1 }, total: 7,
+  });
+  assert.deepEqual(methods.at(-1), ['extract', { selector: '.report' }]);
+});
+
+test('rejects real-time image paste without changing existing MJS upload behavior', async (t) => {
+  const actions = [];
+  const { jobs, windows, filename } = await fixture(t, {
+    observe() {},
+    act(action) {
+      actions.push(action.type);
+      return { ok: true };
+    },
+  });
+  windows.a.batchEnabled = true;
+  await fs.writeFile(filename, `
+    export async function run({ act }) {
+      let pasteError;
+      try { await act({ type: 'pasteImage' }); } catch (error) { pasteError = error.message; }
+      return { pasteError, upload: await act({ type: 'upload' }) };
+    }
+  `);
+  await jobs.submit({ id: 'a', filename, project });
+  const job = await until(() => jobs.list()[0]?.status === 'completed' && jobs.list()[0]);
+  const result = JSON.parse(await fs.readFile(job.resultFile));
+  assert.match(result.pasteError, /实时浏览器/);
+  assert.deepEqual(result.upload, { ok: true });
+  assert.deepEqual(actions, ['upload']);
+});
+
+test('blocks a queued MJS page read after a new verification request', async (t) => {
+  const observation = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const { jobs, windows, filename } = await fixture(t, {
+    observe() {
+      observation.resolve();
+      return release.promise;
+    },
+    act() {},
+    extract() { assert.fail('A queued extraction cannot reach the browser awaiting verification.'); },
+  });
+  windows.a.batchEnabled = true;
+  await fs.writeFile(filename, `
+    export async function run({ observe, extract }) {
+      const prior = observe();
+      const queued = extract({ selector: '.private' });
+      await prior;
+      return queued;
+    }
+  `);
+  await jobs.submit({ id: 'a', filename, project });
+  try {
+    await Promise.race([
+      observation.promise,
+      delay(2500, undefined, { ref: false }).then(() => assert.fail('No browser observation started.')),
+    ]);
+    windows.a.handoff = { verification: { reason: 'User confirmation' } };
+  } finally { release.resolve({}); }
+  const job = await until(() => jobs.list()[0]?.status === 'failed' && jobs.list()[0]);
+  assert.match(job.error, /需要人工验证/);
 });
 
 test('rejects invalid MJS before accepting a job', async (t) => {

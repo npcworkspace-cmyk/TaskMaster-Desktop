@@ -11,6 +11,7 @@ const { makeClient } = require('../tools/taskmaster.cjs');
 const { checkRealtimeOutcomes } = require('./realtime-smoke.cjs');
 const { checkFirstPass } = require('./first-pass-smoke.cjs');
 const { checkGestures } = require('./gesture-smoke.cjs');
+const { checkFocusInput } = require('./focus-input-smoke.cjs');
 
 async function until(callback, label, timeout = 7500) {
   const deadline = Date.now() + timeout;
@@ -229,6 +230,119 @@ async function checkOperationLogs({ execute, gateway, windows, shellRequest }) {
     client.close();
     fixture.closeAllConnections();
     await new Promise(resolve => fixture.close(resolve));
+  }
+}
+
+async function checkFailureDiagnostics({ gateway, shellRequest, windows }) {
+  const server = createServer((request, response) => {
+    response.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+    const auth = request.url === '/signin' || request.url === '/private-form';
+    const editable = request.url === '/draft';
+    response.end(`<!doctype html><title>${auth ? 'Sign in' : 'Diagnostic fixture'}</title>
+      <style>body{background:#166994;color:white;font:18px sans-serif}#run{width:130px;height:50px}</style>
+      ${auth ? '<label>Password <input type="password"></label>' : editable ? '<label>Note <input id="draft"></label>' : ''}
+      <button id="run" onclick="n+=1;document.getElementById('count').textContent='Count '+n">Run</button>
+      <p id="count" role="status">Count 0</p><script>let n=0;</script>`);
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const base = 'http://127.0.0.1:' + server.address().port;
+  const profile = await shellRequest('profileCreate', { name: '失败诊断验收' });
+  const client = makeClient(gateway.endpointFile, { identity: { id: 'mcp-' + randomUUID(), name: 'Failure diagnostics' } });
+  const taskId = 'failure-diagnostics-fixture';
+  const open = async url => {
+    const tab = await client.send('open', { url: base + url, profile: profile.id, taskId });
+    await windows.get(tab.id).view.webContents.executeJavaScript('new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))');
+    return tab;
+  };
+  const click = async (tab, text, diagnostics) => {
+    const snapshot = await client.send('observe', { id: tab.id });
+    const button = snapshot.elements.find(item => item.role === 'button' && item.name === 'Run');
+    assert.ok(button);
+    return client.send('act', { id: tab.id, ref: button.ref, revision: snapshot.revision,
+      type: 'click', waitFor: { text, timeoutMs: 180 }, diagnostics });
+  };
+  try {
+    const tab = await open('/');
+    for (let count = 1; count <= 5; count++) {
+      const successful = await click(tab, 'Count ' + count);
+      assert.equal(successful.verified, true, JSON.stringify(successful));
+      assert.equal(successful.diagnostic, undefined);
+    }
+    const omitted = await click(tab, 'Never present');
+    assert.ok(omitted.diagnostic?.id);
+    assert.equal((await client.send('diagnostic', { id: omitted.diagnostic.id, image: true })).image, undefined);
+    const failed = await click(tab, 'Never present', true);
+    assert.equal(failed.verified, false);
+    assert.ok(failed.diagnostic?.id);
+    assert.ok(!JSON.stringify(failed.diagnostic).includes('Never present'));
+    assert.equal(failed.diagnostic.image, undefined);
+    const summary = await client.send('diagnostic', { id: failed.diagnostic.id });
+    assert.equal(summary.steps.length, 5);
+    assert.equal(summary.steps.at(-1).status, 'failed');
+    assert.ok(summary.steps.every(step => step.action === 'act.click'));
+    assert.equal(summary.image, undefined);
+    const illustrated = await client.send('diagnostic', { id: failed.diagnostic.id, image: true });
+    assert.equal(illustrated.screenshot, 'available', JSON.stringify(illustrated));
+    assert.equal(illustrated.image.mimeType, 'image/jpeg');
+    assert.ok(illustrated.image.width <= 560 && illustrated.image.height <= 360 && illustrated.image.bytes <= 96 * 1024);
+    const image = nativeImage.createFromBuffer(Buffer.from(illustrated.image.data, 'base64'));
+    assert.equal(image.isEmpty(), false);
+
+    for (const url of ['/signin', '/private-form', '/?secret=diagnosticPrivateValue']) {
+      const sensitive = await open(url);
+      const rejection = await click(sensitive, 'Never present', true);
+      const data = await client.send('diagnostic', { id: rejection.diagnostic.id, image: true });
+      assert.equal(data.screenshot, 'omitted');
+      assert.equal(data.image, undefined);
+      assert.doesNotMatch(JSON.stringify(data), /diagnosticPrivateValue|password/i);
+    }
+    const draft = await open('/draft');
+    const observed = await client.send('observe', { id: draft.id });
+    const field = observed.elements.find(item => item.role === 'textbox' && item.name === 'Note');
+    assert.ok(field);
+    const filled = await client.send('act', { id: draft.id, ref: field.ref, revision: observed.revision,
+      type: 'fill', text: 'typed fixture secret' });
+    assert.equal(filled.verified, true);
+    await windows.get(draft.id).view.webContents.executeJavaScript(`(() => {
+      const input = document.getElementById('draft');
+      input.parentElement.replaceChildren(document.createTextNode(input.value));
+    })()`);
+    const tainted = await click(draft, 'Never present', true);
+    const privateReceipt = await client.send('diagnostic', { id: tainted.diagnostic.id, image: true });
+    assert.equal(privateReceipt.screenshot, 'omitted');
+    assert.ok(privateReceipt.steps.some(step => step.action === 'act.fill'));
+    assert.doesNotMatch(JSON.stringify(privateReceipt), /typed fixture secret/);
+
+    await shellRequest('profileMode', { id: profile.id, mode: 'collection' });
+    const filename = path.join(app.getPath('userData'), 'diagnostic-fixture.mjs');
+    await writeFile(filename, `export async function run({observe,act}) {
+      const snapshot = await observe();
+      const button = snapshot.elements.find(item => item.role === 'button' && item.name === 'Run');
+      if (button) await act({type:'click',ref:button.ref,revision:snapshot.revision,waitFor:{text:'Count 8',timeoutMs:200}});
+      throw Error('private fixture exception');
+    }`);
+    const project = { background: true, customLogic: true, purpose: 'diagnostics', range: 'fixture',
+      stop: 'after one action', output: 'verified data', recovery: 'explicit failure', maxDurationMs: 5000 };
+    const job = await client.send('submitJob', { id: tab.id, filename, project, diagnostics: true });
+    const result = (await client.send('waitJob', { jobId: job.id, timeoutMs: 6000 })).job;
+    assert.equal(result.status, 'failed');
+    const jobReceipt = await client.send('diagnostic', { id: result.diagnostic.id });
+    assert.equal(jobReceipt.kind, 'job');
+    assert.deepEqual(jobReceipt.steps.map(step => step.action), ['act.click']);
+    assert.doesNotMatch(JSON.stringify(jobReceipt), /private fixture exception/);
+    assert.equal(jobReceipt.image, undefined);
+    const jobImage = await client.send('diagnostic', { id: result.diagnostic.id, image: true });
+    assert.equal(jobImage.image?.mimeType, 'image/jpeg', JSON.stringify(jobImage));
+    assert.equal((await client.send('jobs', { jobId: job.id }))[0].diagnostic.id, result.diagnostic.id);
+    await shellRequest('cleanup', {});
+    await assert.rejects(client.send('diagnostic', { id: failed.diagnostic.id }), { code: 'diagnostic_missing' });
+    return { metadataAutomatic: true, recentSteps: 5, jpegOnRequest: true, sensitiveScreensOmitted: true,
+      failedJobIncluded: true, cleanupClears: true };
+  } finally {
+    await client.send('finishTask', { taskId }).catch(() => {});
+    client.close();
+    server.closeAllConnections();
+    await new Promise(resolve => server.close(resolve));
   }
 }
 
@@ -506,6 +620,95 @@ async function checkTaskReclamation({ execute, shellRequest, windows, createWind
     await execute('document.querySelector("#overviewLink").click()').catch(() => {});
     agent.close();
     peer.close();
+  }
+}
+
+async function checkActionPopups({ gateway, createWindow, windows }) {
+  const fixture = createServer((request, response) => {
+    response.setHeader('content-type', 'text/html; charset=utf-8');
+    if (request.url === '/jump') return response.writeHead(302, { location: '/receipt' }).end();
+    if (request.url === '/owned') return response.end('<a href="/jump" target="_blank">Open owned receipt</a>');
+    if (request.url === '/manual') return response.end(`<p id="state">Idle</p>
+      <button onclick="document.querySelector('#state').textContent='Requested';setTimeout(()=>window.open('/delayed','_blank'),130)">Open delayed receipt</button>
+      <button onclick="const child=window.open();if(child)setTimeout(()=>{child.location='/scripted'},150)">Open blank then navigate</button>
+      <button onclick="window.open('/first-choice','_blank');window.open('/second-choice','_blank')">Open two tabs</button>`);
+    const title = { '/receipt': 'Owned receipt', '/delayed': 'Delayed receipt', '/scripted': 'Scripted receipt',
+      '/first-choice': 'First choice', '/second-choice': 'Second choice' }[request.url];
+    response.end(`<title>${title}</title><p>${title}</p>`);
+  });
+  await new Promise(resolve => fixture.listen(0, '127.0.0.1', resolve));
+  const base = 'http://127.0.0.1:' + fixture.address().port;
+  const connection = name => makeClient(gateway.endpointFile, { identity: { id: 'mcp-' + randomUUID(), name } });
+  const agent = connection('弹窗归属验收');
+  const peer = connection('其他弹窗 Agent');
+  let manual;
+  const request = async (client, tab, query, role, options = {}) => {
+    const view = windows.get(tab.id).view.webContents;
+    await view.executeJavaScript('new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))');
+    const observed = await client.send('find', { id: tab.id, query, role, exact: true });
+    assert.equal(observed.matching, 1, JSON.stringify(observed));
+    return { id: tab.id, type: 'click', ref: observed.elements[0].ref, revision: observed.revision, ...options };
+  };
+  try {
+    const owned = await agent.send('open', { newProfile: '弹窗归属', url: base + '/owned', taskId: 'owned-popup' });
+    manual = await createWindow({ profileId: owned.profileId, url: base + '/manual', offscreen: true });
+    const link = await request(agent, owned, 'Open owned receipt', 'link');
+    const delayed = await request(peer, manual, 'Open delayed receipt', 'button', {
+      taskId: 'manual-popup', operationId: 'popup-operation', waitFor: { openedWindow: true, timeoutMs: 1200 },
+    });
+    const [direct, asynchronous] = await Promise.all([agent.send('act', link), peer.send('act', delayed)]);
+    const verify = (result, destination, title) => {
+      assert.equal(result.verified, true, JSON.stringify(result));
+      assert.deepEqual(result.openedWindow, { id: result.openedWindowId, url: base + destination, title });
+      assert.ok(windows.has(result.openedWindow.id));
+    };
+    verify(direct, '/receipt', 'Owned receipt');
+    assert.equal(direct.openedWindowUrl, base + '/jump');
+    verify(asynchronous, '/delayed', 'Delayed receipt');
+    assert.equal(windows.get(manual.id).taskScope, undefined);
+    const again = await peer.send('act', delayed);
+    assert.equal(again.openedWindow.id, asynchronous.openedWindow.id);
+    assert.equal(again.replayed, true);
+    const crossAgentReplay = await agent.send('act', delayed);
+    assert.equal(crossAgentReplay.code, 'operation_id_conflict');
+    assert.equal(crossAgentReplay.openedWindow, undefined);
+
+    const script = await request(peer, manual, 'Open blank then navigate', 'button', { taskId: 'manual-popup' });
+    const scripted = await peer.send('act', script);
+    verify(scripted, '/scripted', 'Scripted receipt');
+    assert.equal(scripted.openedWindowUrl, 'about:blank');
+    assert.deepEqual(await agent.send('finishTask', { taskId: 'owned-popup' }), { closed: 2, skipped: [] });
+    assert.ok(windows.has(manual.id) && windows.has(asynchronous.openedWindow.id) && windows.has(scripted.openedWindow.id));
+    assert.deepEqual(await peer.send('finishTask', { taskId: 'manual-popup' }), { closed: 2, skipped: [] });
+    assert.ok(windows.has(manual.id));
+
+    const race = await request(peer, manual, 'Open delayed receipt', 'button', {
+      taskId: 'close-during-open', waitFor: { openedWindow: true, timeoutMs: 1200 },
+    });
+    const running = peer.send('act', race);
+    await until(() => windows.get(manual.id)?.actionTaskScope?.taskId === race.taskId, 'popup action starts before task cleanup');
+    const cleanup = peer.send('finishTask', { taskId: race.taskId });
+    assert.equal((await running).openedWindow.title, 'Delayed receipt');
+    assert.deepEqual(await cleanup, { closed: 1, skipped: [] });
+    assert.ok(windows.has(manual.id));
+
+    const multiple = await request(peer, manual, 'Open two tabs', 'button', { taskId: 'multiple-popups' });
+    const unconfirmed = await peer.send('act', multiple);
+    assert.equal(unconfirmed.openedWindow, undefined, JSON.stringify(unconfirmed));
+    const candidates = [...windows.values()].filter(entry => entry.profileId === manual.profileId &&
+      ['/first-choice', '/second-choice'].includes(new URL(entry.url).pathname));
+    assert.equal(candidates.length, 2);
+    assert.deepEqual(await peer.send('finishTask', { taskId: multiple.taskId }), { closed: 0, skipped: [] });
+    await Promise.all(candidates.map(entry => peer.send('close', { id: entry.id })));
+    return { redirectedTarget: true, delayedOpen: true, blankThenNavigation: true, originalUserTabKept: true,
+      separateAgentScopes: true, duplicateReceiptSafe: true, concurrentCleanup: true, ambiguousPopupsRejected: true };
+  } finally {
+    await Promise.allSettled([agent.send('disconnectTaskSession'), peer.send('disconnectTaskSession')]);
+    if (manual) await agent.send('close', { id: manual.id }).catch(() => {});
+    agent.close();
+    peer.close();
+    fixture.closeAllConnections();
+    fixture.close();
   }
 }
 
@@ -913,6 +1116,10 @@ async function smoke({ host, windows, dispatch, createWindow, shellRequest, demo
     console.log(JSON.stringify(await checkGestures({ gateway, windows })));
     return;
   }
+  if (process.env.TASKMASTER_SMOKE_FOCUS_INPUT_ONLY === '1') {
+    console.log(JSON.stringify(await checkFocusInput({ gateway, windows })));
+    return;
+  }
   if (process.env.TASKMASTER_SMOKE_CATALOG_REAL === '1') {
     console.log(JSON.stringify(await checkCatalogHomepage({ shellRequest, createWindow, windows, execute })));
     return;
@@ -925,14 +1132,21 @@ async function smoke({ host, windows, dispatch, createWindow, shellRequest, demo
     const nativeDialogs = await checkNativeDialogs({ gateway, windows, shellRequest, createWindow });
     const visibleOffscreenClose = await checkVisibleOffscreenClose({ gateway, windows, shellRequest, demoBase });
     const operationLog = await checkOperationLogs({ execute, gateway, windows, shellRequest });
+    const diagnostics = await checkFailureDiagnostics({ gateway, shellRequest, windows });
     const closeOutcomes = await checkCloseOutcomes({ gateway, windows, shellRequest, demoBase });
     const { drafts } = await checkFirstPass({ dispatch, windows });
     const gestures = await checkGestures({ gateway, windows });
-    console.log(JSON.stringify({ nativeDialogs, visibleOffscreenClose, operationLog, closeOutcomes, drafts, gestures }));
+    const focusInput = await checkFocusInput({ gateway, windows });
+    const actionPopups = await checkActionPopups({ gateway, createWindow, windows });
+    console.log(JSON.stringify({ nativeDialogs, visibleOffscreenClose, operationLog, diagnostics, closeOutcomes, drafts, gestures, focusInput, actionPopups }));
     return;
   }
   if (process.env.TASKMASTER_SMOKE_LOGS_ONLY === '1') {
     console.log(JSON.stringify(await checkOperationLogs({ execute, gateway, windows, shellRequest })));
+    return;
+  }
+  if (process.env.TASKMASTER_SMOKE_DIAGNOSTICS_ONLY === '1') {
+    console.log(JSON.stringify(await checkFailureDiagnostics({ gateway, shellRequest, windows })));
     return;
   }
   if (process.env.TASKMASTER_SMOKE_LIBRARY_ONLY === '1') {
@@ -1348,10 +1562,12 @@ async function smoke({ host, windows, dispatch, createWindow, shellRequest, demo
   await assert.rejects(access(completed.resultFile), { code: 'ENOENT' });
   const bulkClose = await checkBulkClose({ execute, shellRequest, windows, dispatch, createWindow, demoBase });
   const taskReclamation = await checkTaskReclamation({ execute, shellRequest, windows, createWindow, demoBase, gateway, project });
+  const actionPopups = await checkActionPopups({ gateway, windows, createWindow });
   const nativeDialogs = await checkNativeDialogs({ gateway, windows, shellRequest, createWindow });
   const gestures = await checkGestures({ gateway, windows });
   const visibleOffscreenClose = await checkVisibleOffscreenClose({ gateway, windows, shellRequest, demoBase });
   const operationLog = await checkOperationLogs({ execute, gateway, windows, shellRequest });
+  const diagnostics = await checkFailureDiagnostics({ gateway, shellRequest, windows });
   const closeOutcomes = await checkCloseOutcomes({ gateway, windows, shellRequest, demoBase });
   console.log(JSON.stringify({
     chromium: process.versions.chrome, desktopWindows: 2, sameLabelControls: candidates.length,
@@ -1359,7 +1575,7 @@ async function smoke({ host, windows, dispatch, createWindow, shellRequest, demo
     backgroundScope: 'manual-per-profile', jobStatus: completed.status, quietTrustedClick: true, directPageInput: true,
     scriptVersions: true, handoffNotification: true, automaticCheckpointResume: true, agentMonitoring: true,
     profileWorkspaces: true, addressNavigation, mcpHomepage: true, realtimeOutcomes, firstPass, library, linkNavigation, cleanup,
-    bulkClose, taskReclamation, nativeDialogs, gestures, visibleOffscreenClose, operationLog, closeOutcomes,
+    bulkClose, taskReclamation, actionPopups, nativeDialogs, gestures, visibleOffscreenClose, operationLog, diagnostics, closeOutcomes,
     snapshotBackend: original.source, rawAxBytes: original.metrics.rawAxBytes,
     compactSnapshotBytes: original.metrics.payloadBytes,
     unchangedSnapshotBytes: Buffer.byteLength(JSON.stringify(unchanged)), compactSnapshotMs: original.elapsedMs,

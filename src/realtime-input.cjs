@@ -1,6 +1,6 @@
 'use strict';
 
-const coordinateTypes = ['clickAt', 'hoverAt', 'drag'];
+const coordinateTypes = ['clickAt', 'hoverAt', 'drag', 'wheelAt'];
 const alternatePointerTypes = ['dblclick', 'rightClick'];
 const keys = {
   Enter: 13, Escape: 27, Tab: 9, Backspace: 8, Delete: 46, Home: 36, End: 35,
@@ -24,9 +24,30 @@ function imagePoint(value) {
 function validGesture(args) {
   return typeof args.captureId === 'string' && /^[a-f\d-]{36}$/i.test(args.captureId) &&
     args.ref === undefined && args.match === undefined && args.frameId === undefined && imagePoint(args.point) &&
-    (args.type === 'drag' ? imagePoint(args.to) : args.to === undefined);
+    (args.type === 'drag' ? imagePoint(args.to) : args.to === undefined) &&
+    (args.type === 'wheelAt' ? validWheel(args) : args.deltaX === undefined && args.deltaY === undefined);
 }
 
+function validWheel({ deltaX = 0, deltaY = 0 }) {
+  return [deltaX, deltaY].every(value => Number.isFinite(value) && Math.abs(value) <= 4000) && Boolean(deltaX || deltaY);
+}
+
+function scrollChain({ x, y }) {
+  let target = document.elementFromPoint(x, y);
+  while (target?.shadowRoot) {
+    const inside = target.shadowRoot.elementFromPoint(x, y);
+    if (!inside || inside === target) break;
+    target = inside;
+  }
+  const positions = [[window.scrollX, window.scrollY]];
+  for (let depth = 0; target && depth < 32; depth += 1) {
+    if (target.scrollHeight > target.clientHeight || target.scrollWidth > target.clientWidth) {
+      positions.push([target.scrollLeft, target.scrollTop]);
+    }
+    target = target.assignedSlot || target.parentElement || target.getRootNode().host;
+  }
+  return positions;
+}
 function keyInput(key) {
   if (Object.hasOwn(keys, key)) return { key, code: key, windowsVirtualKeyCode: keys[key] };
   if (key === 'Shift+Tab') return { key: 'Tab', code: 'Tab', windowsVirtualKeyCode: 9, modifiers: 8 };
@@ -64,4 +85,4 @@ async function sendPointer(command, type, start, { to, onDispatch, beforeRepeat 
   }
 }
 
-module.exports = { alternatePointerTypes, coordinateTypes, keyInput, pressKeys, sendPointer, usesCoordinates, validGesture };
+module.exports = { alternatePointerTypes, coordinateTypes, keyInput, pressKeys, scrollChain, sendPointer, usesCoordinates, validGesture };

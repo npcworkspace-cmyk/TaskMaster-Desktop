@@ -127,10 +127,12 @@ async function readScript(filename, checkGate) {
 }
 
 class JobManager {
-  constructor({ root, getWindow, onChange = () => {} }) {
+  constructor({ root, getWindow, openFeed, onChange = () => {}, onAction = () => {} }) {
     this.root = path.resolve(root);
     this.getWindow = getWindow;
+    this.openFeed = openFeed;
     this.onChange = onChange;
+    this.onAction = onAction;
     this.records = new Map();
     this.scriptCopies = new Map();
     this.runs = new Map();
@@ -196,11 +198,11 @@ class JobManager {
     return { profileId, workflows };
   }
 
-  async submit({ id, filename, project } = {}) {
+  async submit({ id, filename, project, diagnostics } = {}) {
     if (typeof filename !== 'string' || !path.isAbsolute(filename)) {
       throw Error('请传入本机 .mjs 文件的绝对路径。');
     }
-    return this.acceptScript({ id, filename, project, sourcePath: filename });
+    return this.acceptScript({ id, filename, project, sourcePath: filename, diagnostics });
   }
 
   async result({ jobId, offset = 0, limit = 12000 } = {}) {
@@ -230,7 +232,7 @@ class JobManager {
       sourcePath: this.scriptFile(jobId), sourceHash: version.hash, reusedFrom: jobId });
   }
 
-  async acceptScript({ id, filename, project, sourcePath, sourceHash, reusedFrom, profileId = this.profileForWindow(id) }) {
+  async acceptScript({ id, filename, project, sourcePath, sourceHash, reusedFrom, diagnostics, profileId = this.profileForWindow(id) }) {
     this.checkGate(id);
     if (this.owns(id)) throw new Error('当前窗口已有后台任务。');
     const plan = acceptedProject(project);
@@ -255,6 +257,7 @@ class JobManager {
         filename: path.basename(filename),
         scriptHash,
         ...(reusedFrom ? { reusedFrom } : {}),
+        ...(diagnostics === true && { diagnostics: true }),
         project: plan,
         status: 'running',
         createdAt: time,
@@ -282,25 +285,32 @@ class JobManager {
     }
   }
 
-  async resume({ id, jobId } = {}) {
-    this.checkGate(id);
+  async resume({ id, jobId } = {}, { verifiedHandoff } = {}) {
+    this.checkGate(id, verifiedHandoff);
     if (this.owns(id)) throw new Error('当前窗口已有后台任务。');
     const record = this.records.get(jobId);
     if (!record || record.windowId !== id || !RESUMABLE_STATES.has(record.status)) {
       throw new Error('找不到此窗口可继续的后台任务。');
     }
+    const checkProfile = () => {
+      if (record.profileId && this.profileForWindow(id) !== record.profileId) {
+        throw new Error('当前窗口的 Profile 已切换，请返回原 Profile。');
+      }
+      return this.checkGate(id, verifiedHandoff);
+    };
+    checkProfile();
     if (record.checkpoint === null) throw new Error('此任务没有已保存的断点。');
     const pending = Promise.withResolvers();
     this.pending.set(id, pending.promise);
     try {
-      const source = await readScript(this.scriptFile(jobId), () => this.checkGate(id));
+      const source = await readScript(this.scriptFile(jobId), checkProfile);
       const expectedHash = this.scriptCopies.get(jobId);
       if (expectedHash && hashScript(source) !== expectedHash) throw new Error('保存的脚本版本已发生变化。');
-      const engine = this.checkGate(id);
+      const engine = checkProfile();
       record.status = 'running';
       record.error = null;
       await this.save(record);
-      this.start(record, engine, source);
+      this.start(record, engine, source, verifiedHandoff);
       this.emit(record);
       return publicRecord(record);
     } finally {
@@ -329,11 +339,14 @@ class JobManager {
 
   scriptFile(id) { return path.join(this.directory(id), 'script.mjs'); }
 
-  checkGate(id) {
+  checkGate(id, verifiedHandoff) {
     if (this.closing) throw new Error('TaskMaster Desktop 正在关闭。');
     const window = typeof id === 'string' && id ? this.getWindow(id) : null;
     if (!window) throw new Error('找不到指定的浏览器窗口。');
     if (window.batchEnabled !== true) throw new Error('请先将此 Profile 切换到「批量采集」。');
+    if (window.handoff?.verification && window.handoff.verification !== verifiedHandoff) {
+      throw new Error('请先完成人工验证再启动后台任务。');
+    }
     const engine = window.engine ?? window;
     if (typeof engine.observe !== 'function' || typeof engine.act !== 'function') {
       throw new Error('当前窗口的浏览器还没有准备好。');
@@ -431,7 +444,7 @@ class JobManager {
     }
   }
 
-  start(record, engine, source) {
+  start(record, engine, source, verifiedHandoff) {
     let worker;
     try {
       worker = createJobWorker({ source, recovered: json(record.checkpoint) });
@@ -441,7 +454,7 @@ class JobManager {
       void this.finish(run, 'failed', error.message);
       return;
     }
-    const run = { worker, record, engine, chain: Promise.resolve(), waiting: 0 };
+    const run = { worker, record, engine, verifiedHandoff, chain: Promise.resolve(), waiting: 0, controller: new AbortController() };
     this.runs.set(record.id, run);
     run.timer = setTimeout(() => {
       void this.finish(run, 'failed', '后台任务已达到声明的运行时限。');
@@ -484,11 +497,45 @@ class JobManager {
   async execute(run, message) {
     const { record, engine } = run;
     const value = JSON.parse(message.input);
+    let window;
+    if (['observe', 'act', 'extract', 'wait', 'feed'].includes(message.method)) {
+      window = this.getWindow(record.windowId);
+      if (!window || (window.engine ?? window) !== engine ||
+          (window.profileId || record.windowId) !== (record.profileId || record.windowId)) {
+        throw new Error('原任务窗口或 Profile 已变化，请从断点在原 Profile 继续。');
+      }
+      if (window.handoff?.verification && window.handoff.verification !== run.verifiedHandoff) {
+        throw new Error('需要人工验证，请先交还此窗口。');
+      }
+      run.controller.signal.throwIfAborted();
+    }
     switch (message.method) {
       case 'observe':
         return engine.observe(value ?? {});
-      case 'act':
-        return engine.act(value ?? {});
+      case 'act': {
+        if (value?.type === 'pasteImage') throw Error('粘贴本地图片只可通过实时浏览器操作。');
+        const start = performance.now();
+        let result, failure;
+        try {
+          result = await engine.act(value ?? {});
+          return result;
+        } catch (error) {
+          failure = error;
+          throw error;
+        } finally {
+          try {
+            this.onAction({ jobId: record.id, windowId: record.windowId, type: typeof value?.type === 'string' ? value.type.slice(0, 50) : undefined,
+              elapsedMs: Math.round(performance.now() - start), code: failure?.code || result?.code,
+              failed: Boolean(failure) || result?.ok === false || result?.verified === false });
+          } catch { /* Diagnostics cannot change the action receipt. */ }
+        }
+      }
+      case 'extract':
+        return engine.extract(value ?? {});
+      case 'wait':
+        return engine.wait(value ?? {}, { signal: run.controller.signal });
+      case 'feed':
+        return this.requestFeed(run, window, value ?? {});
       case 'checkpoint':
         if (value === null) throw new Error('断点需要可恢复的数据。');
         json(value, 256 * 1024);
@@ -507,10 +554,33 @@ class JobManager {
     }
   }
 
+  async requestFeed(run, window, options) {
+    if (options.mode === 'stop' && run.feed) {
+      const feed = run.feed;
+      run.feed = undefined;
+      return feed.close();
+    }
+    if (options.mode === 'read' && run.feed) return run.feed.request(options);
+    if (options.mode !== 'start' || typeof this.openFeed !== 'function') {
+      throw Error('请先启动此任务的同源 JSON 数据流，再读取或停止。');
+    }
+    run.feed ||= await this.openFeed(window, run.verifiedHandoff);
+    try {
+      run.controller.signal.throwIfAborted();
+      return await run.feed.request(options);
+    } catch (error) {
+      const feed = run.feed;
+      run.feed = undefined;
+      await feed.close().catch(() => {});
+      throw error;
+    }
+  }
+
   finish(run, status, fault, result) {
     if (run.finishing) return run.finishing;
     const { record } = run;
     clearTimeout(run.timer);
+    run.controller?.abort();
     run.finishing = Promise.resolve().then(async () => {
       if (status === 'stopped') {
         record.status = 'stopping';
@@ -519,6 +589,7 @@ class JobManager {
       try {
         await run.worker?.terminate();
         await run.chain.catch(() => {});
+        await run.feed?.close().catch(() => {});
         const settled = { ...record, status, error: fault ? String(fault).slice(0, 2000) : null };
         if (status === 'completed') {
           const filename = path.join(this.directory(record.id), 'result.json');

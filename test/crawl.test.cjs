@@ -126,6 +126,36 @@ test('an oversized row stays complete in NDJSON while the Agent page stays small
   assert.equal(written[1].data.values.length, 200);
 });
 
+test('row projections preserve the saved data and the running crawl emits a heartbeat with no results yet', async (t) => {
+  let activeResponse;
+  const { crawler, base } = await fixture(t, (_request, response) => { activeResponse = response; });
+  const job = await crawler.submit({ id: 'a', project: { seeds: [base + '/first'] } });
+  await until(() => activeResponse);
+  const baseline = crawler.list('a')[0].updatedAt;
+  const heartbeat = await until(() => {
+    const record = crawler.list('a')[0];
+    return record.updatedAt > baseline && record;
+  });
+  assert.equal(heartbeat.status, 'running');
+  assert.equal(heartbeat.progress.done, 0);
+  activeResponse.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+  activeResponse.end('<main>Hi 🍦!<a href="/link"> next</a></main>');
+  const finished = await completed(crawler, job.id);
+  const args = { id: 'a', jobId: job.id };
+  const original = await crawler.rows(args);
+  const compact = await crawler.rows({ ...args, includeLinks: false, maxTextChars: 4 });
+  const noText = await crawler.rows({ ...args, maxTextChars: 0 });
+  assert.deepEqual(original.rows[0].links, [base + '/link']);
+  assert.equal(compact.rows[0].text, 'Hi ');
+  assert.equal(Object.hasOwn(compact.rows[0], 'links'), false);
+  assert.equal(compact.rows[0].truncated, true);
+  assert.equal(noText.rows[0].text, '');
+  assert.equal(original.next, compact.next);
+  assert.deepEqual(JSON.parse(await fs.readFile(finished.resultFile, 'utf8')), original.rows[0]);
+  await assert.rejects(crawler.rows({ ...args, includeLinks: 'false' }), /includeLinks/);
+  await assert.rejects(crawler.rows({ ...args, maxTextChars: -1 }), /每行正文/);
+});
+
 test('concurrency increases loopback rows per second while respecting the per-origin limit', async (t) => {
   let measuring = false;
   let open = 0;
