@@ -261,8 +261,9 @@ function createCard(profileId) {
   preview.addEventListener('click', () => open.click());
   heading.append(open);
   const description = node('p');
-  const proxyExit = node('p', 'card-proxy-exit');
+  const proxyExit = node('span', 'card-proxy-exit');
   proxyExit.hidden = true;
+  preview.append(proxyExit);
   const detail = node('div', 'card-detail');
   const closeTabs = control('关闭全部标签', () => closeOpenTabs(profileId), 'quiet card-close-tabs');
   detail.append(description, closeTabs);
@@ -275,7 +276,7 @@ function createCard(profileId) {
   settingsToggle.setAttribute('aria-controls', 'profileSettingsPage');
   controls.append(collection, lifecycle, restart);
   header.append(heading, jobStatus, settingsToggle);
-  card.append(preview, header, detail, proxyExit, controls, edge, robot);
+  card.append(preview, header, detail, controls, edge, robot);
   byId('grid').append(card);
   const item = { card, preview, placeholder, frame, open, description, proxyExit, jobStatus, closeTabs, collection, lifecycle };
   cards.set(profileId, item);

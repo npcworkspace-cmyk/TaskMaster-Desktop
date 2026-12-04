@@ -259,7 +259,11 @@ h1, h2, p { margin: 0; }
 .card h2 { min-width: 0; flex: 1; font-size: 15px; line-height: 1.15; }
 .open-card { border: 0; background: transparent; padding: 0; text-align: left; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 690; color: inherit; }
 .card p { min-height: 18px; color: var(--quiet); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; }
-.card .card-proxy-exit { min-height: 0; line-height: 16px; font-variant-numeric: tabular-nums; }
+.card-proxy-exit {
+  position: absolute; z-index: 0; inset-inline-start: 8px; inset-block-end: 8px; max-inline-size: calc(100% - 16px);
+  padding: 2px 6px; border: 1px solid #d9dce0; border-radius: 6px; color: #272a30; background: #fffffff5;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11px; line-height: 16px; font-variant-numeric: tabular-nums;
+}
 .card-detail { display: flex; align-items: center; gap: 6px; }
 .card-detail p { flex: 1; min-width: 0; }
 .card-close-tabs { min-height: 24px; padding: 1px 4px; font-size: 12px; }

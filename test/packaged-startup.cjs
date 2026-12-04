@@ -127,7 +127,7 @@ async function verifyReleaseChecks(executable) {
       result.browserImport?.folderFlow && result.browserImport?.sharedBookmarks && result.browserImport?.sharedHistory &&
       result.browserImport?.credentialsExcluded && result.profileProxy?.twoTabsOneExtraction &&
       result.profileProxy?.authenticatedProxy && result.profileProxy?.refreshedOnRestart && result.profileProxy?.noDirectFallback &&
-      result.profileProxy?.publicExitAndCountry && result.profileProxy?.fixedProxyExit);
+      result.profileProxy?.publicExitAndCountry && result.profileProxy?.fixedProxyExit && result.profileProxy?.thumbnailSizePreserved);
     console.log(JSON.stringify(result));
   } catch (error) {
     if (error.stderr) console.error(error.stderr);

@@ -95,6 +95,19 @@ async function checkProfileProxy({ windows, createWindow, shellRequest, execute,
       'the Profile thumbnail displays the confirmed exit and localized country');
     await until(() => execute('document.getElementById("profileProxyExit").textContent.includes("203.0.113.32 · 美国")'),
       'the network settings update when the exit check completes');
+    await click('#settingsClose');
+    await until(() => execute('!document.getElementById("overview").hidden'), 'shows Profile cards again');
+    assert.equal(await execute(`(() => {
+      const badge = document.querySelector(${JSON.stringify(cardExit)});
+      const preview = badge.closest('.preview');
+      const card = badge.closest('.card');
+      const size = () => [card.offsetWidth, card.offsetHeight, preview.offsetWidth, preview.offsetHeight].join('x');
+      const shown = size();
+      badge.hidden = true;
+      const hidden = size();
+      badge.hidden = false;
+      return shown === hidden;
+    })()`), true, 'the exit badge does not resize the card or thumbnail');
     await shellRequest('profileRestart', { id: workspace.id });
     assert.equal(extractions, 2);
     await until(async () => {
@@ -118,7 +131,7 @@ async function checkProfileProxy({ windows, createWindow, shellRequest, execute,
     await assert.rejects(createWindow({ profileId: failed.id, url: target }), { code: 'profile_proxy_unavailable' });
     assert.equal(windows.size, before, 'a failed extraction does not fall back to an unproxied tab');
     return { profileSettings: true, encrypted: true, twoTabsOneExtraction: true, authenticatedProxy: true,
-      refreshedOnRestart: true, noDirectFallback: true, publicExitAndCountry: true, fixedProxyExit: true };
+      refreshedOnRestart: true, noDirectFallback: true, publicExitAndCountry: true, fixedProxyExit: true, thumbnailSizePreserved: true };
   } finally {
     for (const profile of [workspace, fixed, failed]) if (profile) await shellRequest('profileClose', { id: profile.id }).catch(() => {});
     await Promise.all([stop(proxy), stop(extraction)]);
