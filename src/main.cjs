@@ -636,8 +636,19 @@ function mountWindow({ id = randomUUID(), title = '新标签页', profileId, off
           }
           if (windows.get(child.id) !== child || childPage.isDestroyed()) return undefined;
           const loaded = childPage.getURL();
+          let title = childPage.getTitle();
+          // On a fast commit the browser title can still be the generated URL label.
+          if (loaded && loaded !== 'about:blank' && (!title || title === loaded || title === loaded.replace(/^https?:\/\//, ''))) {
+            const titleDeadline = AbortSignal.timeout(250);
+            const documentTitle = await Promise.race([
+              childPage.executeJavaScript('document.title').catch(() => undefined),
+              once(titleDeadline, 'abort').then(() => undefined),
+            ]);
+            if (windows.get(child.id) !== child || childPage.isDestroyed() || childPage.getURL() !== loaded) return undefined;
+            if (typeof documentTitle === 'string' && documentTitle.trim()) title = documentTitle.trim();
+          }
           return { id: child.id, url: loaded && loaded !== 'about:blank' ? loaded : url,
-            title: childPage.getTitle() || child.title };
+            title: title || child.title };
         }, claim: () => { if (triggeredBy && !child.temporaryProfile && windows.get(child.id) === child) child.taskScope = triggeredBy; } });
         if (!child.temporaryProfile) saveWindows();
         if (front) {
