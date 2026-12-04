@@ -110,6 +110,7 @@
       <section id="profileSettingsPage" class="settings-page" data-settings-page aria-labelledby="profileSettingsTitle" hidden>
         <h1 id="profileSettingsTitle">Profile 设置</h1>
         <p id="profileSettingsName" class="settings-context"></p>
+        <p id="profileSettingsProxyExit" class="helper proxy-exit-value" role="status" hidden></p>
         <div class="settings-link-list">
           <button id="profileRenameLink" class="settings-link" type="button">修改名称</button>
           <button id="profileModeLink" class="settings-link" type="button">工作模式</button>
@@ -139,6 +140,7 @@
       <section id="profileProxyPage" class="settings-page" data-settings-page aria-labelledby="profileProxyTitle" hidden>
         <h1 id="profileProxyTitle">网络代理</h1>
         <p id="profileProxyName" class="settings-context"></p>
+        <p id="profileProxyExit" class="helper proxy-exit-value" role="status" hidden></p>
         <form id="profileProxyForm" class="settings-form" aria-labelledby="profileProxyTitle" method="post" autocomplete="off">
           <label for="profileProxyMode">连接方式</label>
           <select id="profileProxyMode" name="mode">

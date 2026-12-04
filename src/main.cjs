@@ -17,6 +17,7 @@ const { discoverChromiumProfiles, importChromiumProfile } = require('./browser-i
 const { startGateway } = require('./gateway.cjs');
 const { loadProfiles } = require('./profiles.cjs');
 const { loadProfileProxies } = require('./profile-proxies.cjs');
+const { requestProfileExit } = require('./profile-proxy-transport.cjs');
 const { historyUrl, loadBrowserHistory } = require('./browser-history.cjs');
 const { createTemporaryProfiles } = require('./temporary-profiles.cjs');
 const { createAgentProfileLeases, PROFILE_LEASE_ACTIONS } = require('./agent-profile-leases.cjs');
@@ -222,11 +223,21 @@ function entryFor(id) {
   if (!entry) throw Error('找不到浏览器窗口。');
   return entry;
 }
+function proxyExitFor(profileId) {
+  const status = profileProxies?.status(profileId);
+  if (!status || status.egressStatus === 'inactive') return;
+  if (status.egressStatus === 'ready' && status.egress) {
+    return { state: 'verified', ip: status.egress.ip, countryCode: status.egress.country };
+  }
+  if (['checking', 'unavailable'].includes(status.egressStatus)) return { state: status.egressStatus };
+}
 function publicWindow(entry) {
   const { id, title, url, profileId, offscreen, batchEnabled, collectionEnabled, collectionRequest, realtimeActive, status, task, download, navigation } = entry;
   const browserDialog = entry.engine.nativeDialogs?.last;
+  const proxyExit = !entry.temporaryProfile && proxyExitFor(profileId);
   return { id, title, url, profileId, profileName: entry.temporaryProfile ? '临时资料' : profiles.get(profileId)?.name,
     ...(entry.temporaryProfile && { ephemeral: true }), batchEnabled, collectionEnabled,
+    ...(proxyExit && { proxyExit }),
     mode: collectionEnabled ? 'collection' : 'realtime',
     offscreen, collectionRequest, realtimeActive, verification: entry.handoff.verification, handoffRevision: entry.handoff.revision,
     ...(entry.privateLogin && { privateLogin: true }),
@@ -444,7 +455,6 @@ function profileSession(id) {
   extensionDebugger?.register(browserSession);
   return browserSession;
 }
-
 function checkExternalTabCapacity(profileId) {
   if (windows.size >= externalTabLimit || [...windows.values()].filter(entry => entry.profileId === profileId).length >= profileTabLimit) {
     throw Object.assign(Error('已达到并发标签上限，请结束一个任务释放标签。'), { code: 'tab_capacity' });
@@ -1201,7 +1211,9 @@ function publicProfiles(sessionId) {
   const { profiles: items, defaultId } = profiles.list();
   return { defaultId, profiles: items.map(profile => {
     const owner = agentProfileLeases.owner(profile.id);
+    const proxyExit = (!sessionId || !owner || owner.sessionId === sessionId) && proxyExitFor(profile.id);
     return { ...profile, open: [...windows.values()].some(entry => entry.profileId === profile.id),
+      ...(proxyExit && { proxyExit }),
       savedTabs: [...closedTabs.values()].filter(entry => entry.profileId === profile.id).length,
       mode: collectionProfiles.has(profile.id) ? 'collection' : 'realtime',
       occupancy: owner ? { state: 'occupied', agentName: owner.name, ownedByCaller: owner.sessionId === sessionId }
@@ -2005,7 +2017,11 @@ async function start() {
   }
   await serveDemo();
   profiles = await loadProfiles(dataPath('profiles.json'));
-  profileProxies = await loadProfileProxies(dataPath('profile-proxies.json'), safeStorage, { sessionFor: profileSession, allowLoopback: isSmoke });
+  profileProxies = await loadProfileProxies(dataPath('profile-proxies.json'), safeStorage, {
+    sessionFor: profileSession, allowLoopback: isSmoke, requestExit: requestProfileExit,
+    ...(isSmoke && { exitUrl: 'http://taskmaster-profile-proxy.test/exit-trace' }),
+    onStatusChange: () => emit('profiles', publicProfiles()),
+  });
   app.on('login', (event, contents, details, authInfo, respond) => {
     const credentials = profileProxies.credentialsFor(contents?.session, details, authInfo);
     if (!credentials) return;

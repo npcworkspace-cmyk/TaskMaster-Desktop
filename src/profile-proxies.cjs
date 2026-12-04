@@ -1,9 +1,13 @@
 'use strict';
 
+const { isIP } = require('node:net');
 const { isProfileId, openProfileData } = require('./profile-data.cjs');
 
 const KOOKEEY_DOMAINS = ['kookeey.com', 'kookeey.net', 'kookeey.info', 'kookeey.io'];
 const PROXY_PROTOCOLS = new Set(['http', 'https', 'socks5']);
+const PROXY_EXIT_URL = 'https://www.cloudflare.com/cdn-cgi/trace';
+const PROXY_EXIT_TIMEOUT = 5000;
+const PROXY_EXIT_MAX_BYTES = 4096;
 
 function proxyError(message) {
   return Object.assign(Error(message), { code: 'profile_proxy_unavailable' });
@@ -79,6 +83,45 @@ async function extractEndpoint(link, protocol, request) {
   return address;
 }
 
+function matchesProxyRoute(route, endpoint) {
+  const match = typeof route === 'string' && /^(PROXY|HTTPS|SOCKS5) ([^;\s]+)$/.exec(route.trim());
+  if (!match) return false;
+  const scheme = match[1] === 'PROXY' ? 'http' : match[1].toLowerCase();
+  if (scheme !== endpoint.scheme) return false;
+  const address = proxyEndpoint(match[2], scheme);
+  return address?.scheme === endpoint.scheme && address.host === endpoint.host && address.port === endpoint.port;
+}
+
+async function readProxyExit({ session, endpoint, credentials }, url, signal, requestExit) {
+  const route = await session.resolveProxy(url);
+  signal.throwIfAborted();
+  if (!matchesProxyRoute(route, endpoint)) return null;
+  const response = await requestExit({ session, endpoint, credentials, url, signal, maxBytes: PROXY_EXIT_MAX_BYTES });
+  if (!response.ok || !response.body) {
+    response.body?.destroy?.();
+    await response.body?.cancel?.();
+    return null;
+  }
+  const chunks = [];
+  let bytes = 0;
+  for await (const chunk of response.body) {
+    signal.throwIfAborted();
+    bytes += chunk.byteLength;
+    if (bytes > PROXY_EXIT_MAX_BYTES) return null;
+    chunks.push(chunk);
+  }
+  const lines = Buffer.concat(chunks).toString('utf8').split(/\r?\n/);
+  const addresses = lines.filter(line => line.startsWith('ip='));
+  const countries = lines.filter(line => line.startsWith('loc='));
+  if (addresses.length !== 1 || countries.length !== 1) return null;
+  const ip = addresses[0].slice(3), country = countries[0].slice(4);
+  return isIP(ip) && /^[A-Z]{2}$/.test(country) ? { ip, country } : null;
+}
+
+function fetchProxyExit({ session, url, signal }) {
+  return session.fetch(url, { signal, credentials: 'omit', redirect: 'error', bypassCustomProtocolHandlers: true });
+}
+
 function validRecords(records) {
   return Array.isArray(records) && records.every(record => isProfileId(record?.profileId) &&
     ['extract', 'fixed'].includes(record.mode) && PROXY_PROTOCOLS.has(record.protocol) &&
@@ -86,7 +129,8 @@ function validRecords(records) {
     new Set(records.map(record => record.profileId)).size === records.length;
 }
 
-async function loadProfileProxies(filename, safeStorage, { sessionFor, allowLoopback = false, request = fetch }) {
+async function loadProfileProxies(filename, safeStorage, { sessionFor, allowLoopback = false, request = fetch,
+  exitUrl = PROXY_EXIT_URL, requestExit = fetchProxyExit, onStatusChange = () => {} }) {
   const store = await openProfileData(filename, () => [], validRecords);
   const workspaces = new Map();
   const appliedSessions = new WeakSet();
@@ -116,10 +160,35 @@ async function loadProfileProxies(filename, safeStorage, { sessionFor, allowLoop
   function status(profileId) {
     const record = find(store.get(), profileId);
     const workspace = workspaces.get(profileId);
+    const active = Boolean(workspace?.endpoint && !workspace.closing);
     // Display the routing choice without returning any link, endpoint or credentials to the shell.
     return { mode: record?.mode ?? 'system', protocol: record?.protocol ?? 'http', configured: Boolean(record),
-      hasCredentials: record?.hasCredentials === true, inUse: Boolean(workspace?.endpoint),
+      hasCredentials: record?.hasCredentials === true, inUse: active, active,
+      egressStatus: active ? workspace.egressStatus : 'inactive', egress: active && workspace.egress ? { ...workspace.egress } : null,
       restartRequired: Boolean(workspace && workspace.secret !== (record?.secret ?? null)) };
+  }
+
+  function notify(profileId) {
+    try { onStatusChange(profileId); } catch { /* A closed view does not affect proxy configuration. */ }
+  }
+
+  async function checkExit(profileId, workspace) {
+    const controller = new AbortController();
+    const { signal } = controller;
+    workspace.exitCheck = controller;
+    workspace.egressStatus = 'checking';
+    const timeout = setTimeout(() => controller.abort(), PROXY_EXIT_TIMEOUT);
+    timeout.unref();
+    const aborted = new Promise(resolve => signal.addEventListener('abort', () => resolve(null), { once: true }));
+    const pending = readProxyExit(workspace, exitUrl, signal, requestExit).catch(() => null);
+    notify(profileId);
+    const egress = await Promise.race([pending, aborted]);
+    clearTimeout(timeout);
+    if (workspaces.get(profileId) !== workspace || workspace.closing) return;
+    delete workspace.exitCheck;
+    workspace.egress = egress;
+    workspace.egressStatus = egress ? 'ready' : 'unavailable';
+    notify(profileId);
   }
 
   async function configure(workspace, record) {
@@ -154,7 +223,9 @@ async function loadProfileProxies(filename, safeStorage, { sessionFor, allowLoop
     const record = find(store.get(), profileId);
     const workspace = { session: sessionFor(profileId), secret: record?.secret ?? null };
     workspaces.set(profileId, workspace);
-    workspace.ready = configure(workspace, record).catch(error => {
+    workspace.ready = configure(workspace, record).then(() => {
+      if (workspace.endpoint && !workspace.closing) void checkExit(profileId, workspace);
+    }).catch(error => {
       if (!workspace.closing) workspaces.delete(profileId);
       throw error?.code === 'profile_proxy_unavailable' ? error : proxyError('无法启用此 Profile 的代理。');
     });
@@ -164,9 +235,14 @@ async function loadProfileProxies(filename, safeStorage, { sessionFor, allowLoop
   function release(profileId) {
     const workspace = workspaces.get(profileId);
     if (!workspace) return Promise.resolve();
-    workspace.closing ||= workspace.ready.catch(() => {}).then(async () => {
+    if (workspace.closing) return workspace.closing;
+    workspace.closing = workspace.ready.catch(() => {}).then(async () => {
       if (workspace.endpoint) await workspace.session.closeAllConnections();
-    }).catch(() => {}).finally(() => { workspaces.delete(profileId); });
+    }).catch(() => {}).finally(() => {
+      workspaces.delete(profileId);
+      if (workspace.endpoint) notify(profileId);
+    });
+    workspace.exitCheck?.abort();
     return workspace.closing;
   }
 

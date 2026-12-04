@@ -156,6 +156,7 @@ h1, h2, p { margin: 0; }
 .proxy-fields { display: grid; gap: 7px; min-inline-size: 0; margin: 0; padding: 10px 0 0; border: 0; border-block-start: 1px solid var(--line); }
 .proxy-fields input:not([type=checkbox]) { width: 100%; min-inline-size: 0; }
 .proxy-fields .helper { margin-block-end: 7px; }
+.proxy-exit-value { overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
 .settings-form input:not([type=checkbox], [type=radio]), .settings-form select, #revealedValue { max-width: 100%; }
 .settings-page footer, dialog footer { display: flex; flex-wrap: wrap; justify-content: end; gap: 8px; }
 .settings-page footer { margin-block-start: 11px; }
@@ -258,6 +259,7 @@ h1, h2, p { margin: 0; }
 .card h2 { min-width: 0; flex: 1; font-size: 15px; line-height: 1.15; }
 .open-card { border: 0; background: transparent; padding: 0; text-align: left; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 690; color: inherit; }
 .card p { min-height: 18px; color: var(--quiet); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; }
+.card .card-proxy-exit { min-height: 0; line-height: 16px; font-variant-numeric: tabular-nums; }
 .card-detail { display: flex; align-items: center; gap: 6px; }
 .card-detail p { flex: 1; min-width: 0; }
 .card-close-tabs { min-height: 24px; padding: 1px 4px; font-size: 12px; }

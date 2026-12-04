@@ -9,6 +9,7 @@ const previews = new Map();
 const lastTabs = new Map();
 const pendingModes = new Set();
 const modeChoices = [['realtime', '实时看屏'], ['collection', '批量采集']];
+const proxyRegions = new Intl.DisplayNames(['zh-CN'], { type: 'region', fallback: 'none' });
 const statusText = {
   ready: '就绪', thinking: 'Agent 判断中', acting: 'Agent 操作中', watching: '盯屏中', waiting: '等待你操作',
   done: '已完成', failed: '有异常', dialog: '网页弹窗', manual: '手动操作', running: '后台运行',
@@ -208,6 +209,31 @@ function jobProgress(job) {
   return job?.purpose || job?.project?.purpose || '';
 }
 
+function proxyExitText(exit) {
+  if (exit?.state === 'checking') return '出口检查中…';
+  if (exit?.state === 'unavailable') return '出口待确认';
+  if (exit?.state !== 'verified') return '';
+  if (!exit.ip) return '出口待确认';
+  const region = /^[A-Z]{2}$/.test(exit.countryCode) ? proxyRegions.of(exit.countryCode) : undefined;
+  return `${exit.ip} · ${region || '地区待确认'}`;
+}
+
+function proxyExitDetails(exit) {
+  const value = proxyExitText(exit);
+  return exit?.state === 'verified' && exit.ip ? `代理出口 ${value}` : value;
+}
+
+function paintProxyExitSettings() {
+  if (!profileSettingsId) return;
+  const profile = profiles.find(item => item.id === profileSettingsId);
+  const text = proxyExitDetails(profile?.proxyExit);
+  for (const id of ['profileSettingsProxyExit', 'profileProxyExit']) {
+    const output = byId(id);
+    if (output.textContent !== text) output.textContent = text;
+    output.hidden = !text;
+  }
+}
+
 function createCard(profileId) {
   const card = node('article', 'card');
   card.dataset.profileId = profileId;
@@ -235,6 +261,8 @@ function createCard(profileId) {
   preview.addEventListener('click', () => open.click());
   heading.append(open);
   const description = node('p');
+  const proxyExit = node('p', 'card-proxy-exit');
+  proxyExit.hidden = true;
   const detail = node('div', 'card-detail');
   const closeTabs = control('关闭全部标签', () => closeOpenTabs(profileId), 'quiet card-close-tabs');
   detail.append(description, closeTabs);
@@ -247,9 +275,9 @@ function createCard(profileId) {
   settingsToggle.setAttribute('aria-controls', 'profileSettingsPage');
   controls.append(collection, lifecycle, restart);
   header.append(heading, jobStatus, settingsToggle);
-  card.append(preview, header, detail, controls, edge, robot);
+  card.append(preview, header, detail, proxyExit, controls, edge, robot);
   byId('grid').append(card);
-  const item = { card, preview, placeholder, frame, open, description, jobStatus, closeTabs, collection, lifecycle };
+  const item = { card, preview, placeholder, frame, open, description, proxyExit, jobStatus, closeTabs, collection, lifecycle };
   cards.set(profileId, item);
   return item;
 }
@@ -538,6 +566,10 @@ function paintProfileCard(profileId) {
     !entry && profile.savedTabs ? profile.savedTabs + ' 个标签页已保留' : '';
   item.description.textContent = [crawlVerificationNotice(entry?.id) || jobProgress(job) || entry?.task || page, tabCount]
     .filter(Boolean).join(' · ');
+  const proxyExit = proxyExitText(profile.proxyExit);
+  if (item.proxyExit.textContent !== proxyExit) item.proxyExit.textContent = proxyExit;
+  item.proxyExit.hidden = !proxyExit;
+  item.proxyExit.title = proxyExit;
   const displayStatus = needsVerification ? 'verification' : collecting ? 'collecting'
     : entry?.collectionRequest && !entry.collectionEnabled && !job ? 'collection-requested' : state;
   badge(item.jobStatus, displayStatus);
@@ -597,7 +629,13 @@ function paintFocused(entry) {
   error.hidden = !entry.navigation?.error;
   byId('addressGo').textContent = entry.navigation?.loading ? '打开中' : '前往';
   byId('bookmarkCurrent').disabled = !/^https?:\/\//.test(entry.url) || Boolean(entry.navigation?.loading);
-  byId('activeProfile').textContent = profileName(entry.profileId) || entry.profileName || 'Profile';
+  const profile = profiles.find(item => item.id === entry.profileId);
+  const profileButton = byId('activeProfile');
+  profileButton.textContent = profile?.name || entry.profileName || 'Profile';
+  const exitDetails = proxyExitDetails(profile?.proxyExit);
+  profileButton.title = exitDetails ? `管理 Profile · ${exitDetails}` : '管理 Profile';
+  if (exitDetails) profileButton.setAttribute('aria-description', exitDetails);
+  else profileButton.removeAttribute('aria-description');
   paintModeLink(byId('collectionMode'), entry.profileId);
   byId('onePassword').disabled = !/^https?:\/\//.test(entry.url) || Boolean(entry.privateLogin || running);
   const verificationExpired = entry.verification?.observation === 'expired';
@@ -726,6 +764,7 @@ function applyProfiles(data) {
     cards.delete(id);
   }
   for (const profile of profiles) paintProfileCard(profile.id);
+  paintProxyExitSettings();
   byId('profileCount').textContent = profiles.length + ' 个 Profile';
   byId('emptyProfiles').hidden = profiles.length !== 0;
   for (const entry of windows.values()) paintTab(entry);
@@ -961,6 +1000,7 @@ function showProfileSettings(profileId) {
   if (!profileName(profileId)) return;
   profileSettingsId = profileId;
   byId('profileSettingsName').textContent = profileName(profileId);
+  paintProxyExitSettings();
   openSettings('profileSettingsPage');
 }
 
@@ -1000,6 +1040,7 @@ async function openProxySettings() {
   byId('profileProxyStatus').textContent = settings.restartRequired ? '下次打开此 Profile 时使用已保存的设置。' :
     settings.inUse ? '当前工作区已启用代理。' : '打开 Profile 时建立连接，同一 Profile 的标签共用它。';
   paintProxyFields();
+  paintProxyExitSettings();
   setNotice(form, '');
   openSettings('profileProxyPage');
 }

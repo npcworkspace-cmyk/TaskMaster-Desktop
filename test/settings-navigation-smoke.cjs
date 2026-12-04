@@ -281,17 +281,11 @@ async function checkSettingsNavigation({ host, windows, createWindow, shellReque
     await expectBrowser(second);
     const targetSession = windows.get(second.id).view.webContents.session;
     const targetOrigin = `chrome-extension://${loaded(second).id}`;
-    await targetSession.serviceWorkers.startWorkerForScope(targetOrigin + '/');
-    await eventually(() => execute(`!document.getElementById('extensionToolbarDot').hidden &&
-      document.getElementById('extensionToolbarDot').dataset.state === 'running'`), 'green light for the running extension worker');
     await click('#extensionsLink');
     await eventually(extensionPickerOpen, 'picker opens for the attached Profile');
-    await eventually(() => execute(`document.getElementById('extensionPickerList').textContent.includes(${JSON.stringify(fixtureName)}) &&
-      document.getElementById('extensionPickerList').textContent.includes('后台运行中')`), 'picker shows the actual running state');
+    await eventually(() => execute(`Boolean(document.querySelector('[data-extension-id="${imported.id}"]'))`),
+      'picker offers the loaded extension popup');
     assert.equal(windows.get(second.id).engine.presented, false, 'native browser surface does not obscure the extension picker');
-    if (process.env.TASKMASTER_SMOKE_EXTENSION_PICKER_SCREENSHOT) {
-      await writeFile(process.env.TASKMASTER_SMOKE_EXTENSION_PICKER_SCREENSHOT, (await host.webContents.capturePage()).toPNG());
-    }
     await click(`#extensionPickerList [data-extension-id="${imported.id}"]`);
     const popup = await eventually(() => BrowserWindow.getAllWindows().find(window =>
       window.webContents.getURL() === targetOrigin + '/popup.html'), 'the extension opens its declared popup');
@@ -301,6 +295,18 @@ async function checkSettingsNavigation({ host, windows, createWindow, shellReque
         'the extension popup executes its own script and talks to its own background worker');
     } finally { popup.destroy(); }
     await expectBrowser(second);
+    await click('#extensionsLink');
+    await eventually(extensionPickerOpen, 'picker reopens after the popup activates its background worker');
+    await eventually(() => execute(`!document.getElementById('extensionToolbarDot').hidden &&
+      document.getElementById('extensionToolbarDot').dataset.state === 'running' &&
+      document.getElementById('extensionPickerList').textContent.includes(${JSON.stringify(fixtureName)}) &&
+      document.getElementById('extensionPickerList').textContent.includes('后台运行中')`),
+    'green toolbar light and picker show the running extension worker');
+    if (process.env.TASKMASTER_SMOKE_EXTENSION_PICKER_SCREENSHOT) {
+      await writeFile(process.env.TASKMASTER_SMOKE_EXTENSION_PICKER_SCREENSHOT, (await host.webContents.capturePage()).toPNG());
+    }
+    await click('#extensionsLink');
+    await eventually(async () => !(await extensionPickerOpen()), 'extension picker closes');
     await click('#overviewLink');
     await expectOverview();
 

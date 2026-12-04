@@ -126,7 +126,8 @@ async function verifyReleaseChecks(executable) {
       result.browserChrome?.allTitlesListed === 8 && result.browserChrome?.workspaceMinimize && result.browserChrome?.chromeShortcuts &&
       result.browserImport?.folderFlow && result.browserImport?.sharedBookmarks && result.browserImport?.sharedHistory &&
       result.browserImport?.credentialsExcluded && result.profileProxy?.twoTabsOneExtraction &&
-      result.profileProxy?.authenticatedProxy && result.profileProxy?.refreshedOnRestart && result.profileProxy?.noDirectFallback);
+      result.profileProxy?.authenticatedProxy && result.profileProxy?.refreshedOnRestart && result.profileProxy?.noDirectFallback &&
+      result.profileProxy?.publicExitAndCountry && result.profileProxy?.fixedProxyExit);
     console.log(JSON.stringify(result));
   } catch (error) {
     if (error.stderr) console.error(error.stderr);
