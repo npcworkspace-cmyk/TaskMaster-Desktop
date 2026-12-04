@@ -10,6 +10,7 @@ const { app, BrowserWindow, nativeImage, clipboard, shell } = require('electron'
 const { makeClient } = require('../tools/taskmaster.cjs');
 const { checkRealtimeOutcomes } = require('./realtime-smoke.cjs');
 const { checkFirstPass } = require('./first-pass-smoke.cjs');
+const { checkGestures } = require('./gesture-smoke.cjs');
 
 async function until(callback, label, timeout = 7500) {
   const deadline = Date.now() + timeout;
@@ -508,17 +509,53 @@ async function checkTaskReclamation({ execute, shellRequest, windows, createWind
   }
 }
 
+async function checkCatalogHomepage({ shellRequest, createWindow, windows, execute }) {
+  const { extensions } = await shellRequest('libraryCatalog');
+  const item = extensions.find(extension => extension.id === 'ublacklist');
+  assert.ok(item, 'official third-party extension is listed');
+  const profile = await shellRequest('profileCreate', { name: '扩展商店验收' });
+  const tab = await createWindow({ profileId: profile.id, url: 'about:blank' });
+  await execute('document.querySelector("#overviewLink").click()');
+  await execute('if (document.querySelector("#libraryPanel").hidden) document.querySelector("#libraryLink").click()');
+  await until(() => execute('!document.querySelector("#extensionCatalog").hidden && ' +
+    'Boolean(document.querySelector("[data-catalog-install=ublacklist]"))'), 'official catalog visible in the homepage');
+  await execute('document.querySelector("[data-catalog-install=ublacklist]").click()');
+  const installed = await until(async () => {
+    const { extensions } = await shellRequest('library');
+    return extensions.find(extension => extension.catalogId === item.id);
+  }, 'official checksummed artifact downloaded and imported', 30000);
+  await until(() => execute('!document.querySelector("#applyLibraryPanel").hidden'), 'select Profile after download');
+  await execute(`(() => {
+    const profile = document.querySelector('#applyProfiles input[value="${profile.id}"]');
+    profile.checked = true;
+    document.querySelector('#applyLibraryForm').requestSubmit();
+  })()`);
+  await until(() => windows.get(tab.id).view.webContents.session.extensions.getAllExtensions()
+    .some(extension => extension.manifest.version === item.version), 'actual third-party extension loaded in chosen Profile');
+  await until(() => execute(`Boolean(document.querySelector('[data-extension-configure="${installed.id}"]'))`),
+    'home offers settings for the installed vendor extension');
+  return { catalogDownload: true, homepageInstalled: true, selectedProfile: true, version: item.version };
+}
+
 async function checkBrowserLibrary({ shellRequest, createWindow, windows, demoBase, host, execute }) {
   const root = app.getPath('userData');
   const folder = path.join(root, 'extension-fixture');
   await mkdir(folder);
   await writeFile(path.join(folder, 'manifest.json'), JSON.stringify({
     manifest_version: 3, name: 'Settings fixture', version: '1.0.0', permissions: ['storage'],
+    action: { default_popup: 'popup.html' },
     options_ui: { page: 'options.html' },
     content_scripts: [{ matches: ['http://127.0.0.1/*'], js: ['mark.js'] }],
   }));
-  await writeFile(path.join(folder, 'options.html'), '<title>Settings fixture</title>');
-  await writeFile(path.join(folder, 'mark.js'), "chrome.storage.local.get('theme').then(({theme}) => document.documentElement.dataset.extensionTheme = theme || 'empty')");
+  await writeFile(path.join(folder, 'popup.html'), '<title>Settings fixture</title>');
+  await writeFile(path.join(folder, 'options.html'), '<title>Central extension options</title>');
+  await writeFile(path.join(folder, 'mark.js'), `
+    const display = theme => document.documentElement.dataset.extensionTheme = theme || 'empty';
+    chrome.storage.local.get('theme').then(({theme}) => display(theme));
+    chrome.storage.onChanged.addListener((changes, area) => {
+      if (area === 'local' && changes.theme) display(changes.theme.newValue);
+    });
+  `);
   let imported;
   if (process.env.TASKMASTER_SMOKE_EXTENSION_FILE) {
     await execute('document.querySelector("#overviewLink").click()');
@@ -578,9 +615,88 @@ async function checkBrowserLibrary({ shellRequest, createWindow, windows, demoBa
     await chrome.storage.local.get(null), await chrome.storage.sync.get(null), localStorage.getItem('local-setting')
   ])()`);
   assert.deepEqual(settings, [{ theme: 'copied', nested: { count: 7 } }, { layout: 'compact' }, 'fixture']);
+  if (!process.env.TASKMASTER_SMOKE_EXTENSION_FILE) {
+    await targetPopup.webContents.executeJavaScript(`(async () => {
+      await chrome.storage.local.set({ localOnly: 'target profile' });
+      await chrome.storage.sync.set({ syncOnly: 'target profile' });
+      localStorage.setItem('web-only', 'target profile');
+    })()`);
+  }
   targetPopup.close();
+  let centralConfiguration = false;
+  if (!process.env.TASKMASTER_SMOKE_EXTENSION_FILE) {
+    await shellRequest('profileClose', { id: source.id });
+    assert.ok(!windows.has(sourceTab.id), 'configuration can use a source Profile with all browser tabs closed');
+    await execute(`(() => {
+      globalThis.libraryConfigurationEvents = [];
+      globalThis.stopLibraryConfigurationEvents = taskMaster.subscribe(({ topic, data }) => {
+        if (topic === 'libraryConfigured') libraryConfigurationEvents.push(data);
+      });
+    })()`);
+    try {
+      await execute('document.querySelector("#overviewLink").click()');
+      await execute('if (document.querySelector("#libraryPanel").hidden) document.querySelector("#libraryLink").click()');
+      const configureSelector = `[data-extension-configure="${imported.id}"]`;
+      await until(() => execute(`Boolean(document.querySelector(${JSON.stringify(configureSelector)}))`),
+        'extension settings can be opened from the homepage');
+      await execute(`document.querySelector(${JSON.stringify(configureSelector)}).click()`);
+      const central = await until(() => BrowserWindow.getAllWindows().find(window => window.getTitle() === 'Central extension options'),
+        'homepage opens the real extension options');
+      const setup = await shellRequest('libraryConfigure', { extensionId: imported.id, profileId: source.id });
+      assert.equal(setup.configuring, true);
+      assert.equal(setup.reused, true);
+      assert.equal(new URL(central.webContents.getURL()).pathname, '/options.html');
+      const repeatedSetup = await shellRequest('libraryConfigure', { extensionId: imported.id, debug: true });
+      assert.equal(repeatedSetup.configurationId, setup.configurationId);
+      assert.equal(repeatedSetup.reused, true);
+      await until(() => central.webContents.isDevToolsOpened(), 'native DevTools opened on the extension options');
+      const inspector = central.webContents.devToolsWebContents;
+      await central.webContents.executeJavaScript(`(async () => {
+        await chrome.storage.local.set({ theme: 'centrally updated' });
+        await chrome.storage.local.remove('nested');
+        await chrome.storage.sync.set({ density: 'spacious' });
+        await chrome.storage.sync.remove('layout');
+        localStorage.setItem('homepage-setting', 'active');
+        localStorage.removeItem('local-setting');
+      })()`);
+      central.close();
+      const completed = await until(() => execute(`libraryConfigurationEvents.find(event => event.configurationId === ${JSON.stringify(setup.configurationId)})`),
+        'central extension sync completes');
+      assert.equal(completed.sourceProfileId, source.id);
+      assert.equal(completed.updatedKeys, 6);
+      assert.deepEqual([...completed.synced].sort(), [cloned.id, target.id].sort());
+      assert.deepEqual(completed.failures, []);
+      await until(() => execute('document.querySelector("#libraryPanel [data-notice]").textContent.includes("2 个其他 Profile")'),
+        'homepage shows the settings sync result');
+      assert.ok(!inspector || inspector.isDestroyed(), 'closing the settings also closed the detached inspector');
+      for (const page of [clonePage, targetPage]) {
+        await until(async () => await page.executeJavaScript("document.documentElement.dataset.extensionTheme") === 'centrally updated',
+          'extension settings reach an existing webpage');
+      }
+      await shellRequest('profileClose', { id: target.id });
+      const restored = await shellRequest('profileOpen', { id: target.id });
+      const restoredPage = windows.get(restored.id).view.webContents;
+      await until(async () => await restoredPage.executeJavaScript("document.documentElement.dataset.extensionTheme") === 'centrally updated',
+        'extension setting is persisted after profile restart');
+      await shellRequest('extensionPopup', { id: restored.id, extensionId: imported.id });
+      const restoredPopup = BrowserWindow.getAllWindows().find(window => window.getTitle() === 'Settings fixture');
+      assert.ok(restoredPopup);
+      const merged = await restoredPopup.webContents.executeJavaScript(`(async () => [
+        await chrome.storage.local.get(null), await chrome.storage.sync.get(null), Object.fromEntries(Object.entries(localStorage))
+      ])()`);
+      assert.deepEqual(merged, [
+        { theme: 'centrally updated', localOnly: 'target profile' },
+        { density: 'spacious', syncOnly: 'target profile' },
+        { 'homepage-setting': 'active', 'web-only': 'target profile' },
+      ]);
+      restoredPopup.close();
+      centralConfiguration = true;
+    } finally {
+      await execute('stopLibraryConfigurationEvents(); delete globalThis.libraryConfigurationEvents; delete globalThis.stopLibraryConfigurationEvents;');
+    }
+  }
   return { targets: targets.length, copiedChromeStorage: true, copiedSyncStorage: true, copiedLocalStorage: true, inheritedBookmarks: true,
-    zipDrop: Boolean(process.env.TASKMASTER_SMOKE_EXTENSION_FILE) };
+    centralConfiguration, zipDrop: Boolean(process.env.TASKMASTER_SMOKE_EXTENSION_FILE) };
 }
 
 async function checkForegroundLinks({ shellRequest, createWindow, windows, execute, dispatch, host }) {
@@ -793,6 +909,14 @@ async function smoke({ host, windows, dispatch, createWindow, shellRequest, demo
   const execute = expression => host.webContents.executeJavaScript(expression).catch(cause => {
     throw Error('Desktop expression failed: ' + expression.slice(0, 150), { cause });
   });
+  if (process.env.TASKMASTER_SMOKE_GESTURES_ONLY === '1') {
+    console.log(JSON.stringify(await checkGestures({ gateway, windows })));
+    return;
+  }
+  if (process.env.TASKMASTER_SMOKE_CATALOG_REAL === '1') {
+    console.log(JSON.stringify(await checkCatalogHomepage({ shellRequest, createWindow, windows, execute })));
+    return;
+  }
   if (process.env.TASKMASTER_SMOKE_PREVIEW_CLOSE_ONLY === '1') {
     console.log(JSON.stringify(await checkVisibleOffscreenClose({ gateway, windows, shellRequest, demoBase })));
     return;
@@ -803,11 +927,16 @@ async function smoke({ host, windows, dispatch, createWindow, shellRequest, demo
     const operationLog = await checkOperationLogs({ execute, gateway, windows, shellRequest });
     const closeOutcomes = await checkCloseOutcomes({ gateway, windows, shellRequest, demoBase });
     const { drafts } = await checkFirstPass({ dispatch, windows });
-    console.log(JSON.stringify({ nativeDialogs, visibleOffscreenClose, operationLog, closeOutcomes, drafts }));
+    const gestures = await checkGestures({ gateway, windows });
+    console.log(JSON.stringify({ nativeDialogs, visibleOffscreenClose, operationLog, closeOutcomes, drafts, gestures }));
     return;
   }
   if (process.env.TASKMASTER_SMOKE_LOGS_ONLY === '1') {
     console.log(JSON.stringify(await checkOperationLogs({ execute, gateway, windows, shellRequest })));
+    return;
+  }
+  if (process.env.TASKMASTER_SMOKE_LIBRARY_ONLY === '1') {
+    console.log(JSON.stringify(await checkBrowserLibrary({ shellRequest, createWindow, windows, demoBase, host, execute })));
     return;
   }
   if (process.env.TASKMASTER_SMOKE_DIALOGS_ONLY === '1') {
@@ -1220,6 +1349,7 @@ async function smoke({ host, windows, dispatch, createWindow, shellRequest, demo
   const bulkClose = await checkBulkClose({ execute, shellRequest, windows, dispatch, createWindow, demoBase });
   const taskReclamation = await checkTaskReclamation({ execute, shellRequest, windows, createWindow, demoBase, gateway, project });
   const nativeDialogs = await checkNativeDialogs({ gateway, windows, shellRequest, createWindow });
+  const gestures = await checkGestures({ gateway, windows });
   const visibleOffscreenClose = await checkVisibleOffscreenClose({ gateway, windows, shellRequest, demoBase });
   const operationLog = await checkOperationLogs({ execute, gateway, windows, shellRequest });
   const closeOutcomes = await checkCloseOutcomes({ gateway, windows, shellRequest, demoBase });
@@ -1229,7 +1359,7 @@ async function smoke({ host, windows, dispatch, createWindow, shellRequest, demo
     backgroundScope: 'manual-per-profile', jobStatus: completed.status, quietTrustedClick: true, directPageInput: true,
     scriptVersions: true, handoffNotification: true, automaticCheckpointResume: true, agentMonitoring: true,
     profileWorkspaces: true, addressNavigation, mcpHomepage: true, realtimeOutcomes, firstPass, library, linkNavigation, cleanup,
-    bulkClose, taskReclamation, nativeDialogs, visibleOffscreenClose, operationLog, closeOutcomes,
+    bulkClose, taskReclamation, nativeDialogs, gestures, visibleOffscreenClose, operationLog, closeOutcomes,
     snapshotBackend: original.source, rawAxBytes: original.metrics.rawAxBytes,
     compactSnapshotBytes: original.metrics.payloadBytes,
     unchangedSnapshotBytes: Buffer.byteLength(JSON.stringify(unchanged)), compactSnapshotMs: original.elapsedMs,

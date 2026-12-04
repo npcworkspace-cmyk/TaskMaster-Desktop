@@ -28,6 +28,56 @@ function reportSection(label, id) {
 
 function handleRequest(request, response, server) {
   response.setHeader('content-type', 'text/html; charset=utf-8');
+  if (request.url === '/slot-select') {
+    response.end(`<!doctype html><title>Slotted options</title>${styles}
+      <fixture-select>
+        <fixture-option slot="options" role="option" aria-selected="false">Option 1</fixture-option>
+        <fixture-option slot="options" role="option" aria-selected="false" closed>Option 2</fixture-option>
+      </fixture-select>
+      <button id="cover" style="position:fixed;z-index:5" hidden>Independent overlay</button>
+      <p id="selection" role="status">No selection</p>
+      <script>
+        customElements.define('fixture-select', class extends HTMLElement {
+          connectedCallback() {
+            this.attachShadow({ mode: 'open' }).innerHTML = '<div role="listbox" aria-label="Examples"><slot name="options"></slot></div>';
+          }
+        });
+        customElements.define('fixture-option', class extends HTMLElement {
+          connectedCallback() {
+            this.style.cssText = 'display:block;width:300px';
+            this.attachShadow({ mode: this.hasAttribute('closed') ? 'closed' : 'open' }).innerHTML =
+              '<span style="display:flex;height:45px;align-items:center"><slot></slot></span>';
+            this.addEventListener('click', event => {
+              this.setAttribute('aria-selected', 'true');
+              document.getElementById('selection').textContent =
+                this.textContent.trim() + (event.isTrusted ? ' selected by trusted pointer' : ' synthetic selection');
+            });
+          }
+        });
+        document.getElementById('cover').addEventListener('click', () => { document.body.dataset.overlayClicked = 'true'; });
+      </script>`);
+    return;
+  }
+  if (request.url === '/renaming-checkbox') {
+    response.end(`<!doctype html><title>Renaming checkbox</title>${styles}
+      <div role="grid" aria-label="Example records">
+        <div role="row" aria-label="Jon Snow"><div role="gridcell"><input type="checkbox" aria-label="Select row"></div>
+          <div role="gridcell">Jon Snow</div></div>
+        <div role="row" aria-label="Arya Stark"><div role="gridcell"><input type="checkbox" aria-label="Select row"></div>
+          <div role="gridcell">Arya Stark</div></div>
+      </div>
+      <script>
+        document.querySelector('[aria-label="Jon Snow"] input').addEventListener('change', event => {
+          const input = event.currentTarget;
+          input.setAttribute('aria-label', input.checked ? 'Unselect row' : 'Select row');
+        });
+        document.querySelector('[aria-label="Arya Stark"] input').addEventListener('change', event => {
+          const input = event.currentTarget;
+          input.replaceWith(input.cloneNode(true));
+        });
+      </script>`);
+    return;
+  }
   if (request.url === '/feed') {
     response.end(`<!doctype html><title>Engineering discussions</title>${styles}
       <div role="feed" aria-label="Engineering feed">
@@ -288,6 +338,47 @@ async function acceptance() {
       browser.command = originalCommand;
     }
 
+    await page.loadURL(`${base}/renaming-checkbox`);
+    await page.executeJavaScript('new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))');
+    const jon = { role: 'checkbox', context: 'Jon Snow' };
+    const selectedJon = await browser.act({ type: 'setChecked', match: { ...jon, name: 'Select row' }, checked: true });
+    assert.deepEqual(await page.executeJavaScript("Array.from(document.querySelectorAll('input')).map(node => [node.checked,node.getAttribute('aria-label')])"),
+      [[true, 'Unselect row'], [false, 'Select row']]);
+    assert.equal(selectedJon.verified, true, JSON.stringify(selectedJon));
+    assert.equal(selectedJon.checked, true);
+    const clearedJon = await browser.act({ type: 'setChecked', match: { ...jon, name: 'Unselect row' }, checked: false });
+    assert.equal(clearedJon.verified, true, JSON.stringify(clearedJon));
+    const replacedCheckbox = await browser.act({ type: 'setChecked',
+      match: { role: 'checkbox', name: 'Select row', context: 'Arya Stark' }, checked: true });
+    assert.equal(replacedCheckbox.verified, false, 'a replacement checkbox is a different object');
+
+    await page.loadURL(`${base}/slot-select`);
+    await page.executeJavaScript('new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))');
+    const clickOption = async name => {
+      const current = await browser.observe({ scope: 'all' });
+      const option = current.elements.find(item => item.role === 'option' && item.name === name);
+      assert.ok(option, JSON.stringify(current));
+      return browser.act({ type: 'click', ref: option.ref, revision: current.revision,
+        waitFor: { text: name + ' selected by trusted pointer', timeoutMs: 1000 } });
+    };
+    const openSlot = await clickOption('Option 1');
+    assert.equal(openSlot.verified, true, JSON.stringify(openSlot));
+    await page.executeJavaScript(`(() => {
+      const rect = document.querySelector('fixture-option[closed]').getBoundingClientRect();
+      const cover = document.getElementById('cover');
+      Object.assign(cover.style, { left: rect.left + 'px', top: rect.top + 'px',
+        width: rect.width + 'px', height: rect.height + 'px' });
+      cover.hidden = false;
+    })()`);
+    const coveredSlot = await clickOption('Option 2');
+    assert.equal(coveredSlot.verified, false, JSON.stringify(coveredSlot));
+    assert.equal(coveredSlot.code, 'not_actionable');
+    assert.equal(coveredSlot.blocker?.name, 'Independent overlay');
+    assert.equal(await page.executeJavaScript('document.body.dataset.overlayClicked'), undefined);
+    await page.executeJavaScript("document.getElementById('cover').hidden = true");
+    const closedSlot = await clickOption('Option 2');
+    assert.equal(closedSlot.verified, true, JSON.stringify(closedSlot));
+
     await page.loadURL(`${base}/feed`);
     // Offscreen native input needs the new document's first composited frame.
     await page.executeJavaScript('new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))');
@@ -347,7 +438,8 @@ async function acceptance() {
     }
     console.log(JSON.stringify({
       source: snapshot.source, ambiguousDespiteLimitOne: true, businessContextScoped: true, namedCrossSiteFrameScoped: true,
-      checkboxSiblingLabelScoped: true, recycledCheckboxRejected: true,
+      checkboxSiblingLabelScoped: true, recycledCheckboxRejected: true, renamedCheckboxVerified: true,
+      slottedOptionsSelected: true, shadowOverlayRejected: true,
       feedCardTitles: true, focusedShadowCardVote: true, replacedCardRejected: true, recycledCardRejected: true,
       trustedClicks: { treasury: 1, settlement: 1, archiveDecoy: 0, hiddenDecoy: 0, auditDecoy: 0 },
       clickMs: { treasury: accepted.elapsedMs, settlement: validated.elapsedMs },

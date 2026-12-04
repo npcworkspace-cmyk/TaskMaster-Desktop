@@ -13,13 +13,16 @@ const { HOST, ROUTE, MAX_REQUEST, MAX_RESPONSE, CLICK_MATCH_ROLES, PROFILE_VALUE
 const { createEndpointResolver, desktopLauncher } = require('../src/client-wake.cjs');
 const { MAX_IMAGE_BYTES, MAX_IMAGE_SIDE } = require('../src/visual.cjs');
 const { MAX_UPLOAD_FILES, MAX_UPLOAD_PATH, validUploadPaths } = require('../src/file-upload.cjs');
+const { alternatePointerTypes, coordinateTypes, pressKeys } = require('../src/realtime-input.cjs');
 const { mcpGuides } = require('./mcp-guides.cjs');
 const { version } = require('../package.json');
 
 const PROTOCOLS = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05'];
 const MAX_BATCH_STEPS = 1;
 const TASK_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,79}$/;
-const RECEIPT_COMMANDS = new Set(['wait', 'click', 'click-match', 'set-checked', 'upload', 'fill', 'press', 'hover', 'select-option', 'navigate', 'back', 'reload', 'scroll']);
+const coordinateCommands = { 'click-at': 'clickAt', 'hover-at': 'hoverAt', drag: 'drag' };
+const RECEIPT_COMMANDS = new Set(['wait', 'click', 'click-match', 'set-checked', 'upload', 'upload-chooser', 'fill', 'press',
+  'hover', 'dblclick', 'right-click', ...Object.keys(coordinateCommands), 'select-option', 'navigate', 'back', 'reload', 'scroll']);
 const GEOMETRY_COMMANDS = new Set([...RECEIPT_COMMANDS, 'observe', 'find', 'batch']);
 const string = { type: 'string' };
 const number = { type: 'number' };
@@ -44,6 +47,8 @@ const waitCondition = { anyOf: [
 ] };
 const crop = { type: 'object', additionalProperties: false, required: ['x', 'y', 'width', 'height'],
   properties: { x: number, y: number, width: number, height: number } };
+const imagePoint = { type: 'object', additionalProperties: false, required: ['x', 'y'],
+  properties: { x: { type: 'integer', minimum: 0 }, y: { type: 'integer', minimum: 0 } } };
 const fields = { type: 'object', additionalProperties: { type: 'object', required: ['type'], additionalProperties: false,
   properties: { selector: string, type: { enum: ['text', 'number', 'link', 'attribute', 'boolean'] }, attribute: string } } };
 const crawlProject = { type: 'object', additionalProperties: false, required: ['seeds'], properties: {
@@ -58,10 +63,10 @@ const crawlProject = { type: 'object', additionalProperties: false, required: ['
   maxOutputBytes: integer(1024, 536870912),
 } };
 const actionProperties = {
-  type: { enum: ['click', 'fill', 'press', 'hover', 'selectOption', 'navigate', 'back', 'reload', 'scroll'] },
+  type: { enum: ['click', 'fill', 'press', 'hover', ...alternatePointerTypes, 'selectOption', 'navigate', 'back', 'reload', 'scroll'] },
   ref: { type: 'string', description: 'Exact element ref from a recent snapshot' },
   frameId,
-  key: { enum: ['Enter', 'Escape'], description: 'press key. Enter requires a current control ref.' },
+  key: { enum: pressKeys, description: 'Keyboard input to the intended current ref. Escape can use the current focus.' },
   option: { oneOf: [
     { type: 'object', properties: { value: string }, required: ['value'], additionalProperties: false },
     { type: 'object', properties: { label: string }, required: ['label'], additionalProperties: false },
@@ -141,7 +146,7 @@ const tools = [
   tool('browser_wait', 'wait', 'Wait for text, a URL, selector state, a download, or a scene change since an observe or find cacheKey.', {
     id, condition: waitCondition, frameId, timeoutMs: integer(1, 30000), since: string, scope: string, limit: integer(1, 120), geometry, receiptOnly,
   }, ['id', 'condition'], true),
-  tool('browser_capture', 'capture', 'Capture one visible JPEG region with a ref or top-viewport CSS rect.', {
+  tool('browser_capture', 'capture', 'Capture one visible viewport JPEG. Set ref or a top-viewport CSS rect to crop. Reuse captureId with image-pixel coordinates for visual actions.', {
     id, ref: string, rect: crop, revision: string, quality: integer(35, 85), maxWidth: integer(16, MAX_IMAGE_SIDE),
     maxHeight: integer(16, MAX_IMAGE_SIDE), maxBytes: integer(4096, MAX_IMAGE_BYTES),
     frameId: { ...frameId, description: 'Top frame ID only. Use a top-page rect for cross-process frames.' },
@@ -155,13 +160,16 @@ const tools = [
     prefix: { type: 'string', description: 'Required on start. Same-origin path such as /api/items.' },
     after: integer(0, Number.MAX_SAFE_INTEGER), limit: integer(1, 20), maxBytes: integer(512, 65536),
   }, ['id', 'mode'], true),
-  tool('browser_act', 'act', 'Execute one action on a window. Fill edits one text field or rich-text composer. setChecked requires match with role checkbox and checked. Omit ref and waitFor. upload selects files on a native file input using ref, current revision and files. Include waitFor.download to obtain the saved path and bytes after a download completes.', {
+  tool('browser_act', 'act', 'Execute one action on a window. Use captureId and image-pixel points for clickAt, hoverAt and drag. dblclick and rightClick accept a ref or visual points. setChecked requires match with role checkbox and checked. Omit ref and waitFor. upload selects files on a native input. uploadChooser explicitly activates a chooser control. Include waitFor.download for the saved path and bytes.', {
     id, ...actionProperties, geometry, receiptOnly,
-    type: { enum: [...actionProperties.type.enum, 'setChecked', 'upload'] },
+    type: { enum: [...actionProperties.type.enum, ...coordinateTypes, 'setChecked', 'upload', 'uploadChooser'] },
+    captureId: { type: 'string', description: 'ID from browser_capture for this same window and current viewport.' },
+    point: { ...imagePoint, description: 'Start point in the returned JPEG in pixels, measured from its top-left.' },
+    to: { ...imagePoint, description: 'Required for drag. Destination point in the same JPEG.' },
     ref: { ...actionProperties.ref, description: 'Exact element ref from a recent snapshot. Required for upload. Omit for setChecked.' },
     revision: { ...actionProperties.revision, description: 'Current snapshot revision. Required for upload.' },
     waitFor: { ...actionProperties.waitFor,
-      description: actionProperties.waitFor.description + ' Omit for setChecked and upload, which verify their own outcome.' },
+      description: actionProperties.waitFor.description + ' Omit for setChecked and file selection, which verify their own outcome.' },
     match: { type: 'object', description: 'Match one exact target. A named click uses waitFor. For setChecked provide role checkbox, the exact name, and row context when names repeat.',
       additionalProperties: false, required: ['name', 'role'], properties: {
         name: { type: 'string', minLength: 1, maxLength: 200 }, role: { enum: [...CLICK_MATCH_ROLES, 'checkbox'] },
@@ -170,7 +178,7 @@ const tools = [
     checked: { type: 'boolean', description: 'Required desired checkbox state for setChecked. Use with match and omit ref and waitFor.' },
     files: { type: 'array', minItems: 1, maxItems: MAX_UPLOAD_FILES,
       items: { type: 'string', minLength: 1, maxLength: MAX_UPLOAD_PATH },
-      description: 'For upload only. Explicit absolute paths to regular local files, up to 100 MiB total. Selects files without submitting the form.' },
+      description: 'For upload or uploadChooser. Explicit absolute paths to regular local files, up to 100 MiB total. Selects files for a separate submission.' },
   }, ['id', 'type']),
   tool('browser_batch', 'batch', 'Compatibility wrapper for one real-time action. Read its outcome before sending another action.', {
     id, geometry,
@@ -453,8 +461,12 @@ const usage = `TaskMaster Desktop browser commands
   click-match <id> <name> --role <${CLICK_MATCH_ROLES.join('|')}> [--context <name>] [--frame <frame-id>] --wait-for <text-or-json>
   set-checked <id> --name <name> --checked <true|false> [--context <name>] [--frame <frame-id>] [--receipt]
   upload <id> <ref> <absolute-path> [<absolute-path> ...] --revision <revision> [--frame <frame-id>] [--op <action-id>] [--receipt]
+  upload-chooser <id> <ref> <absolute-path> [<absolute-path> ...] --revision <revision>
+  click-at|hover-at <id> <x> <y> --capture <capture-id>
+  drag <id> <x> <y> <to-x> <to-y> --capture <capture-id>
+  dblclick|right-click <id> <ref> --revision <revision>
   fill <id> <ref> <text> [--revision <revision>]
-  press <id> <Enter|Escape> [--ref <ref>] [--frame <frame-id>] [--revision <revision>] [--wait-for <text-or-json>]
+  press <id> <key> [--ref <ref>] [--frame <frame-id>] [--revision <revision>] [--wait-for <text-or-json>]
   select-option <id> <ref> <value-or-label> [--label] [--revision <revision>]
   hover <id> <ref> [--revision <revision>] [--wait-for <text-or-json>]
   navigate <id> <url>
@@ -510,7 +522,7 @@ function getCommand(command, positionals, values) {
   const [window, arg, text] = positionals;
   const withWindow = {
     observe: 1, find: 2, wait: 2, extract: 2, feed: 2, crawl: 2, 'crawl-rows': 2,
-    click: 2, 'click-match': 2, 'set-checked': 1, fill: 3, press: 2, hover: 2, 'select-option': 3, navigate: 2, back: 1,
+    click: 2, 'click-match': 2, 'set-checked': 1, fill: 3, press: 2, hover: 2, dblclick: 2, 'right-click': 2, 'select-option': 3, navigate: 2, back: 1,
     reload: 1, scroll: 1, batch: 2, status: 1, 'submit-job': 2, 'resume-job': 2, 'stop-job': 1,
     'request-verification': 2, 'wait-handoff': 1, 'wait-collection': 1, 'script-versions': 1, 'rerun-script': 2,
   };
@@ -533,25 +545,36 @@ function getCommand(command, positionals, values) {
     return ['requestCollection', { id: window, reason: arg }];
   }
   if (command === 'jobs' && positionals.length < 2) return ['jobs', window ? { id: window } : {}];
-  if (command === 'upload') {
+  if (command === 'upload' || command === 'upload-chooser') {
     const files = positionals.slice(2);
     if (!window?.trim() || !arg?.trim() || !values.revision?.trim() || values['wait-for'] !== undefined || !validUploadPaths(files)) {
       throw Error(`upload needs a window ID, ref, --revision, and 1–${MAX_UPLOAD_FILES} absolute local file paths`);
     }
-    return ['act', { id: window, type: 'upload', ref: arg, revision: values.revision, frameId: values.frame, files,
+    return ['act', { id: window, type: command === 'upload' ? 'upload' : 'uploadChooser', ref: arg, revision: values.revision, frameId: values.frame, files,
       operationId: values.op, scope: values.scope,
       ...(values.geometry && { geometry: true }), ...(values.receipt && { receiptOnly: true }) }];
   }
   if (command === 'capture') {
     if (positionals.length < 1 || positionals.length > 2 || arg === '' ||
-        (arg === undefined) === (values.rect === undefined) || !values.revision) {
-      throw Error('capture needs a window ID, --revision and exactly one ref or --rect');
+        (arg !== undefined && values.rect !== undefined) || !values.revision) {
+      throw Error('capture needs a window ID, --revision and at most one ref or --rect');
     }
-    return [command, { id: window, ...(arg ? { ref: arg } : { rect: objectValue(values.rect, '--rect') }),
+    return [command, { id: window, ...(arg ? { ref: arg } : values.rect !== undefined ? { rect: objectValue(values.rect, '--rect') } : {}),
       revision: values.revision, frameId: values.frame, quality: optionInteger(values.quality, '--quality', 35, 85),
       maxWidth: optionInteger(values['max-width'], '--max-width', 16, MAX_IMAGE_SIDE),
       maxHeight: optionInteger(values['max-height'], '--max-height', 16, MAX_IMAGE_SIDE),
       maxBytes: optionInteger(values['max-bytes'], '--max-bytes', 4096, MAX_IMAGE_BYTES) }];
+  }
+  if (Object.hasOwn(coordinateCommands, command)) {
+    const expected = command === 'drag' ? 5 : 3;
+    if (positionals.length !== expected || !values.capture || values.frame !== undefined) {
+      throw Error('Provide the window, image-pixel coordinates and --capture');
+    }
+    const pointAt = index => ({ x: optionInteger(positionals[index], 'x', 0, MAX_IMAGE_SIDE - 1),
+      y: optionInteger(positionals[index + 1], 'y', 0, MAX_IMAGE_SIDE - 1) });
+    return ['act', { id: window, type: coordinateCommands[command], captureId: values.capture, point: pointAt(1),
+      ...(command === 'drag' && { to: pointAt(3) }), operationId: values.op, waitFor: conditionValue(values['wait-for'], '--wait-for'),
+      ...(values.receipt && { receiptOnly: true }), ...(values.geometry && { geometry: true }) }];
   }
   if (!Object.hasOwn(withWindow, command) || positionals.length !== withWindow[command]) {
     throw Error(`Invalid command or arguments: ${command}`);
@@ -622,13 +645,14 @@ function getCommand(command, positionals, values) {
   if (values.direction && !['up', 'down', 'left', 'right'].includes(values.direction)) {
     throw Error('--direction must be up, down, left or right');
   }
-  if (command === 'press' && (!['Enter', 'Escape'].includes(arg) || (arg === 'Enter' && !values.ref?.trim()))) {
-    throw Error('Use Enter with --ref or Escape with an optional --ref');
+  if (command === 'press' && (!pressKeys.includes(arg) || (arg !== 'Escape' && !values.ref?.trim()))) {
+    throw Error('Use a supported key with --ref. Escape can use current focus');
   }
-  return ['act', { ...args, type: command === 'select-option' ? 'selectOption' : command,
+  const type = command === 'select-option' ? 'selectOption' : command === 'right-click' ? 'rightClick' : command;
+  return ['act', { ...args, type,
     revision: values.revision, operationId: values.op, scope: values.scope, waitFor,
     ...(command === 'navigate' && { url: arg }),
-    ...(['click', 'fill', 'hover', 'select-option'].includes(command) && { ref: arg }),
+    ...(['click', 'fill', 'hover', 'select-option', 'dblclick', 'right-click'].includes(command) && { ref: arg }),
     ...(command === 'fill' && { text }),
     ...(command === 'press' && { key: arg, ref: values.ref, frameId: values.frame }),
     ...(command === 'select-option' && { option: values.label ? { label: text } : { value: text } }),
@@ -644,7 +668,7 @@ async function runCli(argv = process.argv.slice(2)) {
       since: { type: 'string' }, scope: { type: 'string' }, limit: { type: 'string' },
       revision: { type: 'string' }, 'wait-for': { type: 'string' }, project: { type: 'string' },
       direction: { type: 'string' }, amount: { type: 'string' }, op: { type: 'string' },
-      role: { type: 'string' }, timeout: { type: 'string' }, rect: { type: 'string' }, quality: { type: 'string' },
+      role: { type: 'string' }, timeout: { type: 'string' }, rect: { type: 'string' }, capture: { type: 'string' }, quality: { type: 'string' },
       'max-width': { type: 'string' }, 'max-height': { type: 'string' }, 'max-bytes': { type: 'string' },
       fields: { type: 'string' }, after: { type: 'string' }, offset: { type: 'string' },
       prefix: { type: 'string' }, output: { type: 'string' }, toolset: { type: 'string' },
@@ -660,6 +684,7 @@ async function runCli(argv = process.argv.slice(2)) {
       return 0;
     }
     if (values.output && command !== 'capture') throw Error('--output is only available for capture');
+    if (values.capture !== undefined && !Object.hasOwn(coordinateCommands, command)) throw Error('--capture is only for coordinate actions');
     if ((values.profile !== undefined || values['new-profile'] !== undefined) && command !== 'open') {
       throw Error('--profile and --new-profile are only available for open');
     }

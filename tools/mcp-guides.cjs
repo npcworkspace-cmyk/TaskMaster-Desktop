@@ -11,7 +11,8 @@ const realtime = [
   'A native JS dialog returns native_dialog with the message in blocker. Observe again before the next action.',
   'For a comment or post, open the editor, wait for that editable control, fill it, then check the rendered text and the submit control. An authorized publish is a separate click. Confirm the new content and its permalink or explicit success result before retrying.',
   'For a native file input, use browser_act upload with its ref, current revision, and absolute local files. When a requested download completes, read download.path and download.bytes from the receipt.',
-  'Use browser_capture for a small region when page semantics do not identify the target.',
+  'When observation marks a label or drop zone fileChooser:true, use uploadChooser with a current ref, revision and absolute files. Keep form submission as a separate action.',
+  'When semantics do not identify a target, use browser_capture. For clickAt, hoverAt or drag, pass its captureId and pixel coordinates relative to that JPEG. Drag uses a start point and a to point. Use waitFor to verify a visible result.',
   '1. Visible rows or fields in the current, possibly signed-in tab: browser_extract.',
   '   Continue with offset equal to next, keeping the selector, fields, frame and page unchanged.',
 ];

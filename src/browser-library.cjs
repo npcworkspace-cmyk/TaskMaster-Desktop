@@ -5,6 +5,7 @@ const { randomUUID } = require('node:crypto');
 const { createWriteStream } = require('node:fs');
 const files = require('node:fs/promises');
 const { pipeline } = require('node:stream/promises');
+const { isDeepStrictEqual } = require('node:util');
 const { Parser } = require('htmlparser2');
 const { fromBufferPromise, validateFileName } = require('yauzl');
 const { isProfileId, openProfileData } = require('./profile-data.cjs');
@@ -13,6 +14,18 @@ const PACKAGE_LIMIT = 128 * 1024 * 1024;
 const FILE_LIMIT = 5000;
 const BOOKMARK_LIMIT = 10000;
 const storagePage = id => 'taskmaster-settings-' + id + '.html';
+
+function settingsChanges(before, after) {
+  return Object.fromEntries(['chromeLocal', 'chromeSync', 'local'].map(area => {
+    const previous = before[area] || {};
+    const current = after[area] || {};
+    return [area, {
+      set: Object.fromEntries(Object.entries(current).filter(([key, value]) =>
+        !Object.hasOwn(previous, key) || !isDeepStrictEqual(previous[key], value))),
+      remove: Object.keys(previous).filter(key => !Object.hasOwn(current, key)),
+    }];
+  }));
+}
 
 function checkedPath(root, relative) {
   if (validateFileName(relative) || relative.split('/').some(name =>
@@ -141,6 +154,7 @@ async function openBrowserLibrary({ filename, root, profileSession, isProfileOpe
     state.extensions.every(item => isProfileId(item.id) && Array.isArray(item.profiles)) &&
     state.collections.every(item => isProfileId(item.id) && Array.isArray(item.profiles) && Array.isArray(item.links)));
   const extensionPath = item => path.join(root, item.id, 'package');
+  const configurations = new Map();
   let pending = Promise.resolve();
   const serialize = change => {
     const result = pending.then(change);
@@ -156,26 +170,33 @@ async function openBrowserLibrary({ filename, root, profileSession, isProfileOpe
     const extension = loaded(item, profileId);
     if (extension) profileSession(profileId).extensions.removeExtension(extension.id);
   }
-  async function storage(item, profileId, snapshot) {
+  function unloadIfIdle(item, profileId) {
+    if (!isProfileOpen(profileId) && configurations.get(item.id)?.sourceProfileId !== profileId) unload(item, profileId);
+  }
+  async function storage(item, profileId, changes) {
     const extension = await load(item, profileId);
     const window = createSettingsWindow(profileSession(profileId));
     try {
       await window.loadURL(new URL(storagePage(item.id), extension.url).href);
-      if (snapshot === undefined) {
+      if (changes === undefined) {
         return await window.webContents.executeJavaScript(`(async () => ({
           chromeLocal: await globalThis.chrome?.storage?.local?.get(null) ?? {},
           chromeSync: await globalThis.chrome?.storage?.sync?.get(null) ?? {},
           local: Object.fromEntries(Object.entries(localStorage))
         }))()`);
       }
-      await window.webContents.executeJavaScript(`(async (settings) => {
-        if (Object.keys(settings.chromeLocal).length) await chrome.storage.local.set(settings.chromeLocal);
-        if (Object.keys(settings.chromeSync).length) await chrome.storage.sync.set(settings.chromeSync);
-        for (const [key, value] of Object.entries(settings.local)) localStorage.setItem(key, value);
-      })(${JSON.stringify(snapshot)})`);
+      await window.webContents.executeJavaScript(`(async ({ chromeLocal, chromeSync, local }) => {
+        for (const [area, change] of [['local', chromeLocal], ['sync', chromeSync]]) {
+          if (Object.keys(change.set).length) await chrome.storage[area].set(change.set);
+          if (change.remove.length) await chrome.storage[area].remove(change.remove);
+        }
+        for (const [key, value] of Object.entries(local.set)) localStorage.setItem(key, value);
+        for (const key of local.remove) localStorage.removeItem(key);
+      })(JSON.parse(${JSON.stringify(JSON.stringify(changes))}))`);
+      profileSession(profileId).flushStorageData();
     } finally {
       window.destroy();
-      if (!isProfileOpen(profileId)) unload(item, profileId);
+      unloadIfIdle(item, profileId);
     }
   }
   function state() {
@@ -188,10 +209,42 @@ async function openBrowserLibrary({ filename, root, profileSession, isProfileOpe
     if (!item) throw Error('找不到这项扩展或书签。');
     return item;
   };
+  function settingsUrl(extension, filename) {
+    if (!filename) throw Error('此扩展没有独立的设置页面。');
+    const url = new URL(filename, extension.url);
+    if (url.protocol !== 'chrome-extension:' || url.hostname !== extension.id) throw Error('无效的扩展页面。');
+    return url.href;
+  }
+  async function syncSettings(item, sourceProfileId, previous) {
+    const result = { updatedKeys: 0, synced: [], failures: [] };
+    try {
+      const current = requireItem(store.get().extensions, item.id);
+      if (!current.profiles.includes(sourceProfileId)) throw Error('设置来源已移除此扩展。');
+      profileSession(sourceProfileId).flushStorageData();
+      const changes = settingsChanges(previous, await storage(current, sourceProfileId));
+      result.updatedKeys = Object.values(changes).reduce((sum, area) => sum + Object.keys(area.set).length + area.remove.length, 0);
+      if (result.updatedKeys) {
+        for (const profileId of current.profiles.filter(id => id !== sourceProfileId)) {
+          try {
+            await storage(current, profileId, changes);
+            result.synced.push(profileId);
+          } catch (error) { result.failures.push({ profileId, error: error.message }); }
+        }
+      }
+    } catch (error) {
+      result.failures.push({ profileId: sourceProfileId, error: error.message });
+    }
+    return result;
+  }
   return {
     state,
-    import(filename) {
+    flush: () => pending,
+    import(filename, { catalogId, catalogName } = {}) {
       return serialize(async () => {
+        if (catalogId) {
+          const installed = store.get().extensions.find(item => item.catalogId === catalogId);
+          if (installed) return { id: installed.id, kind: 'extension', reused: true };
+        }
         if (typeof filename !== 'string' || !path.isAbsolute(filename)) throw Error('请从本机拖入或选择文件。');
         if (/\.(?:html?|json)$/i.test(filename)) {
           const info = await files.lstat(filename);
@@ -210,7 +263,8 @@ async function openBrowserLibrary({ filename, root, profileSession, isProfileOpe
           const { directory, manifest } = await extensionManifest(staging);
           if (![2, 3].includes(manifest.manifest_version) || typeof manifest.name !== 'string' ||
               typeof manifest.version !== 'string') throw Error('扩展的 manifest.json 无效。');
-          const item = { id, name: manifest.name, version: manifest.version, profiles: [],
+          const item = { id, name: (catalogId && catalogName) || manifest.name, version: manifest.version, profiles: [],
+            ...(catalogId ? { catalogId } : {}),
             popup: manifest.action?.default_popup || manifest.browser_action?.default_popup ||
               manifest.options_ui?.page || manifest.options_page || '' };
           await files.writeFile(path.join(directory, storagePage(item.id)), '<!doctype html><meta charset="utf-8">', { flag: 'wx' });
@@ -232,7 +286,7 @@ async function openBrowserLibrary({ filename, root, profileSession, isProfileOpe
         }
         const item = requireItem(store.get().extensions, id);
         if (source && !item.profiles.includes(source)) throw Error('请从已应用该扩展的 Profile 复制设置。');
-        const snapshot = source ? await storage(item, source) : undefined;
+        const snapshot = source ? settingsChanges({}, await storage(item, source)) : undefined;
         const applied = [], failures = [];
         for (const target of targets) {
           try {
@@ -243,7 +297,7 @@ async function openBrowserLibrary({ filename, root, profileSession, isProfileOpe
             if (!item.profiles.includes(target)) unload(item, target);
             else applied.push(target);
             failures.push({ profileId: target, error: error.message });
-          } finally { if (!isProfileOpen(target)) unload(item, target); }
+          } finally { unloadIfIdle(item, target); }
         }
         await store.update(data => { requireItem(data.extensions, id).profiles = applied; });
         for (const target of item.profiles) if (!targets.includes(target)) unload(item, target);
@@ -253,7 +307,7 @@ async function openBrowserLibrary({ filename, root, profileSession, isProfileOpe
     inherit(source, target) {
       return serialize(async () => {
         for (const item of store.get().extensions.filter(entry => entry.profiles.includes(source))) {
-          const snapshot = await storage(item, source);
+          const snapshot = settingsChanges({}, await storage(item, source));
           try {
             await storage(item, target, snapshot);
             await store.update(data => requireItem(data.extensions, item.id).profiles.push(target));
@@ -277,7 +331,9 @@ async function openBrowserLibrary({ filename, root, profileSession, isProfileOpe
       if (missing.length) return serialize(() => Promise.allSettled(missing.map(item => load(item, profileId))));
     },
     deactivate(profileId) {
-      for (const item of this.active(profileId)) unload(item, profileId);
+      for (const item of this.active(profileId)) {
+        if (configurations.get(item.id)?.sourceProfileId !== profileId) unload(item, profileId);
+      }
     },
     removeProfile(profileId) {
       return serialize(async () => {
@@ -292,11 +348,55 @@ async function openBrowserLibrary({ filename, root, profileSession, isProfileOpe
       const item = requireItem(this.active(profileId), id);
       if (!item.popup) throw Error('此扩展没有独立的设置页面。');
       const extension = await load(item, profileId);
-      const url = new URL(item.popup, extension.url);
-      if (url.protocol !== 'chrome-extension:' || url.hostname !== extension.id) throw Error('无效的扩展页面。');
+      const url = settingsUrl(extension, item.popup);
       const window = createWindow(profileSession(profileId));
-      try { await window.loadURL(url.href); }
+      try { await window.loadURL(url); }
       catch (error) { window.destroy(); throw error; }
+    },
+    configure({ extensionId, profileId, debug }, onComplete) {
+      return serialize(async () => {
+        const item = requireItem(store.get().extensions, extensionId);
+        const active = configurations.get(extensionId);
+        if (active?.window && !active.window.isDestroyed()) {
+          active.window.focus();
+          if (debug === true) active.window.webContents.openDevTools({ mode: 'detach' });
+          return { ...active.receipt, reused: true };
+        }
+        const sourceProfileId = profileId ?? item.profiles[0];
+        if (!item.profiles.includes(sourceProfileId)) throw Error('请先把扩展应用到可用的 Profile。');
+        const configurationId = randomUUID();
+        const receipt = { configurationId, extensionId, sourceProfileId, configuring: true };
+        const configuration = { sourceProfileId, receipt, window: undefined };
+        configurations.set(extensionId, configuration);
+        let previous, window;
+        try {
+          previous = await storage(item, sourceProfileId);
+          const extension = await load(item, sourceProfileId);
+          const page = extension.manifest.options_ui?.page || extension.manifest.options_page || item.popup;
+          const url = settingsUrl(extension, page);
+          window = createSettingsWindow(profileSession(sourceProfileId), true);
+          configuration.window = window;
+          await window.loadURL(url);
+        } catch (error) {
+          configurations.delete(extensionId);
+          if (window && !window.isDestroyed()) window.destroy();
+          unloadIfIdle(item, sourceProfileId);
+          throw error;
+        }
+        window.once('closed', () => {
+          void serialize(async () => {
+            try {
+              const result = await syncSettings(item, sourceProfileId, previous);
+              onComplete({ configurationId, extensionId, sourceProfileId, ...result });
+            } finally {
+              configurations.delete(extensionId);
+              unloadIfIdle(item, sourceProfileId);
+            }
+          }).catch(() => {});
+        });
+        if (debug === true) window.webContents.openDevTools({ mode: 'detach' });
+        return receipt;
+      });
     },
     bookmarks(profileId) {
       const { personal, collections } = store.get();

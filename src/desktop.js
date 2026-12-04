@@ -20,6 +20,8 @@ let active, toastTimer, defaultProfileId, profilesKey, editPasswordId, confirmDe
 let jobList = [], profiles = [], modalOpening = 0, passwordReadVersion = 0, passwordListVersion = 0;
 let agentActivityVersion = 0, agentActivityTimer;
 let profileToDelete, librarySelection;
+let libraryCatalog = [];
+const extensionWork = new Set();
 let closingTabs = false;
 let observedAgents = [];
 const agentActionText = {
@@ -33,14 +35,16 @@ const logActions = {
   ...agentActionText,
   startup: '启动应用', shutdown: '退出应用', error: '系统异常', activity_log_overflow: '日志容量提示',
   'act.click': '点击网页', 'act.fill': '填写表单', 'act.press': '按键', 'act.selectOption': '选择选项',
-  'act.setChecked': '设置勾选状态', 'act.upload': '上传文件', 'act.scroll': '滚动页面',
+  'act.setChecked': '设置勾选状态', 'act.upload': '选择文件', 'act.uploadChooser': '打开文件选择',
+  'act.scroll': '滚动页面', 'act.clickAt': '按截图点击', 'act.hoverAt': '按截图悬停', 'act.drag': '拖拽',
+  'act.dblclick': '双击', 'act.rightClick': '右键点击',
   'tab.opened': '打开标签页', 'tab.close': '关闭标签页', 'tab.closed': '关闭标签页', 'tab.load': '加载页面',
   'tab.navigate': '访问页面', 'tab.navigateInPage': '切换页面内地址', 'tab.rendererStopped': '网页进程异常退出',
   'input.click': '手动点击', 'input.key': '手动按键', 'input.scroll': '手动滚动',
   'dialog.alert': '网页提示弹窗', 'dialog.confirm': '网页确认弹窗', 'dialog.prompt': '网页输入弹窗',
   'dialog.beforeunload': '离开页面提示', download: '下载文件',
   'job.crawl': '批量采集', 'job.script': '脚本任务', activityLogFolder: '打开日志文件夹',
-  uncaughtException: '主进程异常'
+  uncaughtException: '主进程异常', libraryConfigure: '设置扩展', librarySync: '同步扩展设置', libraryInstallCatalog: '下载扩展'
 };
 const logStatuses = {
   ...statusText, started: '已开始', completed: '成功', failed: '失败', blocked: '已阻断', unverified: '待核验',
@@ -775,9 +779,67 @@ function renderLibrary(state) {
     const summary = node('div');
     summary.append(node('strong', '', item.name), node('small', '',
       (item.kind === 'extension' ? '插件 · ' + item.version : item.count + ' 条书签') + ' · ' + item.profiles.length + ' 个 Profile'));
-    row.append(summary, control('应用到 Profile', () => chooseLibraryTargets(item)));
+    const actions = node('div', 'record-controls');
+    if (item.kind === 'extension' && (item.options || item.popup) && item.profiles.length) {
+      const configure = control('设置并同步', () => configureLibraryExtension(item));
+      configure.dataset.extensionConfigure = item.id;
+      configure.disabled = extensionWork.has(item.id);
+      const debug = control('调试', () => configureLibraryExtension(item, true));
+      debug.dataset.extensionConfigure = item.id;
+      debug.disabled = configure.disabled;
+      actions.append(configure, debug);
+    }
+    actions.append(control('应用到 Profile', () => chooseLibraryTargets(item)));
+    row.append(summary, actions);
     return row;
   }));
+  const installed = new Set(state.extensions.map(item => item.catalogId));
+  byId('extensionCatalog').hidden = libraryCatalog.length === 0;
+  byId('catalogItems').replaceChildren(...libraryCatalog.map(item => {
+    const row = node('article', 'record library-record');
+    const summary = node('div');
+    summary.append(node('strong', '', item.name), node('small', '', item.version + ' · ' + item.description));
+    const button = control(installed.has(item.id) ? '已下载' : '下载安装', async () => {
+      button.disabled = true;
+      button.textContent = '下载中…';
+      try { await importLibrary('libraryInstallCatalog', { id: item.id }); }
+      finally { button.disabled = false; button.textContent = '下载安装'; }
+    });
+    button.disabled = installed.has(item.id);
+    button.dataset.catalogInstall = item.id;
+    row.append(summary, button);
+    return row;
+  }));
+}
+
+function showLibraryNotice(message, error = false) {
+  const notice = byId('libraryPanel').querySelector('[data-notice]');
+  notice.textContent = message;
+  notice.classList.toggle('form-error', error);
+  notice.hidden = false;
+}
+
+async function configureLibraryExtension(item, debug = false) {
+  if (extensionWork.has(item.id)) return;
+  extensionWork.add(item.id);
+  const buttons = byId('libraryItems').querySelectorAll(`[data-extension-configure="${CSS.escape(item.id)}"]`);
+  for (const button of buttons) button.disabled = true;
+  try {
+    await api.request('libraryConfigure', { extensionId: item.id, debug });
+    showLibraryNotice('修改设置后关闭扩展窗口，软件会同步到安装了这个扩展的其他 Profile。');
+  } catch (error) {
+    extensionWork.delete(item.id);
+    for (const button of buttons) button.disabled = false;
+    showLibraryNotice(errorText(error), true);
+  }
+}
+
+async function libraryConfigured({ extensionId, synced, failures, updatedKeys }) {
+  extensionWork.delete(extensionId);
+  const problems = (failures || []).map(item => (profileName(item.profileId) || '当前资料') + ' · ' + item.error);
+  const message = synced?.length ? `设置已同步到 ${synced.length} 个其他 Profile。` : updatedKeys ? '设置已保存。' : '设置没有变化。';
+  showLibraryNotice(problems.length ? message + ' 同步遇到问题。' + problems.join('。') : message, Boolean(problems.length));
+  if (!byId('libraryPanel').hidden) renderLibrary(await invoke('library'));
 }
 
 function chooseLibraryTargets(item) {
@@ -1048,7 +1110,10 @@ byId('cleanupConfirm').addEventListener('click', async event => {
   finally { button.disabled = false; }
 });
 byId('libraryLink').addEventListener('click', async () => {
-  if (toggleHomePanel('libraryLink')) renderLibrary(await invoke('library'));
+  if (!toggleHomePanel('libraryLink')) return;
+  const [state, catalog] = await Promise.all([invoke('library'), invoke('libraryCatalog')]);
+  libraryCatalog = catalog?.extensions || [];
+  renderLibrary(state);
 });
 byId('libraryFile').addEventListener('click', () => importLibrary('chooseLibraryFile'));
 byId('libraryFolder').addEventListener('click', () => importLibrary('chooseLibraryFile', { folder: true }));
@@ -1130,6 +1195,7 @@ api.subscribe(({ topic, data }) => {
   else if (topic === 'profiles') applyProfiles(data);
   else if (topic === 'jobs') paintJobs(data);
   else if (topic === 'agents') updateObservedAgents(data);
+  else if (topic === 'libraryConfigured') void libraryConfigured(data);
   else if (topic === 'error') showError(data);
 });
 api.request('init').then(applyState).catch(showError);

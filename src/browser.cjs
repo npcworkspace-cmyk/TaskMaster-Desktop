@@ -1,6 +1,6 @@
 'use strict';
 
-const { createHash } = require('node:crypto');
+const { createHash, randomUUID } = require('node:crypto');
 const { isAbsolute } = require('node:path');
 const { setTimeout: delay } = require('node:timers/promises');
 const { PageSignals } = require('./page-signals.cjs');
@@ -9,6 +9,8 @@ const { extractionOptions, readRows, checkSelector, selectorValue } = require('.
 const { classifyPageResource, RESOURCE_EVIDENCE_ATTRIBUTES } = require('./page-resources.cjs');
 const { canFocus, measureFocusedCandidates, focusSignature } = require('./focused-find.cjs');
 const { uploadFiles } = require('./file-upload.cjs');
+const { chooserCandidate, chooserControls, ownedUploadInput } = require('./file-chooser.cjs');
+const { alternatePointerTypes, keyInput, sendPointer, usesCoordinates, validGesture } = require('./realtime-input.cjs');
 const { normalized, includesIdentity, recordIds, recordFields, rowId, rowIdentity, rowTextEvidence,
   stateField, exactRowState, readLiveRow } = require('./action-evidence.cjs');
 
@@ -27,7 +29,6 @@ const genericTaskWords = new Set(['请', '帮', '我', '的', '了', '然后', '
   'please', 'the', 'a', 'an', 'of', 'on', 'in', 'and', 'current', 'page', 'open', 'find', 'show']);
 const WATCH_MAX_MS = 30 * 60 * 1000;
 const DISMISS_LABEL = /\b(?:close|dismiss|cancel|not now)\b|关闭|取消|稍后/i;
-const KEY_CODES = Object.freeze({ Enter: 13, Escape: 27 });
 
 function compact(value, max = 120) {
   return typeof value === 'string' ? value.replace(/\s+/g, ' ').trim().slice(0, max) : '';
@@ -95,7 +96,18 @@ function fieldValue(node) {
   return typeof raw === 'number' ? raw : compact(raw, 120) || undefined;
 }
 
-function layoutIndex(response, viewport, sessionId, wantedByFrame) {
+function monacoContainer(nodes, strings, index) {
+  for (let parent = nodes.parentIndex?.[index], depth = 0; parent >= 0 && depth < 12;
+    parent = nodes.parentIndex[parent], depth += 1) {
+    const attributes = nodes.attributes?.[parent] || [];
+    for (let i = 0; i + 1 < attributes.length; i += 2) {
+      if (strings[attributes[i]] === 'class' && /(?:^|\s)monaco-editor(?:\s|$)/.test(strings[attributes[i + 1]])) return parent;
+    }
+  }
+  return undefined;
+}
+
+function layoutIndex(response, viewport, sessionId, wantedByFrame, choosersByFrame) {
   const result = new Map();
   const strings = response?.strings || [];
   const root = response?.documents?.[0];
@@ -106,39 +118,60 @@ function layoutIndex(response, viewport, sessionId, wantedByFrame) {
     const wanted = wantedByFrame.get(frameId);
     if (!wanted?.size) continue;
     const positions = document.layout || {};
+    const choosers = chooserControls(document, strings, choosersByFrame.get(frameId));
+    const editorProxies = new Map();
     for (const [nodeIndex, backendId] of (document.nodes?.backendNodeId || []).entries()) {
-      if (!wanted.get(backendId)) continue;
+      const fileChooser = choosers.has(backendId);
+      if (!wanted.get(backendId) && !fileChooser) continue;
       const attributes = document.nodes.attributes?.[nodeIndex] || [];
       let password = false;
+      let editorBackendId;
+      const key = nodeLocationKey(sessionId, frameId, backendId);
       for (let index = 0; index + 1 < attributes.length; index += 2) {
-        if (strings[attributes[index]] === 'type' && strings[attributes[index + 1]]?.toLowerCase() === 'password') {
-          password = true;
-          break;
+        const attribute = strings[attributes[index]], value = strings[attributes[index + 1]];
+        if (attribute === 'type' && value?.toLowerCase() === 'password') password = true;
+        if (wanted.get(backendId) && attribute === 'class' && /(?:^|\s)(?:native-edit-context|inputarea)(?:\s|$)/.test(value)) {
+          const parent = monacoContainer(document.nodes, strings, nodeIndex);
+          if (parent === undefined) continue;
+          editorBackendId = document.nodes.backendNodeId[parent];
+          if (!editorProxies.has(parent)) editorProxies.set(parent, []);
+          editorProxies.get(parent).push(key);
         }
       }
-      result.set(nodeLocationKey(sessionId, frameId, backendId), { password });
+      result.set(key, { password, fileChooser, editorBackendId });
     }
     // Child-frame bounds are relative to their own document and may be outside the parent viewport.
     if (document !== root) continue;
+    const editorVisibility = [];
     for (const [index, bounds] of (positions.bounds || []).entries()) {
-      const backendId = document.nodes?.backendNodeId?.[positions.nodeIndex[index]];
-      if (!wanted.has(backendId) || !Array.isArray(bounds)) continue;
+      const nodeIndex = positions.nodeIndex[index];
+      const backendId = document.nodes?.backendNodeId?.[nodeIndex];
+      const proxies = editorProxies.get(nodeIndex);
+      if ((!wanted.has(backendId) && !proxies) || !Array.isArray(bounds)) continue;
       const [x, y, width, height] = bounds;
       const left = x - (viewport?.pageX ?? document.scrollOffsetX ?? 0);
       const top = y - (viewport?.pageY ?? document.scrollOffsetY ?? 0);
       const key = nodeLocationKey(sessionId, frameId, backendId);
       const inView = width > 0 && height > 0 && left + width > 0 && top + height > 0
         && left < (viewport?.clientWidth ?? Infinity) && top < (viewport?.clientHeight ?? Infinity);
-      result.set(key, { ...result.get(key), inView });
+      if (wanted.has(backendId)) result.set(key, { ...result.get(key), inView });
+      if (proxies) for (const proxy of proxies) editorVisibility.push([proxy, inView]);
     }
+    for (const [key, inView] of editorVisibility) result.set(key, { ...result.get(key), inView });
   }
   return result;
 }
 
-function supportedRole(node) {
+function supportedRole(node, byId) {
   if (node.ignored || node.backendDOMNodeId === undefined) return undefined;
   const role = node.role?.value?.toLowerCase();
-  return ACTIONABLE.has(role) || READABLE.has(role) ? role : undefined;
+  if (ACTIONABLE.has(role) || READABLE.has(role)) return role;
+  if (!node.properties?.some(property => property.name === 'focusable' && property.value?.value === true) ||
+      !node.properties.some(property => property.name === 'editable' && ['plaintext', 'richtext'].includes(property.value?.value))) return undefined;
+  let parent = byId.get(node.parentId);
+  for (let depth = 0; parent?.ignored && depth < 32; depth += 1) parent = byId.get(parent.parentId);
+  if (parent?.properties?.some(property => property.name === 'editable')) return undefined;
+  return 'textbox';
 }
 
 function liveRegionText(node, byId) {
@@ -349,7 +382,8 @@ function ranked(entries, query, role, frames, criteria = {}, taskQuery = false) 
   return entries.map((entry, index) => {
     const { name, context, contextPath, record, description, role: actual, inView, state, value } = entry.data;
     if (role && role !== actual) return null;
-    if (criteria.name && labelKey(entry.accessibleName) !== criteria.name) return null;
+    const nameForMatch = entry.accessibleName || (entry.data.role === 'textbox' ? entry.data.name : undefined);
+    if (criteria.name && labelKey(nameForMatch) !== criteria.name) return null;
     if (criteria.context && !entry.namedAncestors.some(label => labelKey(label) === criteria.context)) return null;
     const title = evidenceText(name);
     const nearby = evidenceText(context);
@@ -492,20 +526,30 @@ function parseCondition(input) {
 }
 
 // The declarations called on live page nodes are fixed. Command arguments remain inert data.
-function inspectClickTarget(activate = false) {
+function inspectClickTarget(activate = false, nativeHit) {
   if (!this.isConnected || this.matches(':disabled,[aria-disabled="true"]')) return false;
+  const root = this.getRootNode();
+  const containsHit = hit => {
+    for (let node = hit, depth = 0; node && depth < 96; depth += 1) {
+      if (node === this) return true;
+      // Assigned nodes follow the rendered slot, then the shadow host.
+      let slot = node.assignedSlot;
+      if (!slot && root.mode === 'closed' && node.parentNode === root.host) {
+        slot = Array.from(root.querySelectorAll('slot')).find(candidate => candidate.assignedNodes().includes(node));
+      }
+      node = slot || node.parentNode || (node.nodeType === 11 ? node.host : null);
+    }
+    return false;
+  };
+  if (nativeHit) return containsHit(nativeHit);
   const rect = this.getBoundingClientRect();
   const left = Math.max(0, rect.left);
   const top = Math.max(0, rect.top);
   const right = Math.min(this.ownerDocument.defaultView.innerWidth, rect.right);
   const bottom = Math.min(this.ownerDocument.defaultView.innerHeight, rect.bottom);
   if (right <= left || bottom <= top) return false;
-  const root = this.getRootNode();
   const center = { x: Math.floor((left + right) / 2), y: Math.floor((top + bottom) / 2) };
-  const hits = ({ x, y }) => {
-    const hit = root.elementFromPoint(x, y);
-    return Boolean(hit && (hit === this || this.contains(hit)));
-  };
+  const hits = ({ x, y }) => containsHit(root.elementFromPoint(x, y));
   let point = center;
   if (!hits(center)) {
     point = Array.from(this.getClientRects()).slice(0, 8).map(fragment => ({
@@ -561,11 +605,20 @@ function linkDestination() {
 }
 
 function prepareField() {
-  if (!this.isConnected || this.matches(':disabled,[readonly],[aria-disabled="true"],[aria-readonly="true"]')) return false;
+  if (!this.isConnected || this.matches(':disabled,[readonly]') ||
+      this.closest('[inert],[aria-disabled="true"],[aria-readonly="true"]')) return false;
   const input = this.matches('input:not([type=file]),textarea');
-  if (!input && !this.isContentEditable) return false;
+  const editContext = this.matches('.monaco-editor .native-edit-context') && this.editContext;
+  const codeProxy = editContext || this.matches('.monaco-editor textarea.inputarea,.CodeMirror textarea');
+  if (!input && !this.isContentEditable && !editContext) return false;
+  if (codeProxy) {
+    const wrapper = this.closest('.monaco-editor,.CodeMirror');
+    if (!wrapper?.getClientRects().length || !wrapper.checkVisibility({ opacityProperty: true, visibilityProperty: true }) ||
+        wrapper.CodeMirror?.getOption?.('readOnly')) return false;
+  } else if (!this.getClientRects().length || !this.checkVisibility({ opacityProperty: true, visibilityProperty: true })) return false;
   this.focus();
   if (this.getRootNode().activeElement !== this) return false;
+  if (codeProxy) return 'code-proxy';
   if (input && typeof this.select === 'function') {
     this.select();
   } else {
@@ -573,7 +626,39 @@ function prepareField() {
     if (!selection) return false;
     selection.selectAllChildren(this);
   }
-  return true;
+  return 'native';
+}
+
+function checkCodeEditor(expected) {
+  if (!this.isConnected || this.getRootNode().activeElement !== this || this.matches(':disabled,[readonly]') ||
+      this.closest('[inert],[aria-disabled="true"],[aria-readonly="true"]')) return false;
+  const root = this.closest('.monaco-editor,.CodeMirror');
+  const checkingSelection = expected === undefined;
+  const equal = value => typeof value === 'string' && value.replace(/\r\n/g, '\n') === expected.replace(/\r\n/g, '\n');
+  try {
+    if (root?.matches('.CodeMirror')) {
+      const editor = root.CodeMirror;
+      if (!editor) return checkingSelection;
+      const doc = editor.getDoc();
+      if (editor.getOption('readOnly')) return false;
+      return checkingSelection ? doc.listSelections().length === 1 && doc.getSelection('\n') === doc.getValue('\n')
+        : equal(doc.getValue('\n'));
+    }
+    if (root?.matches('.monaco-editor')) {
+      const instances = this.ownerDocument.defaultView.monaco?.editor?.getEditors?.() || [];
+      const editors = instances.filter(editor => editor.getDomNode() === root);
+      if (editors.length !== 1) return checkingSelection;
+      const editor = editors[0];
+      const model = editor.getModel();
+      if (!model) return false;
+      if (!checkingSelection) return equal(model.getValue());
+      const selections = editor.getSelections();
+      return selections?.length === 1 && model.getFullModelRange().equalsRange(selections[0]);
+    }
+  } catch {
+    return false;
+  }
+  return false;
 }
 
 function fieldEquals(expected) {
@@ -587,12 +672,12 @@ function fieldEquals(expected) {
   if (placeholder(this) || (this.childNodes.length === 1 && first.matches?.('div,p') && placeholder(first))) return !expected;
   if (!expected.includes('\n')) return this.innerText === expected;
 
-  // Chromium's native edits can produce a leading inline line and one DIV per
-  // subsequent line. innerText can count each empty DIV's caret BR twice.
+  // Native and managed editors can store one logical line per block.
+  // innerText may count empty caret placeholders and paragraph margins twice.
   const lines = [];
   let leadingLine;
   for (const node of this.childNodes) {
-    if (node.nodeName === 'DIV') {
+    if (node.nodeName === 'DIV' || node.nodeName === 'P') {
       if (leadingLine !== undefined) {
         lines.push(leadingLine);
         leadingLine = undefined;
@@ -650,6 +735,7 @@ class BrowserEngine {
     this.signals = new PageSignals(this.contents, (method, params, sessionId) => this.command(method, params, sessionId));
     this.frameSessions = new FrameSessions(this.contents.debugger, (method, params, sessionId) => this.command(method, params, sessionId), this.signals);
     this.actionReceipts = new Map();
+    this.visualCaptures = new Map();
     this.revisionFrames = new Map();
     this.windowSequence = 0;
   }
@@ -709,21 +795,30 @@ class BrowserEngine {
       this.refs.clear();
       this.cache.clear();
       this.focusedFinds.clear();
+      this.visualCaptures.clear();
       this.revisionFrames.clear();
       this.currentRevision = null;
     }
 
     const geometryStarted = measure ? performance.now() : 0;
     const wantedByFrame = new Map();
+    const choosersByFrame = new Map();
+    const nodeMaps = trees.map(tree => new Map((tree.nodes || []).map(node => [node.nodeId, node])));
     if (layouts.length) {
       for (const [index, frame] of frames.entries()) {
         if (!activeFrames.has(documentKey(frame))) continue;
         const wanted = new Map();
+        const candidates = new Set();
         for (const node of trees[index].nodes || []) {
-          const role = supportedRole(node);
+          const role = supportedRole(node, nodeMaps[index]);
           if (role) wanted.set(node.backendDOMNodeId, FIELDS.has(role));
+          if (chooserCandidate(node)) {
+            candidates.add(node.backendDOMNodeId);
+            if (!role) wanted.set(node.backendDOMNodeId, false);
+          }
         }
         wantedByFrame.set(frame.id, wanted);
+        choosersByFrame.set(frame.id, candidates);
       }
     }
     const geometry = new Map();
@@ -734,7 +829,7 @@ class BrowserEngine {
       viewports.set(sessionId, viewport);
       // DOMSnapshot bounds are in device coordinates, while action coordinates use CSS pixels.
       const snapshotViewport = sessionId ? layout?.layoutViewport : layout?.visualViewport || layout?.layoutViewport;
-      for (const item of layoutIndex(layouts[index], snapshotViewport || viewport, sessionId, wantedByFrame)) geometry.set(...item);
+      for (const item of layoutIndex(layouts[index], snapshotViewport || viewport, sessionId, wantedByFrame, choosersByFrame)) geometry.set(...item);
     }
     const visibleFrames = frameId ? [...new Set([...frames, ...check.frames.slice(0, 24)])] : frames;
     const framesById = new Map(visibleFrames.map(frame => [frame.id, frame]));
@@ -750,17 +845,19 @@ class BrowserEngine {
       if (!activeFrames.has(frameDocument)) continue;
       const nodes = trees[index].nodes || [];
       const frameText = [];
-      const byId = new Map(nodes.map((node) => [node.nodeId, node]));
+      const byId = nodeMaps[index];
       const cardTitles = new Map();
       for (const node of nodes) {
         if (node.ignored) continue;
         const role = node.role?.value || '';
-        const name = compact(node.name?.value) || (['status', 'alert'].includes(role.toLowerCase()) ? liveRegionText(node, byId) : '');
+        const position = geometry.get(nodeLocationKey(frame.sessionId, frame.id, node.backendDOMNodeId));
+        const name = compact(node.name?.value) || (position?.fileChooser ||
+          ['status', 'alert'].includes(role.toLowerCase()) ? liveRegionText(node, byId) : '');
         if (name && (role === 'StaticText' || READABLE.has(role))) {
           if (bodyText.length < 2500) bodyText.push(name);
           if (frameText.length < 1200) frameText.push(name);
         }
-        const normalizedRole = supportedRole(node);
+        const normalizedRole = supportedRole(node, byId) || (position?.fileChooser ? 'button' : undefined);
         if (!normalizedRole && role.toLowerCase() !== 'row') continue;
         const context = axContext(node, byId, cardTitles);
         const formKey = context.form?.backendDOMNodeId === undefined ? undefined : frameDocument + ':' + context.form.backendDOMNodeId;
@@ -785,8 +882,9 @@ class BrowserEngine {
         for (const property of node.properties || []) {
           if (STATES.has(property.name)) state[property.name] = property.value?.value;
         }
-        const position = geometry.get(nodeLocationKey(frame.sessionId, frame.id, backendId));
-        const data = { ref, role: normalizedRole, name };
+        const inferredEditor = normalizedRole === 'textbox' && role.toLowerCase() !== normalizedRole;
+        const data = { ref, role: normalizedRole, name: name || (inferredEditor ? 'Editable text' : '') };
+        if (position?.fileChooser) data.fileChooser = true;
         // Values need corroborating DOM evidence that the field is not a password.
         const protectedValue = (node.properties || []).some(property => property.name === 'protected' && property.value?.value);
         let value = !semanticsOnly && FIELDS.has(normalizedRole) && !protectedValue && position?.password === false
@@ -804,7 +902,7 @@ class BrowserEngine {
         if (frame.id !== main.id) data.frameId = frame.id;
         elements.push({ data, backendId, frameId: frame.id, loaderId: frame.loaderId, sessionId: frame.sessionId, rootFrameId: frame.rootFrameId,
           document: frameDocument, ancestors: context.ancestors, accessibleName: node.name?.value, namedAncestors: context.namedAncestors,
-          checkboxCaption: context.caption, card: context.card, record, formKey });
+          checkboxCaption: context.caption, card: context.card, editorBackendId: position?.editorBackendId, record, formKey });
       }
       textByFrame.set(frame.id, frameText.join('\n'));
     }
@@ -1136,6 +1234,7 @@ class BrowserEngine {
   }
 
   async resolveCaptureRegion(options) {
+    await this.signals.start();
     const current = await this.readCurrent();
     if (!options.revision || options.revision !== current.revision) {
       throw contextError('stale_ref', 'Read the current page before taking a regional screenshot.');
@@ -1184,6 +1283,31 @@ class BrowserEngine {
           }
         }
       } };
+  }
+
+  rememberVisualCapture(capture) {
+    const id = randomUUID();
+    if (this.visualCaptures.size >= 12) this.visualCaptures.delete(this.visualCaptures.keys().next().value);
+    this.visualCaptures.set(id, { ...capture, version: this.signals.visualVersion });
+    return id;
+  }
+
+  async visualPoints(options, revision) {
+    const capture = this.visualCaptures.get(options.captureId);
+    if (!capture || capture.revision !== revision || capture.version !== this.signals.visualVersion ||
+        (options.revision !== undefined && options.revision !== revision)) {
+      throw contextError('stale_ref', 'Take a fresh screenshot of the current viewport before using coordinates.');
+    }
+    const { rect, width, height } = capture;
+    const translate = ({ x, y }) => {
+      if (x >= width || y >= height) throw contextError('invalid_target', 'The point is outside the captured image.');
+      return { x: rect.x + (x + 0.5) * rect.width / width, y: rect.y + (y + 0.5) * rect.height / height };
+    };
+    const points = [translate(options.point)];
+    if (options.to) points.push(translate(options.to));
+    await capture.verify?.();
+    if (capture.version !== this.signals.visualVersion) throw contextError('stale_ref', 'The page changed after the screenshot.');
+    return points;
   }
 
   async preview() {
@@ -1344,7 +1468,7 @@ class BrowserEngine {
     }
   }
 
-  async click(target, nativeInput, priorChecked, liveCheck, hover = false) {
+  async click(target, nativeInput, priorChecked, liveCheck, hover = false, pointerType = 'click', beforeDispatch) {
     return this.withNode(target, async (call, objectId) => {
       const { sessionId } = target;
       await this.command('DOM.scrollIntoViewIfNeeded', { backendNodeId: target.backendId }, sessionId);
@@ -1363,12 +1487,7 @@ class BrowserEngine {
       const viewport = viewportFor(metrics, sessionId);
       const hitPoint = { x: Math.floor(x + (viewport?.pageX || 0)), y: Math.floor(y + (viewport?.pageY || 0)) };
       const hit = await this.command('DOM.getNodeForLocation', hitPoint, sessionId);
-      if (point.covered) {
-        if (!hit.backendNodeId || (hit.backendNodeId === target.backendId && hit.frameId === target.frameId)) {
-          throw contextError('not_actionable', 'The control changed during the hit check. Read the page again.');
-        }
-        throw coveringElement(hit, sessionId, 'Another element covers the control.');
-      }
+      if (!hit.backendNodeId) throw contextError('not_actionable', 'The click target could not be confirmed.');
       if (hit.frameId !== target.frameId) throw coveringElement(hit, sessionId, 'A different frame covers the control.');
       if (hit.backendNodeId !== target.backendId) {
         const { object } = await this.command('DOM.resolveNode', { backendNodeId: hit.backendNodeId }, sessionId);
@@ -1376,14 +1495,15 @@ class BrowserEngine {
         let checked;
         try {
           checked = await this.command('Runtime.callFunctionOn', {
-            objectId, functionDeclaration: 'function (hit) { return this.isConnected && this.contains(hit); }',
-            arguments: [{ objectId: object.objectId }], returnByValue: true,
+            objectId, functionDeclaration: inspectClickTarget.toString(),
+            arguments: [{ value: false }, { objectId: object.objectId }], returnByValue: true,
           }, sessionId);
           if (checked.result?.value !== true) throw coveringElement(hit, sessionId, 'Another element covers the control.');
         } finally {
           await this.releaseRuntimeObjects(sessionId, object, checked?.result, checked?.exceptionDetails?.exception);
         }
       }
+      if (!nativeInput) throw contextError('not_actionable', 'The control is obscured or outside the viewport.');
       const confirm = priorChecked === undefined ? this.checkTargetDocument(target) : this.confirmCheckbox(target, priorChecked);
       if (target.card) await Promise.all([confirm, this.confirmCard(target)]);
       else await confirm;
@@ -1398,21 +1518,18 @@ class BrowserEngine {
           }
         }
       }
-      if (hover) {
-        await this.command('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y }, sessionId);
-        return true;
-      }
-      await this.command('Input.dispatchMouseEvent', { type: 'mousePressed', x, y, button: 'left', buttons: 1, clickCount: 1 }, sessionId);
-      await this.command('Input.dispatchMouseEvent', { type: 'mouseReleased', x, y, button: 'left', buttons: 0, clickCount: 1 }, sessionId);
-      return false;
+      await beforeDispatch?.();
+      await sendPointer((method, params) => this.command(method, params, sessionId), hover ? 'hover' : pointerType, { x, y },
+        { beforeRepeat: () => this.checkTargetDocument(target) });
+      return hover;
     });
   }
 
   async press(target, key) {
-    const code = KEY_CODES[key];
-    const input = { key, code: key, windowsVirtualKeyCode: code, nativeVirtualKeyCode: code };
+    const { commands, ...input } = keyInput(key);
     const send = async sessionId => {
-      await this.command('Input.dispatchKeyEvent', { ...input, type: 'keyDown', ...(key === 'Enter' ? { text: '\r' } : {}) }, sessionId);
+      await this.command('Input.dispatchKeyEvent', { ...input, type: 'keyDown', ...(key === 'Enter' ? { text: '\r' } : {}),
+        ...(commands && { commands }) }, sessionId);
       await this.command('Input.dispatchKeyEvent', { ...input, type: 'keyUp' }, sessionId);
     };
     if (target.backendId === undefined) {
@@ -1533,23 +1650,23 @@ class BrowserEngine {
       actions: entry ? dialogActions(current, entry) : [] };
   }
 
-  async upload(target, files, onDispatch) {
+  async upload(target, files, onDispatch, allowHidden = false) {
     const selection = files.map(({ name, bytes }) => ({ name, bytes }));
     await this.checkTargetDocument(target);
     return this.withNode(target, async (call, objectId) => {
       // Serialized into the target's renderer by withNode.
-      function inspectFileInput(expected) {
+      function inspectFileInput(expected, hidden) {
         if (!this.isConnected || this.localName !== 'input' || this.type !== 'file') return null;
         if (!expected) {
           if (this.webkitdirectory || this.matches(':disabled') || this.closest('[aria-disabled="true"],[inert]') ||
-              !this.getClientRects().length || getComputedStyle(this).visibility !== 'visible') return null;
+              (!hidden && (!this.getClientRects().length || getComputedStyle(this).visibility !== 'visible'))) return null;
           return { multiple: this.multiple };
         }
         const selected = this.files;
         return Boolean(selected && selected.length === expected.length &&
           expected.every(({ name, bytes }, index) => selected[index].name === name && selected[index].size === bytes));
       }
-      const input = await call(inspectFileInput);
+      const input = await call(inspectFileInput, [null, allowHidden]);
       if (!input) throw contextError('invalid_upload_target', 'Choose a visible, enabled native file input.');
       if (files.length > 1 && !input.multiple) {
         throw contextError('upload_single_file', 'This input accepts a single file.');
@@ -1564,22 +1681,97 @@ class BrowserEngine {
     });
   }
 
+  async chooserInputId(target) {
+    const { sessionId } = target;
+    return this.withNode(target, async (_call, objectId) => {
+      const { result, exceptionDetails } = await this.command('Runtime.callFunctionOn', {
+        objectId, functionDeclaration: ownedUploadInput.toString(),
+      }, sessionId);
+      try {
+        if (result?.subtype !== 'node' || !result.objectId || exceptionDetails) return undefined;
+        const { node } = await this.command('DOM.describeNode', { objectId: result.objectId, depth: 0 }, sessionId);
+        return node?.backendNodeId;
+      } finally {
+        await this.releaseRuntimeObjects(sessionId, result, exceptionDetails?.exception);
+      }
+    });
+  }
+
+  async uploadChooser(target, files, onDispatch, signal) {
+    const { frameId, sessionId } = target;
+    const { debugger: debuggerApi } = this.contents;
+    const backendId = await this.chooserInputId(target);
+    if (!backendId) throw contextError('invalid_upload_target', 'Choose a control linked to exactly one enabled file input.');
+    const opened = Promise.withResolvers();
+    let received, ambiguous = false, intercepting = false;
+    const onMessage = (_event, method, params, senderSession) => {
+      if (method !== 'Page.fileChooserOpened' || (senderSession || undefined) !== sessionId) return;
+      if (received) ambiguous = true;
+      received ||= params;
+      opened.resolve();
+    };
+    try {
+      await this.click(target, true, undefined, undefined, false, 'click', async () => {
+        signal?.throwIfAborted();
+        debuggerApi.on('message', onMessage);
+        intercepting = true;
+        await this.command('Page.setInterceptFileChooserDialog', { enabled: true }, sessionId);
+        signal?.throwIfAborted();
+        onDispatch();
+      });
+      const timeout = new AbortController();
+      try {
+        await Promise.race([opened.promise, delay(550, undefined, {
+          ref: false, signal: signal ? AbortSignal.any([signal, timeout.signal]) : timeout.signal,
+        })]);
+      } finally {
+        timeout.abort();
+      }
+      if (!received) throw contextError('file_chooser_missing', 'The control did not open a file chooser. Read the page before retrying.');
+      const currentInput = await this.chooserInputId(target);
+      if (ambiguous || received.frameId !== frameId || received.backendNodeId !== backendId || currentInput !== backendId) {
+        throw contextError('file_chooser_mismatch', 'The chooser did not belong to the selected control. No files were selected.');
+      }
+      signal?.throwIfAborted();
+      return await this.upload({ ...target, backendId }, files, onDispatch, true);
+    } finally {
+      if (intercepting) {
+        debuggerApi.removeListener('message', onMessage);
+        await this.command('Page.setInterceptFileChooserDialog', { enabled: false }, sessionId).catch(() => {});
+      }
+    }
+  }
+
   async fill(target, text, nativeInput) {
     if (typeof text !== 'string' || text.length > 20000) throw contextError('invalid_text', 'Fill requires text of up to 20,000 characters.');
     return this.withNode(target, async (call) => {
       const { sessionId } = target;
       if (sessionId) {
-        await this.command('DOM.scrollIntoViewIfNeeded', { backendNodeId: target.backendId }, sessionId);
-        const point = await call(inspectClickTarget);
-        if (!point) throw contextError('not_actionable', 'The field is disabled, obscured, or outside the viewport.');
-        await this.checkFrameEmbedding(sessionId, await this.routedPoint(target, point));
+        const surface = target.editorBackendId ? { ...target, backendId: target.editorBackendId } : target;
+        const verifyEmbedding = async inspect => {
+          await this.command('DOM.scrollIntoViewIfNeeded', { backendNodeId: surface.backendId }, sessionId);
+          const point = await inspect(inspectClickTarget);
+          if (!point || point.covered) throw contextError('not_actionable', 'The field is disabled, obscured, or outside the viewport.');
+          await this.checkFrameEmbedding(sessionId, await this.routedPoint(surface, point));
+        };
+        if (surface === target) await verifyEmbedding(call);
+        else await this.withNode(surface, verifyEmbedding);
       }
       if (!nativeInput) {
         await this.checkTargetDocument(target);
         return Boolean(await call(fillHiddenField, [text], true));
       }
-      if (!(await call(prepareField))) throw contextError('not_actionable', 'This control cannot edit text.');
+      const field = await call(prepareField);
+      if (!field) throw contextError('not_actionable', 'This control cannot edit text.');
       await this.checkTargetDocument(target);
+      if (field === 'code-proxy') {
+        // Select the editor document through its keyboard handler, not the hidden input's buffer.
+        const key = { key: 'a', code: 'KeyA', windowsVirtualKeyCode: 65, modifiers: process.platform === 'darwin' ? 4 : 2 };
+        await this.command('Input.dispatchKeyEvent', { ...key, type: 'rawKeyDown' }, sessionId);
+        await this.command('Input.dispatchKeyEvent', { ...key, type: 'keyUp' }, sessionId);
+        if (!await call(checkCodeEditor)) throw contextError('not_actionable', 'The editor did not retain focus and select its document.');
+        await this.checkTargetDocument(target);
+      }
       if (text) {
         await this.command('Input.insertText', { text }, sessionId);
       } else {
@@ -1587,7 +1779,7 @@ class BrowserEngine {
         await this.command('Input.dispatchKeyEvent', { ...key, type: 'keyDown' }, sessionId);
         await this.command('Input.dispatchKeyEvent', { ...key, type: 'keyUp' }, sessionId);
       }
-      return Boolean(await call(fieldEquals, [text]));
+      return Boolean(await call(field === 'code-proxy' ? checkCodeEditor : fieldEquals, [text]));
     });
   }
 
@@ -1602,7 +1794,8 @@ class BrowserEngine {
       }
       const fingerprint = digest([options.type, options.ref, options.url, options.text, options.revision, options.direction,
         options.amount, options.frameId, options.waitFor, options.scope, options.limit, options.since, options.fullAfter,
-        options.receiptOnly === true, options.match, options.checked, options.key, options.option, options.files]);
+        options.receiptOnly === true, options.match, options.checked, options.key, options.option, options.files,
+        options.captureId, options.point, options.to]);
       const existing = this.actionReceipts.get(operationId);
       if (existing) {
         if (existing.fingerprint !== fingerprint) return { ok: false, verified: false, code: 'operation_id_conflict',
@@ -1627,9 +1820,12 @@ class BrowserEngine {
     return this.enqueue(async () => {
       const { type, ref, text, url, revision, waitFor, direction, amount, match, checked, operationId, key, option } = options;
       const settingCheckbox = type === 'setChecked';
-      const selectingFiles = type === 'upload';
-      const selectsTarget = settingCheckbox || ['click', 'fill', 'hover', 'selectOption', 'upload'].includes(type) ||
-        (type === 'press' && Boolean(ref));
+      const usingChooser = type === 'uploadChooser';
+      const selectingFiles = type === 'upload' || usingChooser;
+      const visualPointer = usesCoordinates(options);
+      const alternatePointer = alternatePointerTypes.includes(type);
+      const selectsTarget = !visualPointer && (settingCheckbox || selectingFiles || alternatePointer ||
+        ['click', 'fill', 'hover', 'selectOption'].includes(type) || (type === 'press' && Boolean(ref)));
       let attempted = false;
       let dispatched = false;
       let downloads;
@@ -1671,16 +1867,19 @@ class BrowserEngine {
       };
       try {
         signal?.throwIfAborted();
-        if (!selectsTarget && !['navigate', 'back', 'reload', 'scroll', 'press'].includes(type)) {
-          throw contextError('invalid_action', 'Use click, setChecked, fill, selectOption, upload, hover, press, navigate, back, reload, or scroll.');
+        if (!selectsTarget && !visualPointer && !['navigate', 'back', 'reload', 'scroll', 'press'].includes(type)) {
+          throw contextError('invalid_action', 'Use a documented browser action type.');
+        }
+        if (visualPointer && !validGesture(options)) {
+          throw contextError('invalid_target', 'Use a current captureId and image coordinates. Drag needs a destination in the same screenshot.');
         }
         if (selectingFiles && (typeof ref !== 'string' || !ref || typeof revision !== 'string' || !revision ||
             match !== undefined || waitFor !== undefined)) {
           throw contextError('invalid_upload', 'Upload takes a current ref, its revision, and absolute local files.');
         }
         const selectedFiles = selectingFiles ? await uploadFiles(options.files) : undefined;
-        if (type === 'press' && (!Object.hasOwn(KEY_CODES, key) || (key === 'Enter' && !ref))) {
-          throw contextError('invalid_target', 'Use Enter with a current control ref, or Escape with an optional ref.');
+        if (type === 'press' && (typeof key !== 'string' || !keyInput(key) || (key !== 'Escape' && !ref))) {
+          throw contextError('invalid_target', 'Use a supported key with the intended control ref. Escape can use the current focus.');
         }
         if (type === 'selectOption' && (!option || Array.isArray(option) ||
             ((typeof option.value === 'string') === (typeof option.label === 'string')) ||
@@ -1736,6 +1935,9 @@ class BrowserEngine {
             && (!condition.url || (route?.url || page.url).includes(condition.url))
             && await this.selectorMatches(page, condition, refFrame);
         };
+        // A parked tab's visible input lease restores the same viewport used
+        // for its screenshot. Compare revisions after acquiring that surface.
+        if (visualPointer) releaseSurface = this.nativeSurface?.();
         await this.signals.start();
         const last = this.currentRevision;
         beforeSignals = this.signals.version;
@@ -1743,7 +1945,7 @@ class BrowserEngine {
           before = await this.focusedActionView(revision, ref);
           focusedBefore = Boolean(before);
         }
-        const observedFrame = this.revisionFrames.get(revision || last) || this.focusedFinds.get(revision)?.frameId;
+        const observedFrame = visualPointer ? undefined : this.revisionFrames.get(revision || last) || this.focusedFinds.get(revision)?.frameId;
         before ||= await this.readCurrent(false, false, observedFrame ?? (revision ? undefined : match?.frameId));
         const expectedRevision = match ? revision ?? before.revision : revision ?? last;
         if (selectsTarget && expectedRevision !== before.revision &&
@@ -1781,7 +1983,15 @@ class BrowserEngine {
             throw contextError('not_actionable', 'This element is not an enabled control.');
           }
           if (selectingFiles) {
-            const upload = await this.upload(target, selectedFiles, () => { attempted = dispatched = true; });
+            const onDispatch = () => { attempted = dispatched = true; };
+            if (usingChooser) {
+              releaseSurface = this.nativeSurface?.();
+              if (!releaseSurface && (this.presented === false || this.view.getVisible?.() === false)) {
+                throw contextError('input_surface_unavailable', 'The trusted input surface is unavailable.');
+              }
+            }
+            const upload = usingChooser ? await this.uploadChooser(target, selectedFiles, onDispatch, signal)
+              : await this.upload(target, selectedFiles, onDispatch);
             const receipt = { ok: true, verified: true, upload, feedback: 'The file selection was verified on the original input.' };
             if (options.receiptOnly) return finish({ ...receipt,
               page: { title: this.contents.getTitle(), url: this.contents.getURL(), source: before.source } });
@@ -1801,7 +2011,7 @@ class BrowserEngine {
             }
           }
         }
-        if (type === 'click' && target?.record?.label) {
+        if ((type === 'click' || alternatePointer) && target?.record?.label) {
           liveBefore = await this.readBoundRow(target);
           if (liveBefore && normalized(liveBefore.label) !== normalized(target.record.label)) {
             throw contextError('stale_ref', 'The row identity changed. Read the target before clicking.');
@@ -1856,15 +2066,24 @@ class BrowserEngine {
         }
         signal?.throwIfAborted();
         downloads.attach();
-        releaseSurface = selectsTarget || type === 'scroll' || type === 'press' ? this.nativeSurface?.() : null;
+        if (!visualPointer && (selectsTarget || type === 'scroll' || type === 'press')) {
+          releaseSurface = this.nativeSurface?.();
+        }
         const nativeInput = Boolean(releaseSurface) || (this.presented !== false && this.view.getVisible?.() !== false);
-        if ((selectsTarget || type === 'press') && !nativeInput) {
+        if ((selectsTarget || visualPointer || type === 'press') && !nativeInput) {
           throw contextError('input_surface_unavailable', 'The trusted input surface is unavailable.');
         }
         let initialScroll, scrollFrame;
         let verified = false;
-        if (type === 'click' || type === 'press') openedAfter = this.windowSequence;
-        if (type === 'press') {
+        if (type === 'click' || visualPointer || alternatePointer || type === 'press') openedAfter = this.windowSequence;
+        if (visualPointer) {
+          const [point, to] = await this.visualPoints(options, before.revision);
+          signal?.throwIfAborted();
+          await sendPointer((method, params) => this.command(method, params), type, point, {
+            to, onDispatch: () => { attempted = dispatched = true; }, beforeRepeat: () => this.visualPoints(options, before.revision)
+          });
+          verified = type === 'hoverAt';
+        } else if (type === 'press') {
           const frame = before.framesById.get(options.frameId || before.frameId);
           if (!target && !frame) throw contextError('frame_unavailable', 'The requested keyboard frame is no longer available.');
           attempted = true;
@@ -1878,7 +2097,8 @@ class BrowserEngine {
           const liveCheck = liveBefore && { identity: rowIdentity(liveBefore), expected: condition.targetText,
             field: boundField, previous: stateField(liveBefore, boundField)?.value };
           verified = type === 'fill' ? await this.fill(target, text, nativeInput)
-            : await this.click(target, nativeInput, priorChecked, liveCheck, type === 'hover');
+            : await this.click(target, nativeInput, priorChecked, liveCheck, type === 'hover', type,
+              alternatePointer ? () => { dispatched = true; } : undefined);
           if (verified?.alreadySatisfied) {
             rowAfter = recordFields(verified.row);
             textEvidence = { record: verified.row.label, source: 'target_row', text: verified.text, ...(boundField ? { field: boundField } : {}) };
@@ -1993,16 +2213,23 @@ class BrowserEngine {
         let modal = newModal();
         let closedDialog = didCloseDialog();
         const readOutcome = async () => {
+          if (!explicit && (visualPointer || alternatePointer)) return verified;
           if (!settingCheckbox) return explicit ? confirmed() : verified || changed();
           if (modal || after.truncated) return false;
-          const candidates = exactCandidates(after);
-          const current = candidates[0];
-          return candidates.length === 1 && current.document === target.document && current.backendId === target.backendId &&
-            checkboxState(current.data.state?.checked) === checked;
+          // A checkbox can rename itself to describe the next action.
+          const current = after.elements.find(entry => entry.document === target.document &&
+            entry.backendId === target.backendId && entry.data.role === 'checkbox');
+          if (!current || checkboxState(current.data.state?.checked) !== checked) return false;
+          if (target.record && current.record?.key !== target.record.key) return false;
+          if (target.checkboxCaption) {
+            return current.checkboxCaption?.backendId === target.checkboxCaption.backendId &&
+              labelKey(current.checkboxCaption.text) === labelKey(target.checkboxCaption.text);
+          }
+          return true;
         };
         let outcome = await readOutcome();
-        const conditionCanVerify = !alreadyMatched || Boolean(closingDialog) ||
-          ['fill', 'navigate', 'back', 'reload'].includes(type);
+        const conditionCanVerify = (!alreadyMatched || Boolean(closingDialog) ||
+          ['fill', 'navigate', 'back', 'reload'].includes(type)) && (explicit || (!visualPointer && !alternatePointer));
         while (conditionCanVerify && !downloadOnly && performance.now() < deadline && !outcome && !closedDialog) {
           if (modal) break;
           await this.signals.wait(version, Math.min(this.signals.ready ? 450 : 100, deadline - performance.now()), signal);
@@ -2034,7 +2261,7 @@ class BrowserEngine {
         if (blocker) feedback = 'A new modal opened before the expected page state could be verified.';
         const download = downloads.current;
         const state = verified && !explicit ? (openedDetail ? 'opened_detail' : verifiedTab() ? 'opened_window' :
-          type === 'hover' ? 'pointer_moved' : type === 'press' ? 'key_sent' :
+          ['hover', 'hoverAt'].includes(type) ? 'pointer_moved' : type === 'press' ? 'key_sent' :
             type === 'selectOption' && !dispatched ? 'already_satisfied' : undefined) : undefined;
         return finish({ ok: true, verified, ...(state ? { state } : {}), feedback, ...(download ? { download } : {}), ...(blocker ? { blocker } : {}),
           ...(settingCheckbox && verified ? { changed: true, checked } : {}),

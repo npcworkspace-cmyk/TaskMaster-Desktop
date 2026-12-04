@@ -10,27 +10,33 @@ function installSignals() {
   if (globalThis.__taskmasterObservingV2) return;
   globalThis.__taskmasterObservingV2 = true;
   let scheduled = false;
-  const notify = () => {
+  let affectsImage = false;
+  const notify = (visual = true) => {
+    affectsImage ||= visual;
     if (scheduled) return;
     scheduled = true;
     queueMicrotask(() => {
       scheduled = false;
-      globalThis.__taskmasterPageChangedV2('changed');
+      globalThis.__taskmasterPageChangedV2(affectsImage ? 'visual' : 'changed');
+      affectsImage = false;
     });
   };
-  const observer = new MutationObserver(notify);
+  const observer = new MutationObserver(() => notify());
   observer.observe(document, {
     subtree: true, childList: true, characterData: true, attributes: true,
     attributeFilter: ['class', 'style', 'hidden', 'inert', 'disabled', 'open', 'role',
       'aria-hidden', 'aria-disabled', 'aria-busy', 'aria-checked', 'aria-selected',
       'aria-pressed', 'aria-expanded', 'aria-label', 'aria-labelledby', 'aria-controls', 'aria-colindex',
-      'headers', 'scope', 'value', 'href'],
+      'headers', 'scope', 'value', 'href', 'src', 'tabindex', 'contenteditable', 'for', 'accept', 'multiple'],
   });
-  for (const event of ['scroll', 'resize', 'input', 'change', 'transitionend', 'animationend']) {
-    globalThis.addEventListener(event, notify, { capture: true, passive: true });
+  for (const event of ['scroll', 'input', 'change', 'transitionend', 'animationend']) {
+    globalThis.addEventListener(event, () => notify(), { capture: true, passive: true });
   }
-  globalThis.visualViewport?.addEventListener('scroll', notify, { passive: true });
-  globalThis.visualViewport?.addEventListener('resize', notify, { passive: true });
+  // Moving an offscreen view can issue duplicate resize notifications. The
+  // screenshot's viewport is independently checked against live metrics.
+  globalThis.addEventListener('resize', () => notify(false), { capture: true, passive: true });
+  globalThis.visualViewport?.addEventListener('scroll', () => notify(), { passive: true });
+  globalThis.visualViewport?.addEventListener('resize', () => notify(false), { passive: true });
 }
 
 class PageSignals {
@@ -40,6 +46,7 @@ class PageSignals {
     this.events = new EventEmitter();
     this.events.setMaxListeners(0);
     this.version = 0;
+    this.visualVersion = 0;
     this.globalVersion = 0;
     this.frameVersions = new Map();
     this.contextFrames = new Map();
@@ -62,6 +69,7 @@ class PageSignals {
       } else if (method === 'Runtime.executionContextsCleared') {
         for (const key of this.contextFrames.keys()) if (key.startsWith(prefix)) this.contextFrames.delete(key);
       } else if (method === 'Runtime.bindingCalled' && params?.name === binding) {
+        if (params.payload === 'visual') this.visualVersion += 1;
         this.changed(this.contextFrames.get(prefix + params.executionContextId));
       } else if ((method === 'Runtime.consoleAPICalled' && params?.args?.some(arg => arg.objectId)) ||
           (method === 'Runtime.exceptionThrown' && params?.exceptionDetails?.exception?.objectId)) {
@@ -69,6 +77,7 @@ class PageSignals {
       }
     });
     contents.debugger.on('detach', () => {
+      this.visualVersion += 1;
       this.ready = false;
       this.starting = undefined;
       this.remoteStarts.clear();

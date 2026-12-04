@@ -50,6 +50,8 @@ Windows 的 `npm run dist` 和 macOS 的 `npm run dist:mac` 都把安装包输�
 
 主页可拖入扩展 ZIP、CRX、文件夹及书签 HTML 或 JSON，再选要应用的 Profile。新建 Profile 时可沿用另一份资料的扩展、书签及扩展的本地设置。设置同步覆盖 `chrome.storage.local`、本机的 `chrome.storage.sync` 和扩展页面的 `localStorage`。扩展自己的账号或单独管理的数据可能需要在扩展内重新设置。Profile 卡片支持打开、关闭、重启和展开设置。关闭和重启时保留可重新打开的标签页。[Electron 支持的扩展能力](https://www.electronjs.org/docs/latest/api/extensions)
 
+在主页的「扩展和书签」中点击「设置并同步」，可以打开已安装扩展自己的设置页。关闭后，本次改动会自动同步到其他安装了该扩展的 Profile。「调试」会同时打开设置页的开发者工具。扩展商店首批提供通过验收的 uBlacklist，下载后在同一页选择应用的 Profile。[官方扩展发布](https://github.com/iorate/ublacklist/releases/tag/v10.1.2)
+
 「清理文件」清理预览图、浏览缓存、过期脚本副本和任务临时文件。可以再勾选清理已完成任务的本地结果。恢复所需的脚本和断点会保留。
 
 关闭主窗口会收进系统托盘。托盘可以打开软件，也可以选择「退出并保存断点」。退出后，下次由 Agent 唤醒软件时，已中断任务会留在后台任务列表。继续任务需要用户重新开启对应模式并下达续跑，任务会使用已保存断点。
@@ -112,6 +114,10 @@ MCP 和 CLI 默认保留遮挡等异常命中证据，省略正常命中控件�
 复选框可以用 `set-checked <窗口ID> --name "只显示有库存" --checked true --receipt`。MCP 使用 `type: "setChecked"`、`match: {name, role: "checkbox", context?, frameId?}` 和布尔值 `checked`，省略 `ref` 和 `waitFor`。同名复选框可按快照中的同行文字填写 `context`。浏览器确认唯一控件和当前选中状态，必要时点击一次，并回传核验过的状态。控件已经处于目标状态时，回传 `changed: false`。
 
 为原生文件选择框选文件时，用 `browser_act` 的 `type: "upload"`，传当前的 `ref`、`revision` 和本机绝对路径数组 `files`。一次最多 10 个文件，总大小不超过 100 MiB。单选输入框可选一个文件。回执会核对文件名称和大小，提交表单是下一步操作。下载可以用 `waitFor: {download: "report.csv"}` 核验，完成回执含 `download.path` 和 `download.bytes`。
+
+上传区在普通快照中带有 `fileChooser: true` 时，用 `type: "uploadChooser"` 和同一套参数。浏览器会拦截这个控件实际打开的文件选择器，并核对它是否属于目标上传区。
+
+画布或只在悬停时展开的页面可用 `browser_capture` 获取带 `captureId` 的 JPEG。用 `clickAt`、`hoverAt` 或 `drag`，传该 ID 和 `point: {x, y}`。点位从 JPEG 左上角按像素计算，拖拽还需要 `to`。双击 `dblclick` 和右键 `rightClick` 也支持元素引用。截图过期就重新拍，操作后通过 `waitFor` 核验预期变化。扩展键盘输入支持方向键、Tab、退格和常用编辑快捷键。
 
 Agent 操作触发原生 `alert`、`confirm` 或 `prompt` 时，软件会取消弹窗并回传 `native_dialog` 和弹窗文字。拿到回执后先重新读取页面。网页的未保存内容提示仍由关闭标签的保护流程处理。
 

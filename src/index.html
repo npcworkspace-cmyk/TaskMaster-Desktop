@@ -36,7 +36,7 @@
       </div>
     </header>
     <div class="home-actions">
-      <button id="libraryLink" class="quiet" type="button" aria-controls="libraryPanel" aria-expanded="false">导入插件和书签</button>
+      <button id="libraryLink" class="quiet" type="button" aria-controls="libraryPanel" aria-expanded="false">扩展和书签</button>
       <button id="cleanupLink" class="quiet" type="button" aria-controls="cleanupPanel" aria-expanded="false">清理文件</button>
       <button id="activityLogLink" class="quiet" type="button" aria-controls="activityLogPanel" aria-expanded="false">操作日志</button>
       <button id="closeAllTabs" class="quiet" type="button" title="关闭所有 Profile 当前打开的标签页" disabled>关闭全部标签</button>
@@ -76,6 +76,10 @@
     </div>
     <div id="libraryItems" class="records"></div>
     <p class="feedback" data-notice role="status" hidden></p>
+    <section id="extensionCatalog" class="library-apply" aria-labelledby="extensionCatalogTitle" hidden>
+      <h2 id="extensionCatalogTitle">扩展商店</h2>
+      <div id="catalogItems" class="records"></div>
+    </section>
       <section id="applyLibraryPanel" class="library-apply" aria-labelledby="applyLibraryTitle" hidden>
     <form id="applyLibraryForm">
       <div class="modal-header"><h1 id="applyLibraryTitle">应用到哪些 Profile</h1></div>

@@ -7,6 +7,7 @@ const fs = require('node:fs/promises');
 const { randomBytes, timingSafeEqual } = require('node:crypto');
 const { SNAPSHOT_ACTIONS, RECEIPT_ACTIONS, projectBrowserResponse } = require('./browser-response.cjs');
 const { MAX_UPLOAD_FILES, validUploadPaths } = require('./file-upload.cjs');
+const { coordinateTypes, usesCoordinates, validGesture } = require('./realtime-input.cjs');
 
 const HOST = '127.0.0.1';
 const ROUTE = '/command';
@@ -110,7 +111,7 @@ function validateServiceAction(action, args) {
       !nonemptyText(args.id) || args.id.length > 128 || !nonemptyText(args.reason) || args.reason.length > COLLECTION_REASON_LIMIT)) {
     return 'requestCollection expects a window ID and a reason of up to 400 characters';
   }
-  if (action === 'act' && args.type === 'upload') {
+  if (action === 'act' && ['upload', 'uploadChooser'].includes(args.type)) {
     const { id, ref, revision, frameId, files, scope, operationId } = args;
     if (Object.keys(args).some(key => !['id', 'type', 'ref', 'revision', 'frameId', 'files', 'scope', 'operationId'].includes(key)) ||
         !nonemptyText(id) || id.length > 128 || !nonemptyText(ref) || ref.length > 128 ||
@@ -120,7 +121,11 @@ function validateServiceAction(action, args) {
       return `Use upload with a current ref and revision and 1–${MAX_UPLOAD_FILES} absolute local file paths.`;
     }
   } else if (Object.hasOwn(args, 'files')) {
-    return 'Use files with a single upload action.';
+    return 'Use files with a single upload or uploadChooser action.';
+  }
+  if (action === 'act' && (usesCoordinates(args) || ['captureId', 'point', 'to'].some(key => Object.hasOwn(args, key))) &&
+      (!usesCoordinates(args) || !validGesture(args))) {
+    return 'Use a current captureId with image-pixel point coordinates. Use to only for drag.';
   }
 }
 
@@ -237,8 +242,12 @@ async function startGateway({ dispatch, endpointFile = defaultEndpointFile(), on
         return;
       }
       if (action === 'batch' && Array.isArray(browserArgs.steps)) {
-        if (browserArgs.steps.some(step => step && (Object.hasOwn(step, 'files') || step.type === 'upload'))) {
-          invalid('Use browser_act for upload.');
+        if (browserArgs.steps.some(step => step && (Object.hasOwn(step, 'files') || ['upload', 'uploadChooser'].includes(step.type)))) {
+          invalid('Use browser_act for upload or uploadChooser.');
+          return;
+        }
+        if (browserArgs.steps.some(step => step && (coordinateTypes.includes(step.type) || usesCoordinates(step)))) {
+          invalid('Use browser_act for image-coordinate input.');
           return;
         }
         if (browserArgs.steps.some(step => step &&

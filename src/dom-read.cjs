@@ -38,7 +38,12 @@ function readRows({ selector, fields, offset, limit }) {
   function field(root, spec) {
     const el = spec.selector ? root.querySelector(spec.selector) : root;
     if (!el) return spec.type === 'boolean' ? false : null;
-    if (el.matches('input[type=password],input[type=hidden],input[type=file]')) return null;
+    if (el.matches('input[type=file]')) {
+      const attribute = spec.attribute?.toLowerCase();
+      return spec.type === 'attribute' && ['type', 'accept', 'multiple'].includes(attribute) && el.hasAttribute(attribute)
+        ? normalize(el.getAttribute(attribute)) : null;
+    }
+    if (el.matches('input[type=password],input[type=hidden]')) return null;
     if (spec.type === 'boolean') return typeof el.checked === 'boolean' ? el.checked : true;
     if (spec.type === 'attribute') return el.hasAttribute(spec.attribute) ? normalize(el.getAttribute(spec.attribute)) : null;
     if (spec.type === 'link') {

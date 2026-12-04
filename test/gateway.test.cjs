@@ -573,7 +573,9 @@ test('MCP toolsets advertise and accept only their own tools, with a full defaul
   assert.equal(byName.get('browser_wait').condition.anyOf[1].properties.frameId.type, 'string');
   assert.equal(byName.get('browser_extract').offset.minimum, 0);
   assert.equal(byName.get('browser_act').frameId.type, 'string');
-  assert.deepEqual(byName.get('browser_act').key.enum, ['Enter', 'Escape']);
+  for (const key of ['Enter', 'Escape', 'ArrowDown', 'Tab', 'Backspace', 'Ctrl+A', 'Ctrl+C', 'Ctrl+V', 'Ctrl+Z']) {
+    assert.ok(byName.get('browser_act').key.enum.includes(key), key);
+  }
   assert.ok(byName.get('browser_act').type.enum.includes('selectOption'));
   assert.equal(byName.get('browser_act').waitFor.anyOf[1].properties.targetField.type, 'string');
   assert.equal(byName.get('browser_find').exact.type, 'boolean');

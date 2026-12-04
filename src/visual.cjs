@@ -94,9 +94,9 @@ async function copyParkedRegion(contents, rect, viewport, deadline) {
 async function captureRegion({ engine, options = {} }) {
   const { ref, rect: requested, revision } = options;
   if (typeof revision !== 'string' || !revision || revision.length > 128 ||
-      (ref === undefined) === (requested === undefined) ||
+      (ref !== undefined && requested !== undefined) ||
       (ref !== undefined && (typeof ref !== 'string' || !ref || ref.length > 128))) {
-    throw captureError('capture_invalid', 'Provide the current revision and exactly one ref or rect');
+    throw captureError('capture_invalid', 'Provide the current revision and at most one ref or rect');
   }
   if (requested && ![requested.x, requested.y, requested.width, requested.height].every(Number.isFinite)) {
     throw captureError('capture_invalid', 'Crop coordinates must be finite numbers');
@@ -161,7 +161,8 @@ async function captureRegion({ engine, options = {} }) {
     const { width, height } = dimensions;
     const bytes = buffer.length;
     if (width <= maxWidth && height <= maxHeight && bytes <= maxBytes) {
-      return { type: 'image', mimeType: 'image/jpeg', data, width, height, bytes, revision, rect,
+      const captureId = engine.rememberVisualCapture?.({ revision, rect, width, height, verify });
+      return { type: 'image', mimeType: 'image/jpeg', data, width, height, bytes, revision, rect, ...(captureId && { captureId }),
         ...(ref ? { ref } : {}) };
     }
     const ratio = Math.min(maxWidth / width, maxHeight / height, Math.sqrt(maxBytes / bytes));

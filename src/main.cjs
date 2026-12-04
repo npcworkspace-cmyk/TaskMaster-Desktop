@@ -18,6 +18,7 @@ const { forwardSurfaceInput } = require('./surface-input.cjs');
 const { Handoff } = require('./handoff.cjs');
 const { addressUrl, navigationFailure, webUrl } = require('./navigation.cjs');
 const { openBrowserLibrary } = require('./browser-library.cjs');
+const { createExtensionCatalog } = require('./extension-catalog.cjs');
 const { removeManagedFile } = require('./managed-cleanup.cjs');
 const { NativeDialogs } = require('./native-dialogs.cjs');
 const { createActivityLog } = require('./activity-log.cjs');
@@ -41,6 +42,7 @@ const demoStats = { crawlerMediaRequests: 0 };
 let host, jobs, crawls, crawlBrowser, gateway, demo, demoBase, activeId, layout, previewTimer;
 let profiles, vault, tray;
 let library, cleaning, previewGeneration = 0, previewsPaused = false;
+let extensionCatalog;
 let activityLog;
 let stateWrite = Promise.resolve();
 let previewIndex = 0;
@@ -1102,6 +1104,8 @@ async function handleShellRequest(action, args) {
     case 'profileDelete': return changeProfile(args.id, () => deleteProfile(args.id));
     case 'cleanup': return cleanFiles(args.includeResults === true);
     case 'library': return library.state();
+    case 'libraryCatalog': return extensionCatalog.list();
+    case 'libraryInstallCatalog': return extensionCatalog.install(args.id);
     case 'chooseLibraryFile': {
       const result = await dialog.showOpenDialog(host, {
         title: args.folder ? '选择扩展文件夹' : '选择扩展包或书签文件',
@@ -1118,6 +1122,17 @@ async function handleShellRequest(action, args) {
         throw Error('请选择可用的 Profile。');
       }
       return library.apply({ ...args, targets: [...new Set(args.targets)] });
+    }
+    case 'libraryConfigure': {
+      if (args.profileId !== undefined && (!profiles.get(args.profileId) || profileChanges.has(args.profileId))) {
+        throw Error('请选择可用的 Profile。');
+      }
+      return library.configure(args, result => {
+        activityLog?.record({ source: 'desktop', action: 'librarySync', phase: 'finished',
+          status: result.failures.length ? 'partial' : 'completed', profileId: result.sourceProfileId,
+          detail: 'settings=' + result.updatedKeys + ' · profiles=' + result.synced.length + ' · failed=' + result.failures.length });
+        if (!quitting) emit('libraryConfigured', result);
+      });
     }
     case 'activeExtensions': return library.active(entryFor(args.id).profileId);
     case 'extensionPopup': return library.popup(args.extensionId, entryFor(args.id).profileId, profile => extensionWindow(profile, true));
@@ -1243,6 +1258,7 @@ async function start() {
   library = await openBrowserLibrary({ filename: dataPath('browser-library.json'), root: dataPath('extensions'),
     profileSession, isProfileOpen: id => [...windows.values()].some(entry => entry.profileId === id),
     createSettingsWindow: extensionWindow });
+  extensionCatalog = createExtensionCatalog(library);
   const saved = isSmoke ? undefined : await readJson(dataPath('windows.json'));
   const existing = (saved || []).filter(record => typeof record?.id === 'string' && /^[a-f\d-]{36}$/i.test(record.id));
   await profiles.ensureLegacy(existing);
@@ -1321,7 +1337,7 @@ app.on('before-quit', event => {
     entry.collectionGate.close();
     if (entry.feed) feedStops.push(entry.feed.stop());
   }
-  Promise.allSettled([jobs?.close(), crawls?.close(), gateway?.close(), stateWrite, ...feedStops]).finally(async () => {
+  Promise.allSettled([jobs?.close(), crawls?.close(), gateway?.close(), library?.flush(), stateWrite, ...feedStops]).finally(async () => {
     crawlBrowser?.close();
     demo?.close();
     for (const entry of windows.values()) {

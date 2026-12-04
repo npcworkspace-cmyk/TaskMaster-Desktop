@@ -3,7 +3,7 @@
 const { randomUUID } = require('node:crypto');
 
 const actionTypes = new Set(['click', 'fill', 'press', 'hover', 'selectOption', 'navigate', 'back', 'reload',
-  'scroll', 'setChecked', 'upload']);
+  'scroll', 'setChecked', 'upload', 'uploadChooser', 'clickAt', 'hoverAt', 'drag', 'dblclick', 'rightClick']);
 const inputTypes = new Set(['mouseReleased', 'keyDown', 'mouseWheel', 'text']);
 
 function identifier(value) {

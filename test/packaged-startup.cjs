@@ -61,7 +61,8 @@ async function verifyReleaseChecks(executable) {
     const result = JSON.parse(stdout.trim().split('\n').at(-1));
     assert.ok(result.nativeDialogs && result.visibleOffscreenClose?.previewReleased &&
       result.operationLog?.privateDataOmitted && result.operationLog?.persisted &&
-      result.closeOutcomes?.healthySiblingClosed && result.drafts?.retainedNewlines);
+      result.closeOutcomes?.healthySiblingClosed && result.drafts?.retainedNewlines &&
+      result.gestures?.staleCaptureRejected && result.gestures?.htmlDrag);
     console.log(JSON.stringify(result));
   } catch (error) {
     if (error.stderr) console.error(error.stderr);

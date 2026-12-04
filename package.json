@@ -1,6 +1,6 @@
 {
   "name": "taskmaster-desktop",
-  "version": "0.4.5",
+  "version": "0.4.6",
   "private": true,
   "description": "TaskMaster Desktop browser workspace for AI agents",
   "license": "MIT",
@@ -11,6 +11,7 @@
     "test:desktop": "electron . --smoke",
     "test:frames": "electron test/oopif-smoke.cjs",
     "test:semantic": "electron test/semantic-smoke.cjs",
+    "test:editors": "electron test/editor-smoke.cjs",
     "test:focused": "electron test/focused-smoke.cjs",
     "test:upload": "electron test/upload-smoke.cjs",
     "dist": "electron-builder --win nsis --x64",
@@ -39,6 +40,7 @@
       "test/desktop-smoke.cjs",
       "test/realtime-smoke.cjs",
       "test/first-pass-smoke.cjs",
+      "test/gesture-smoke.cjs",
       "package.json"
     ],
     "win": {

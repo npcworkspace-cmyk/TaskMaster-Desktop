@@ -34,13 +34,20 @@ async function run() {
     }
     if (request.url === '/frame') {
       response.end('<form action="/submit-frame" method="post" enctype="multipart/form-data">' +
-        '<input name="attachments" type="file" multiple aria-label="Cross-site attachments"><button>Send attachments</button></form>');
+        '<input name="attachments" type="file" multiple aria-label="Cross-site attachments"><button>Send attachments</button></form>' +
+        '<button type="button" aria-controls="remote-hidden" onclick="document.getElementById(\'remote-hidden\').click()">Remote chooser</button>' +
+        '<input id="remote-hidden" type="file" hidden multiple>');
       return;
     }
     response.end('<form action="/submit" method="post" enctype="multipart/form-data">' +
       '<input name="file" type="file" aria-label="Top file"><button>Send one file</button></form>' +
       '<input type="text" aria-label="Ordinary text"><input type="file" aria-label="Disabled upload" disabled>' +
       '<input type="file" aria-label="Replaceable upload"><input type="file" aria-label="Processing upload" onchange="this.disabled=true">' +
+      '<div role="presentation" tabindex="0" onclick="this.querySelector(\'input\').click()">' +
+      '<input type="file" id="dropzone" hidden multiple><p>Drop or choose attachments</p></div>' +
+      '<label for="linked-hidden">Pick linked file</label><input id="linked-hidden" type="file" hidden>' +
+      '<button type="button" aria-controls="linked-hidden" onclick="document.getElementById(\'decoy\').click()">Wrong chooser</button>' +
+      '<button type="button" aria-controls="linked-hidden">Missing chooser</button><input id="decoy" type="file" hidden>' +
       `<iframe title="Cross-site" src="http://localhost:${server.address().port}/frame"></iframe>`);
   });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
@@ -48,7 +55,7 @@ async function run() {
     offscreen: true, sandbox: true, contextIsolation: true, nodeIntegration: false, backgroundThrottling: false,
   } });
   const page = view.webContents;
-  const browser = new BrowserEngine({ view: { webContents: page, getVisible: () => false }, id: 'upload-test' });
+  const browser = new BrowserEngine({ view: { webContents: page, getVisible: () => browser.presented }, id: 'upload-test' });
   browser.presented = false;
   try {
     const url = 'http://127.0.0.1:' + server.address().port;
@@ -87,6 +94,31 @@ async function run() {
     assert.deepEqual(multi.upload.files, [{ name: 'input-one.txt', bytes: 20 }, { name: 'input-two.txt', bytes: 20 }]);
     assert.equal(submissions.length, 0, 'selection must not submit the form');
 
+    browser.presented = true;
+    const choose = async (name, files, frameId) => {
+      const snapshot = await browser.observe({ scope: 'all', frameId });
+      const control = snapshot.elements.find(item => item.name === name);
+      assert.ok(control?.fileChooser, JSON.stringify(snapshot));
+      return browser.act({ type: 'uploadChooser', ref: control.ref, revision: snapshot.revision, files, receiptOnly: true });
+    };
+    const paths = filenames.slice(0, 1);
+    const listeners = page.debugger.listenerCount('message');
+    const dropzone = await choose('Drop or choose attachments', filenames);
+    assert.equal(dropzone.verified, true, JSON.stringify(dropzone));
+    assert.deepEqual(dropzone.upload.files, multi.upload.files);
+    const wrong = await choose('Wrong chooser', paths);
+    assert.equal(wrong.code, 'file_chooser_mismatch', JSON.stringify(wrong));
+    assert.equal(await page.executeJavaScript('document.querySelector("#decoy").files.length'), 0);
+    assert.equal(await page.executeJavaScript('document.querySelector("#linked-hidden").files.length'), 0);
+    const missing = await choose('Missing chooser', paths);
+    assert.equal(missing.code, 'file_chooser_missing', JSON.stringify(missing));
+    const label = await choose('Pick linked file', paths);
+    assert.equal(label.verified, true, JSON.stringify(label));
+    const crossChooser = await choose('Remote chooser', filenames, remote.frameId);
+    assert.equal(crossChooser.verified, true, JSON.stringify(crossChooser));
+    assert.equal(page.debugger.listenerCount('message'), listeners);
+    assert.equal(submissions.length, 0);
+
     const remoteFrame = page.mainFrame.frames.find(frame => frame.url.endsWith('/frame'));
     for (const frame of [remoteFrame, page.mainFrame]) {
       const delivered = await frame.executeJavaScript(`(async () => {
@@ -100,6 +132,7 @@ async function run() {
     assert.match(submissions[0].body, /filename="input-one.txt"[\s\S]*controlled fixture 1[\s\S]*filename="input-two.txt"[\s\S]*controlled fixture 2/);
     assert.match(submissions[1].body, /filename="input-one.txt"[\s\S]*controlled fixture 1/);
     console.log(JSON.stringify({ topPage: true, oopif: true, multiFile: true, staleRef: true, rejectedOtherInputs: true,
+      ownedDropzone: true, nativeLabelChooser: true, crossFrameChooser: true, mismatchedChooserRejected: true, chooserTimeout: true,
       separatelySubmittedRealMultipart: true, chromium: process.versions.chrome }));
   } finally {
     view.destroy();
