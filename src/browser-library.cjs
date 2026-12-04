@@ -602,7 +602,7 @@ async function openBrowserLibrary({ filename, root, profileSession, isProfileOpe
     apply({ id, kind, targets, source }) {
       return serialize(async () => {
         if (kind === 'bookmarks') {
-          await store.update(data => { requireItem(data.collections, id).profiles = targets; });
+          requireItem(store.get().collections, id);
           return { applied: targets, failures: [] };
         }
         const item = requireItem(store.get().extensions, id);
@@ -661,11 +661,6 @@ async function openBrowserLibrary({ filename, root, profileSession, isProfileOpe
             throw error;
           } finally { unloadIfIdle(item, target); }
         }
-        await store.update(data => {
-          data.personal.push(...data.personal.filter(item => item.profileId === source)
-            .map(item => ({ ...item, id: randomUUID(), profileId: target })));
-          for (const item of data.collections) if (item.profiles.includes(source)) item.profiles.push(target);
-        });
       });
     },
     active(profileId) {
@@ -685,8 +680,7 @@ async function openBrowserLibrary({ filename, root, profileSession, isProfileOpe
       return serialize(async () => {
         this.deactivate(profileId);
         await store.update(data => {
-          data.personal = data.personal.filter(item => item.profileId !== profileId);
-          for (const item of [...data.extensions, ...data.collections]) item.profiles = item.profiles.filter(id => id !== profileId);
+          for (const item of data.extensions) item.profiles = item.profiles.filter(id => id !== profileId);
         });
       });
     },
@@ -760,27 +754,48 @@ async function openBrowserLibrary({ filename, root, profileSession, isProfileOpe
         return syncSettings(configuration);
       });
     },
-    bookmarks(profileId) {
+    bookmarks() {
       const { personal, collections } = store.get();
-      const result = new Map(personal.filter(item => item.profileId === profileId).map(({ id, title, url }) =>
-        [url, { id, title, url, personal: true }]));
-      for (const item of collections) if (item.profiles.includes(profileId)) {
+      const result = new Map();
+      for (const { id, title, url } of personal) if (!result.has(url)) result.set(url, { id, title, url, personal: true });
+      for (const item of collections) {
         for (const link of item.links) if (!result.has(link.url)) result.set(link.url, link);
       }
       return [...result.values()];
     },
-    addBookmark(profileId, title, url) {
+    importBookmarks(name, links) {
+      if (typeof name !== 'string' || !name.trim() || !Array.isArray(links)) throw Error('书签导入记录无效。');
+      return serialize(async () => {
+        const { personal, collections } = store.get();
+        const seen = new Set(personal.map(item => item.url));
+        for (const collection of collections) for (const item of collection.links) seen.add(item.url);
+        const imported = [];
+        for (const item of links) {
+          if (imported.length >= BOOKMARK_LIMIT) break;
+          const link = bookmark(item?.title || item?.name, item?.url);
+          if (!link || seen.has(link.url)) continue;
+          seen.add(link.url);
+          imported.push(link);
+        }
+        if (imported.length) {
+          await store.update(data => data.collections.push({ id: randomUUID(), name: name.trim().slice(0, 250), links: imported, profiles: [] }));
+        }
+        return { count: imported.length };
+      });
+    },
+    addBookmark(title, url) {
       const link = bookmark(title, url);
       if (!link) throw Error('此页面无法加入书签。');
       return store.update(data => {
-        if (!data.personal.some(item => item.profileId === profileId && item.url === link.url)) {
-          data.personal.push({ ...link, id: randomUUID(), profileId });
+        if (!data.personal.some(item => item.url === link.url)) {
+          data.personal.push({ ...link, id: randomUUID() });
         }
       });
     },
-    removeBookmark(profileId, id) {
+    removeBookmark(id) {
       return store.update(data => {
-        data.personal = data.personal.filter(item => item.id !== id || item.profileId !== profileId);
+        const url = data.personal.find(item => item.id === id)?.url;
+        if (url) data.personal = data.personal.filter(item => item.url !== url);
       });
     },
   };

@@ -57,21 +57,30 @@ async function verifyReleaseChecks(executable) {
     TASKMASTER_ENDPOINT_FILE: join(directory, 'endpoint.json'), TASKMASTER_SMOKE_RELEASE_CHECKS: '1' };
   delete env.ELECTRON_RUN_AS_NODE;
   try {
-    const { stdout } = await run(executable, ['--smoke'], { env, windowsHide: true, timeout: 60000 });
+    const { stdout } = await run(executable, ['--smoke'], { env, windowsHide: true, timeout: 90000 });
     const result = JSON.parse(stdout.trim().split('\n').at(-1));
     assert.ok(result.nativeDialogs && result.visibleOffscreenClose?.previewReleased &&
       result.operationLog?.privateDataOmitted && result.operationLog?.persisted &&
       result.closeOutcomes?.healthySiblingClosed && result.drafts?.retainedNewlines &&
       result.gestures?.staleCaptureRejected && result.gestures?.htmlDrag && result.gestures?.responsiveViewport &&
-      result.gestures?.offscreenLongImage && result.gestures?.privatePageErrors && result.focusInput?.frameText && result.actionPopups &&
+      result.gestures?.offscreenLongImage && result.gestures?.privatePageErrors && result.gestures?.reloadPageErrors &&
+      result.focusInput?.frameText && result.actionPopups &&
       result.library?.centralConfiguration && result.library?.missingStorageTolerated &&
       result.onePassword?.sessionReused && result.onePassword?.privateReadsBlocked && result.onePassword?.profileReopened &&
+      result.verificationObservation?.blockedInput && result.verificationObservation?.resumedWithoutButton &&
+      result.verificationObservation?.expiredWaitEnds && result.verificationObservation?.explicitChatConfirmation &&
       result.settingsNavigation?.dedicatedSettings && result.settingsNavigation?.explicitModeSave &&
       result.settingsNavigation?.explicitProfileTargets && result.settingsNavigation?.profileUninstall &&
       result.settingsNavigation?.globalUninstall && result.concurrency?.parallel?.opened === 6 &&
-      result.concurrency?.temporaryScopeIsolated && result.concurrency?.temporarySlotScrubbed &&
+      result.concurrency?.persistentProfileOwnership && result.concurrency?.temporaryScopeIsolated && result.concurrency?.temporarySlotScrubbed &&
       result.concurrency?.releasedOnDisconnect && result.concurrency?.stoppedAdmittedAndQueued && result.formBatch?.threeVerifiedSteps &&
-      result.formBatch?.competingAgentBlocked && result.formBatch?.ambiguousStops && result.formBatch?.navigationStops);
+      result.formBatch?.competingAgentBlocked && result.formBatch?.ambiguousStops && result.formBatch?.navigationStops &&
+      result.extensionDebugger?.trustedClickAndEvent && result.extensionDebugger?.profileScoped &&
+      result.extensionDebugger?.verificationPaused && result.sharedBrowserData?.privateAndTemporaryExcluded &&
+      result.browserChrome?.allTitlesListed === 8 && result.browserChrome?.gmailUsesCurrentProfile && result.browserChrome?.chromeShortcuts &&
+      result.browserImport?.folderFlow && result.browserImport?.sharedBookmarks && result.browserImport?.sharedHistory &&
+      result.browserImport?.credentialsExcluded && result.profileProxy?.twoTabsOneExtraction &&
+      result.profileProxy?.authenticatedProxy && result.profileProxy?.refreshedOnRestart && result.profileProxy?.noDirectFallback);
     console.log(JSON.stringify(result));
   } catch (error) {
     if (error.stderr) console.error(error.stderr);

@@ -8,6 +8,8 @@ const { makeClient } = require('../tools/taskmaster.cjs');
 
 const fixture = `<!doctype html><meta charset="utf-8"><title>Input gestures</title>
 <style>
+  html { overflow-y: scroll; }
+  html::-webkit-scrollbar { width: 15px; }
   body { margin: 18px; font: 16px sans-serif; min-height: 1800px }
   .hover { width: 170px; height: 52px; background: #d8e3ff; }
   .hover a { visibility: hidden; }
@@ -49,14 +51,18 @@ const fixture = `<!doctype html><meta charset="utf-8"><title>Input gestures</tit
 </script>`;
 
 async function checkGestures({ gateway, windows }) {
+  let pageLoads = 0;
   const server = createServer((request, response) => {
     if (request.url.startsWith('/error-fixture-private')) {
       response.writeHead(429, { 'x-fixture': 'private-header' });
       response.end('private-body');
       return;
     }
-    response.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
-    response.end(fixture);
+    if (request.url === '/reload-missing-image') return response.writeHead(404).end();
+    if (request.url !== '/') return response.writeHead(204).end();
+    const reloaded = ++pageLoads > 1;
+    response.writeHead(reloaded ? 500 : 200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' });
+    response.end(fixture + (reloaded ? `<img src="/reload-missing-image"><script>console.error('RangeError: private-reload');</script>` : ''));
   });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   const identity = { id: 'mcp-' + randomUUID(), name: 'Gesture test' };
@@ -82,6 +88,22 @@ async function checkGestures({ gateway, windows }) {
     assert.ok(errors.rows.some(row => row.kind === 'console' && row.category === 'TypeError'), JSON.stringify(errors));
     assert.doesNotMatch(JSON.stringify(errors), /private|fixture/i);
     assert.deepEqual((await client.send('pageErrors', { id, mode: 'read', after: errors.next })).rows, []);
+    const reload = client.send('act', { id, type: 'reload', receiptOnly: true });
+    await reload;
+    let afterReload;
+    for (let attempt = 0; attempt < 40; attempt++) {
+      afterReload = await client.send('pageErrors', { id, mode: 'read', after: stream.next, limit: 20 });
+      if (!afterReload.active || (afterReload.rows.some(row => row.status === 404) &&
+          afterReload.rows.some(row => row.category === 'RangeError'))) break;
+      await new Promise(resolve => setTimeout(resolve, 20));
+    }
+    assert.equal(afterReload.active, true, JSON.stringify(afterReload));
+    assert.ok(afterReload.rows.some(row => row.kind === 'http' && row.status === 500 && row.resourceType === 'mainFrame'), JSON.stringify(afterReload));
+    assert.ok(afterReload.rows.some(row => row.kind === 'http' && row.status === 404 && row.resourceType === 'image'), JSON.stringify(afterReload));
+    assert.ok(afterReload.rows.some(row => row.kind === 'console' && row.category === 'RangeError'), JSON.stringify(afterReload));
+    assert.ok(afterReload.rows.every(row => row.seq > errors.next && row.status !== 429 && row.category !== 'TypeError'));
+    assert.equal(afterReload.dropped, 0);
+    assert.doesNotMatch(JSON.stringify(afterReload), /private-reload|reload-missing-image/);
     const stopped = await client.send('pageErrors', { id, mode: 'stop' });
     assert.deepEqual([stopped.active, stopped.rows], [false, []]);
     const act = args => client.send('act', { id, ...args, receiptOnly: true });
@@ -107,12 +129,22 @@ async function checkGestures({ gateway, windows }) {
       assert.equal(result.verified, true, JSON.stringify(result));
     };
     const beforeSize = await capture();
-    const native = await page.executeJavaScript('[innerWidth, navigator.userAgent]');
-    assert.ok(native[0] > 450);
-    const narrow = await client.send('setViewport', { id, width: 390, height: 700 });
-    assert.equal(narrow.ok, true);
-    assert.equal(narrow.viewport.overridden, true);
-    assert.deepEqual(await page.executeJavaScript('[innerWidth, navigator.userAgent]'), [390, native[1]]);
+    const layout = () => page.executeJavaScript(`({
+      size: { width: innerWidth, height: innerHeight },
+      content: { width: document.documentElement.clientWidth, height: document.documentElement.clientHeight },
+      userAgent: navigator.userAgent
+    })`);
+    const native = await layout();
+    assert.ok(native.size.width > 450);
+    const service = await client.send('service');
+    assert.equal(service.userAgent, native.userAgent);
+    assert.equal(service.chromium, process.versions.chrome);
+    assert.equal(service.electron, process.versions.electron);
+    const requested = { width: 390, height: 844 };
+    const narrow = await client.send('setViewport', { id, ...requested });
+    const content = { width: 375, height: 844 };
+    assert.deepEqual(narrow, { ok: true, requested, viewport: { ...content, overridden: true } });
+    assert.deepEqual(await layout(), { size: requested, content, userAgent: native.userAgent });
     const narrowScene = await client.send('observe', { id });
     assert.ok(narrowScene.elements.some(element => element.name === 'Narrow layout control'), JSON.stringify(narrowScene));
     assert.notEqual(narrowScene.revision, beforeSize.revision);
@@ -129,8 +161,8 @@ async function checkGestures({ gateway, windows }) {
     const pixel = decoded.crop({ x: markerX, y: markerY, width: 1, height: 1 }).toBitmap();
     assert.ok(pixel[2] > 185 && pixel[1] < 100 && pixel[0] < 100, JSON.stringify([...pixel]));
     const reset = await client.send('setViewport', { id, reset: true });
-    assert.equal(reset.viewport.overridden, false);
-    assert.deepEqual(await page.executeJavaScript('[innerWidth, navigator.userAgent]'), native);
+    assert.deepEqual(reset, { ok: true, viewport: { ...native.content, overridden: false } });
+    assert.deepEqual(await layout(), native);
     await inputAt('hoverAt', 'hover', { selector: '#reveal' });
     await inputAt('clickAt', 'canvas', { text: 'Canvas input dispatched' });
     const refAction = async (type, query, options = {}) => {
@@ -174,7 +206,7 @@ async function checkGestures({ gateway, windows }) {
       value: { type: 'attribute', attribute: 'value' } } });
     assert.deepEqual(extracted.rows, [{ type: 'file', accept: '.txt', value: null }]);
     return { hoverReveal: true, canvasClick: true, doubleClick: true, contextMenu: true, pointerDrag: true,
-      htmlDrag: true, keyboard: true, responsiveViewport: true, offscreenLongImage: true, privatePageErrors: true,
+      htmlDrag: true, keyboard: true, responsiveViewport: true, offscreenLongImage: true, privatePageErrors: true, reloadPageErrors: true,
       newOverlayRejected: true, staleCaptureRejected: true, rootFileAttributes: true };
   } finally {
     await client.send('finishTask', { taskId }).catch(() => {});

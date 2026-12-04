@@ -63,6 +63,33 @@ async function fixture(t) {
   return { filename, root, source, windows, profileSession, openProfiles, createWindow, reopen, library: await reopen() };
 }
 
+test('legacy and newly imported bookmarks are shared, deduplicated and independent of Profile deletion', async t => {
+  const { filename, root, reopen } = await fixture(t);
+  const firstProfile = randomUUID(), secondProfile = randomUUID(), oldBookmarkId = randomUUID();
+  await writeFile(filename, JSON.stringify({ extensions: [], personal: [
+    { id: oldBookmarkId, title: 'Legacy personal', url: 'https://example.test/legacy', profileId: firstProfile },
+    { id: randomUUID(), title: 'Legacy copy', url: 'https://example.test/legacy', profileId: secondProfile },
+  ], collections: [{ id: randomUUID(), profiles: [secondProfile], links: [{ title: 'Legacy import', url: 'https://example.test/imported' }] }] }));
+  const shared = await reopen();
+  assert.deepEqual(shared.bookmarks().map(item => item.title), ['Legacy personal', 'Legacy import']);
+  const file = path.join(root, 'fixture-bookmarks.json');
+  await writeFile(file, JSON.stringify({ roots: [
+    { name: 'Duplicate import', url: 'https://example.test/imported' },
+    { name: 'New collection', url: 'https://example.test/new-collection' },
+  ] }));
+  await shared.import(file);
+  await shared.addBookmark('Shared shortcut', 'https://example.test/pin');
+  await shared.removeProfile(firstProfile);
+  assert.deepEqual(shared.bookmarks().map(item => item.title), ['Legacy personal', 'Shared shortcut', 'Legacy import', 'New collection']);
+  await shared.removeBookmark(oldBookmarkId);
+  assert.deepEqual(await shared.importBookmarks('Imported browser', [
+    { title: 'Existing personal entry', url: 'https://example.test/pin' },
+    { title: 'Browser entry', url: 'https://example.test/browser' },
+    { title: 'Duplicate browser entry', url: 'https://example.test/browser' },
+  ]), { count: 1 });
+  assert.deepEqual((await reopen()).bookmarks().map(item => item.title), ['Shared shortcut', 'Legacy import', 'New collection', 'Browser entry']);
+});
+
 test('detach closes windows only for the selected Profile and uninstall clears the whole extension', async t => {
   const { library, root, source, profileSession, openProfiles, createWindow, windows, reopen } = await fixture(t);
   const { id, kind } = await library.import(source);

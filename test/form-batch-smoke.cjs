@@ -39,7 +39,7 @@ async function checkFormBatch({ gateway, windows }) {
       "[document.getElementById('account').value, document.getElementById('city').value, document.getElementById('approved').checked]"),
     ['fixture account', 'b', true]);
     await assert.rejects(second.send('batch', { id: tab.id, steps: [fill('Account', 'other'), approve(false)] }),
-      error => error.code === 'busy_by_agent');
+      error => error.code === 'profile_busy');
     const stopped = await first.send('batch', { id: tab.id, taskId, steps: [
       fill('Account', 'updated'), fill('Duplicate', 'ambiguous'), approve(false),
     ] });

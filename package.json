@@ -1,6 +1,6 @@
 {
   "name": "taskmaster-desktop",
-  "version": "0.4.11",
+  "version": "0.4.12",
   "private": true,
   "description": "TaskMaster Desktop browser workspace for AI agents",
   "license": "MIT",
@@ -45,6 +45,10 @@
       "test/settings-navigation-smoke.cjs",
       "test/concurrency-smoke.cjs",
       "test/form-batch-smoke.cjs",
+      "test/extension-debugger-smoke.cjs",
+      "test/browser-chrome-smoke.cjs",
+      "test/browser-import-smoke.cjs",
+      "test/profile-proxy-smoke.cjs",
       "package.json"
     ],
     "win": {

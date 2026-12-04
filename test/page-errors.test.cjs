@@ -81,6 +81,31 @@ test('page errors multiplex tabs within a session and clear on top-level navigat
   } finally { a.stop(); b.stop(); }
 });
 
+test('reloading the same document keeps the stream active and resets its cursor', () => {
+  const page = contents(7);
+  const tap = new PageErrorTap(page);
+  try {
+    tap.start();
+    const emit = page.session.webRequest.completed;
+    emit({ ...request, webContentsId: page.id });
+    assert.equal(tap.read().next, 1);
+    page.emit('did-start-navigation', { url: page.url, isMainFrame: true, isSameDocument: false });
+    emit({ ...request, webContentsId: page.id }); // Work still finishing in the outgoing document.
+    assert.deepEqual(tap.read(0), { active: true, rows: [], next: 1, dropped: 0 });
+    page.emit('did-navigate', {}, page.url, 500);
+    emit({ ...request, webContentsId: page.id, statusCode: 404 });
+    const receipt = tap.read(0);
+    assert.deepEqual(receipt.rows.map(({ seq, status, resourceType }) => ({ seq, status, resourceType })), [
+      { seq: 2, status: 500, resourceType: 'mainFrame' }, { seq: 3, status: 404, resourceType: 'xhr' },
+    ]);
+    assert.equal(receipt.dropped, 0);
+    page.emit('did-start-navigation', { url: page.url, isMainFrame: true, isSameDocument: false });
+    page.emit('will-redirect', { url: 'https://elsewhere.example/', isMainFrame: true });
+    emit({ ...request, webContentsId: page.id });
+    assert.deepEqual(tap.read(0), { active: false, rows: [], next: 3, dropped: 0 });
+  } finally { tap.stop(); }
+});
+
 test('page error cursors account for a bounded buffer and expiry', async () => {
   const page = contents(1);
   const tap = new PageErrorTap(page, { ttlMs: 200 });

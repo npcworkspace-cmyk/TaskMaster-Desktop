@@ -51,8 +51,33 @@ class PageErrorTap {
     this.contents = contents;
     this.ttlMs = ttlMs;
     this.sequence = 0;
-    this.onNavigate = (details, _url, _isInPlace, mainFrame) => {
-      if ((details?.isMainFrame ?? mainFrame) !== false) this.stop();
+    this.onNavigate = (details, url, isInPlace, mainFrame) => {
+      if ((details?.isMainFrame ?? mainFrame) === false) return;
+      const state = this.current;
+      if (!state || (details?.isSameDocument ?? isInPlace) || !this.sameDocument(state, details?.url ?? url)) {
+        return this.stop();
+      }
+      state.rows.length = 0;
+      state.first = state.cursor = this.sequence;
+      state.refreshing = true;
+    };
+    this.onRedirect = (details, url, _isInPlace, mainFrame) => {
+      if ((details?.isMainFrame ?? mainFrame) !== false && this.current &&
+          !this.sameDocument(this.current, details?.url ?? url)) this.stop();
+    };
+    this.onCommit = (_event, url, status) => {
+      const state = this.current;
+      if (!state) return;
+      if (!this.sameDocument(state, url)) return this.stop();
+      if (!state.refreshing) return;
+      state.refreshing = false;
+      if (Number.isSafeInteger(status) && status >= 400 && status <= 599) {
+        this.push(state, { kind: 'http', status, resourceType: 'mainFrame', routeId: opaqueRoute(state, webUrl(url).pathname) });
+      }
+    };
+    this.onLoadStopped = () => {
+      const state = this.current;
+      if (state?.refreshing && !this.contents.isLoadingMainFrame?.()) state.refreshing = false;
     };
     this.onNavigateInPage = (_event, _url, mainFrame) => {
       if (mainFrame !== false) this.stop();
@@ -74,6 +99,11 @@ class PageErrorTap {
     return { active: Boolean(this.current), rows: [], next: this.sequence, dropped: 0 };
   }
 
+  sameDocument(state, url) {
+    const page = webUrl(url);
+    return page?.origin === state.origin && opaqueRoute(state, page.href) === state.document;
+  }
+
   start() {
     this.stop();
     if (this.contents.isDestroyed?.()) throw Error('The tab is closed.');
@@ -87,6 +117,9 @@ class PageErrorTap {
     this.current = state;
     this.contents.on('console-message', this.onConsole);
     this.contents.on('did-start-navigation', this.onNavigate);
+    this.contents.on('will-redirect', this.onRedirect);
+    this.contents.on('did-navigate', this.onCommit);
+    this.contents.on('did-stop-loading', this.onLoadStopped);
     this.contents.on('did-navigate-in-page', this.onNavigateInPage);
     this.contents.on('render-process-gone', this.onGone);
     this.contents.on('destroyed', this.onGone);
@@ -103,6 +136,9 @@ class PageErrorTap {
     state.rows.length = 0;
     this.contents.off('console-message', this.onConsole);
     this.contents.off('did-start-navigation', this.onNavigate);
+    this.contents.off('will-redirect', this.onRedirect);
+    this.contents.off('did-navigate', this.onCommit);
+    this.contents.off('did-stop-loading', this.onLoadStopped);
     this.contents.off('did-navigate-in-page', this.onNavigateInPage);
     this.contents.off('render-process-gone', this.onGone);
     this.contents.off('destroyed', this.onGone);
@@ -116,7 +152,7 @@ class PageErrorTap {
   }
 
   onNetwork(state, details) {
-    if (this.current !== state || !Number.isSafeInteger(details.statusCode) ||
+    if (this.current !== state || state.refreshing || !Number.isSafeInteger(details.statusCode) ||
         details.statusCode < 300 || details.statusCode > 599 || !resourceTypes.has(details.resourceType)) return;
     const url = webUrl(details.url);
     if (url?.origin !== state.origin || details.initiatorOrigin !== state.origin) return;
@@ -126,7 +162,7 @@ class PageErrorTap {
 
   onConsole(details) {
     const state = this.current;
-    if (!state || details?.level !== 'error') return;
+    if (!state || state.refreshing || details?.level !== 'error') return;
     let origin;
     try { origin = webUrl(details.frame?.url)?.origin; }
     catch { return; } // Electron may dispose a frame before its console event is handled.
@@ -143,7 +179,7 @@ class PageErrorTap {
     if ((after !== undefined && (!Number.isSafeInteger(after) || after < 0)) ||
         !Number.isSafeInteger(limit) || limit < 1 || limit > MAX_READ) throw Error('Invalid page error cursor or row limit.');
     const state = this.current;
-    if (!state || this.contents.isDestroyed?.() || opaqueRoute(state, this.contents.getURL()) !== state.document) return this.stop();
+    if (!state || this.contents.isDestroyed?.() || !this.sameDocument(state, this.contents.getURL())) return this.stop();
     const previous = Math.max(state.first, Math.min(after, this.sequence));
     const rows = state.rows.filter(row => row.seq > previous).slice(0, limit);
     const next = rows.at(-1)?.seq ?? previous;

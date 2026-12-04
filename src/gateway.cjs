@@ -12,6 +12,7 @@ const { currentFocusActions, validFocusInput } = require('./focus-input.cjs');
 const { MAX_FORM_STEPS, validFormBatch } = require('./form-batch.cjs');
 const { MAX_READ: MAX_PAGE_ERRORS_READ } = require('./page-errors.cjs');
 const { MAX_IMAGE_SIDE, validViewportOptions } = require('./visual.cjs');
+const { validVerificationWatch } = require('./verification-watch.cjs');
 
 const HOST = '127.0.0.1';
 const ROUTE = '/command';
@@ -23,7 +24,7 @@ const PROFILE_VALUE_LIMIT = 80;
 const COLLECTION_REASON_LIMIT = 400;
 const AGENT_NAME_LIMIT = 64;
 const ACTIONS = new Set(['list', 'profiles', 'open', 'close', 'finishTask', 'disconnectTaskSession', 'service', 'requestCollection', 'waitCollection',
-  'observe', 'find', 'wait', 'capture', 'setViewport', 'extract', 'feed', 'pageErrors', 'act', 'batch', 'status', 'requestVerification', 'waitHandoff',
+  'observe', 'find', 'wait', 'capture', 'setViewport', 'extract', 'feed', 'pageErrors', 'act', 'batch', 'status', 'requestVerification', 'waitHandoff', 'resumeVerification',
   'crawl', 'crawlRows', 'jobs', 'waitJob', 'jobResult', 'submitJob', 'resumeJob', 'stopJob', 'scriptVersions', 'rerunScript', 'diagnostic']);
 
 function defaultEndpointFile(env = process.env) {
@@ -142,6 +143,15 @@ function validateServiceAction(action, args) {
   if (action === 'requestCollection' && (Object.keys(args).some(key => !['id', 'reason'].includes(key)) ||
       !nonemptyText(args.id) || args.id.length > 128 || !nonemptyText(args.reason) || args.reason.length > COLLECTION_REASON_LIMIT)) {
     return 'requestCollection expects a window ID and a reason of up to 400 characters';
+  }
+  if (action === 'requestVerification' && (Object.keys(args).some(key => !['id', 'reason', 'jobId', 'watch'].includes(key)) ||
+      !nonemptyText(args.id) || args.id.length > 128 || !nonemptyText(args.reason) || args.reason.length > 400 ||
+      !optionalText(args.jobId, 128) || !validVerificationWatch(args.watch))) {
+    return 'Provide the tab ID and verification reason, and optionally both the challenge and ready selectors.';
+  }
+  if (action === 'resumeVerification' && (Object.keys(args).some(key => !['id', 'userConfirmed'].includes(key)) ||
+      !nonemptyText(args.id) || args.id.length > 128 || args.userConfirmed !== true)) {
+    return 'Provide the tab ID and userConfirmed:true only after the user confirms they completed this verification.';
   }
   if (action === 'act' && ['upload', 'uploadChooser'].includes(args.type)) {
     const { id, ref, revision, frameId, files, scope, operationId } = args;
@@ -326,7 +336,7 @@ async function startGateway({ dispatch, endpointFile = defaultEndpointFile(), on
       } catch (error) {
         notify('failed');
         reply(response, 409, { error: error.message, ...(typeof error.code === 'string' && { code: error.code }),
-          ...(error.diagnostic && { diagnostic: error.diagnostic }) });
+          ...(error.diagnostic && { diagnostic: error.diagnostic }), ...(error.profileConflict && { profileConflict: error.profileConflict }) });
       }
     });
   });

@@ -18,6 +18,7 @@ const { MAX_UPLOAD_FILES, MAX_UPLOAD_PATH, validUploadPaths } = require('../src/
 const { alternatePointerTypes, coordinateTypes, pressKeys } = require('../src/realtime-input.cjs');
 const { currentFocusActions, MAX_FOCUS_TEXT } = require('../src/focus-input.cjs');
 const { FORM_TARGET_ROLES, MAX_FORM_STEPS, MAX_FORM_TEXT, MAX_FORM_OPTION, validFormBatch } = require('../src/form-batch.cjs');
+const { PROFILE_LEASE_ACTIONS } = require('../src/agent-profile-leases.cjs');
 const { mcpGuides } = require('./mcp-guides.cjs');
 const { version } = require('../package.json');
 
@@ -139,8 +140,8 @@ const tools = [
   tool('browser_list', 'list', 'List windows as an array, 20 by default. To see more, increase offset by the number returned and stop after a short page. mode is realtime or collection. batchEnabled aliases collectionEnabled.', {
     profile: { ...string, description: 'Filter by Profile ID or name' }, offset: integer(0, 10000), limit: { ...integer(1, 100), default: 20 },
   }, [], true),
-  tool('browser_profiles', 'profiles', 'List Profiles, the default Profile and each Profile mode (realtime or collection).', {}, [], true),
-  tool('browser_open', 'open', 'Open a temporary tab owned by this MCP connection. Use a unique taskId for each user task, including in concurrent chats. Choose an existing Profile or name a new one.', {
+  tool('browser_profiles', 'profiles', 'List Profiles, the default Profile, each mode (realtime or collection) and occupancy with the Agent name. Check ownedByCaller before reusing an occupied Profile.', {}, [], true),
+  tool('browser_open', 'open', 'Open a tab owned by this MCP connection. Use a unique taskId for each task. A persistent Profile is reserved for one Agent until its tasks finish. A profile_busy error names its Agent and suggests idle alternatives. Check that the user authorized the alternative login before switching.', {
     url: string,
     profile: { type: 'string', minLength: 1, maxLength: PROFILE_VALUE_LIMIT, description: 'Existing profile name or ID' },
     newProfile: { type: 'string', minLength: 1, maxLength: PROFILE_VALUE_LIMIT, description: 'Name of a new persistent Profile.' },
@@ -149,9 +150,9 @@ const tools = [
   }),
   tool('browser_close', 'close', 'Close one finished tab by ID. Active jobs, resumable checkpoints, verification, downloads and pages that ask to keep unsaved changes are protected.', { id }, ['id']),
   tool('browser_finish_task', 'finishTask',
-    'Finish this task and close its temporary tabs opened by this MCP connection before replying. Pass the same taskId used on open. Omitting taskId closes only ungrouped tabs owned by this connection. Check skipped for protected tabs and for beforeunload, close_busy, or close_timeout.',
+    'Finish this task, release its Profile reservation and close its tabs before replying. Pass the same taskId used on open. Omitting taskId closes only ungrouped tabs owned by this connection. Check skipped for protected tabs and for beforeunload, close_busy, or close_timeout.',
     { taskId }),
-  tool('browser_service', 'service', 'Read whether the local service is ready and its window is visible.', {}, [], true),
+  tool('browser_service', 'service', 'Read local service availability, desktop visibility, the bundled Chromium and Electron versions, and the default browser User-Agent for compatibility troubleshooting.', {}, [], true),
   tool('browser_request_collection', 'requestCollection', 'Ask the user to switch this Profile to 批量采集. Returns after for browser_wait_collection and collectionEnabled if already enabled.', {
     id, reason: { type: 'string', minLength: 1, maxLength: COLLECTION_REASON_LIMIT },
   }, ['id', 'reason']),
@@ -179,7 +180,7 @@ const tools = [
     maxBytes: integer(4096, MAX_IMAGE_BYTES),
     frameId: { ...frameId, description: 'Top frame ID only. Use a top-page rect for cross-process frames.' },
   }, ['id', 'revision'], true),
-  tool('browser_set_viewport', 'setViewport', 'Set the current tab’s responsive layout with both width and height in CSS pixels, or reset it to the native window size. Obtain a fresh snapshot and capture after changing size.', {
+  tool('browser_set_viewport', 'setViewport', 'Set the current tab’s responsive layout with both dimensions in CSS pixels, or reset it to native size. requested echoes the override and is omitted on reset. viewport reports the usable layout area after scrollbars. Obtain a fresh snapshot and capture after changing size.', {
     id, width: integer(MIN_VIEWPORT_SIDE, MAX_VIEWPORT_WIDTH), height: integer(MIN_VIEWPORT_SIDE, MAX_VIEWPORT_HEIGHT),
     reset: { type: 'boolean', const: true, description: 'Restore the native window size. Omit width and height.' },
   }, ['id']),
@@ -187,7 +188,7 @@ const tools = [
     id: { ...string, description: 'Opaque ID from a failed action or background job.' },
     image: { type: 'boolean', description: 'Include the local JPEG if one was retained.' },
   }, ['id'], true),
-  tool('browser_page_errors', 'pageErrors', 'On demand, observe same-origin console errors and HTTP 3xx–5xx subresource statuses for up to two minutes. Returns active, rows, next and dropped. Rows contain only status/method/resourceType or console category/line, with opaque route/source IDs when available. Pass next as after. Stop or navigate to discard the buffer.', {
+  tool('browser_page_errors', 'pageErrors', 'On demand, observe same-origin console errors and HTTP 3xx–5xx subresource statuses for up to two minutes. Reloading the same URL clears old rows, keeps the stream active, and captures the new load, including 4xx/5xx document responses. Navigating away ends the stream. Returns active, rows, next and dropped. Rows contain only status/method/resourceType or console category/line, with opaque route/source IDs when available. Pass next as after.', {
     id, mode: { enum: ['start', 'read', 'stop'] },
     after: { ...integer(0, Number.MAX_SAFE_INTEGER), description: 'Read only. Pass next from the latest response to continue without repeats.' },
     limit: { ...integer(1, MAX_PAGE_ERRORS_READ), description: 'Read only. Maximum rows, defaults to 8.' },
@@ -240,12 +241,19 @@ const tools = [
     },
   }, ['id', 'steps']),
   tool('browser_status', 'status', 'Check a window, its Profile collection mode, and its jobs.', { id }, ['id'], true),
-  tool('browser_request_verification', 'requestVerification', 'Pause for human verification. Optionally attach an interruptible job ID so the app can resume its checkpoint on handback. Returns an after cursor.', {
+  tool('browser_request_verification', 'requestVerification', 'Pause all automated input for human verification. The app observes the original page read-only for up to 30 minutes and hands back automatically after verified recovery. Supply both selectors if you know them. Returns an after cursor.', {
     id, reason: { type: 'string', maxLength: 400 }, jobId: string,
+    watch: { type: 'object', additionalProperties: false, required: ['challengeSelector', 'readySelector'], properties: {
+      challengeSelector: { type: 'string', minLength: 1, maxLength: 300, description: 'CSS selector for an observed verification element in the main document.' },
+      readySelector: { type: 'string', minLength: 1, maxLength: 300, description: 'CSS selector for normal content that is visible only once verification is complete.' },
+    } },
   }, ['id', 'reason']),
-  tool('browser_wait_handoff', 'waitHandoff', 'Wait for the user to hand back control. Reuse after on a timeout. When ready, observe again. If resumedJobId is present the app already resumed that job.', {
+  tool('browser_wait_handoff', 'waitHandoff', 'Wait for automatic or manual handback. Retry short wait timeouts with the cursor. On expired:true stop polling and wait for explicit user confirmation in chat. When ready observe again. resumedJobId means the job already resumed.', {
     id, after: integer(0, Number.MAX_SAFE_INTEGER), timeoutMs: integer(50, 30000),
   }, ['id'], true),
+  tool('browser_resume_verification', 'resumeVerification', 'Hand back the same paused tab only after the user explicitly tells you in this conversation that they completed human verification. After the observation expires, this action resumes without a Desktop click. Returns the handback receipt.', {
+    id, userConfirmed: { type: 'boolean', const: true },
+  }, ['id', 'userConfirmed']),
   tool('browser_crawl', 'crawl', 'Start a bounded public-page crawl in a Profile in 批量采集. Default HTTP extracts page text and links or returns the JSON/text body. Use browser render for JavaScript. Neither renderer inherits Profile login. Use extract/feed on a signed-in tab.', {
     id, project: crawlProject,
   }, ['id', 'project']),
@@ -276,9 +284,9 @@ const tools = [
 
 const toolsets = {
   interactive: new Set(['list', 'profiles', 'open', 'close', 'finishTask', 'service', 'requestCollection', 'waitCollection',
-    'observe', 'find', 'wait', 'capture', 'setViewport', 'diagnostic', 'extract', 'feed', 'pageErrors', 'act', 'batch', 'status', 'requestVerification', 'waitHandoff']),
+    'observe', 'find', 'wait', 'capture', 'setViewport', 'diagnostic', 'extract', 'feed', 'pageErrors', 'act', 'batch', 'status', 'requestVerification', 'waitHandoff', 'resumeVerification']),
   crawl: new Set(['list', 'profiles', 'open', 'close', 'finishTask', 'service', 'requestCollection', 'waitCollection',
-    'feed', 'status', 'crawl', 'crawlRows', 'jobs', 'waitJob', 'diagnostic', 'resumeJob', 'stopJob', 'requestVerification', 'waitHandoff']),
+    'feed', 'status', 'crawl', 'crawlRows', 'jobs', 'waitJob', 'diagnostic', 'resumeJob', 'stopJob', 'requestVerification', 'waitHandoff', 'resumeVerification']),
   full: null,
 };
 
@@ -349,7 +357,7 @@ function makeClient(endpointFile, { launch, identity: defaultIdentity } = {}) {
             const data = JSON.parse(Buffer.concat(chunks, bytes).toString('utf8'));
             if (response.statusCode !== 200) {
               reject(Object.assign(Error(data.error || 'Browser command failed'),
-                { code: data.code, diagnostic: data.diagnostic, httpStatus: response.statusCode }));
+                { code: data.code, diagnostic: data.diagnostic, profileConflict: data.profileConflict, httpStatus: response.statusCode }));
             } else {
               resolve(data.result);
             }
@@ -379,6 +387,7 @@ async function serveMcp(client, input = process.stdin, output = process.stdout, 
   const identity = { id: 'mcp-' + randomUUID(), name: agentName || 'MCP Agent' };
   let initialized = false;
   let mayOwnTabs = false;
+  let mayOwnProfile = false;
   let tabRequests = 0;
   let outputClosed = false;
   const closeOutput = () => {
@@ -493,6 +502,7 @@ async function serveMcp(client, input = process.stdin, output = process.stdout, 
           args.ephemeral === true && (!args.taskId || args.profile !== undefined || args.newProfile !== undefined))) {
         return error(-32602, 'Ephemeral Profiles require taskId and cannot be combined with profile or newProfile');
       }
+      if (PROFILE_LEASE_ACTIONS.has(entry.action)) mayOwnProfile = true;
       const data = taskBoundary ? await sendTaskBoundary(entry.action, args)
         : await client.send(entry.action, entry.action === 'list' ? { limit: 20, ...args } : args, identity);
       if (data?.openedWindowId || (Array.isArray(data?.results) && data.results.some(result => result?.openedWindowId))) {
@@ -501,8 +511,8 @@ async function serveMcp(client, input = process.stdin, output = process.stdout, 
       return result({ content: mcpContent(entry.action, data) });
     } catch (cause) {
       const text = cause.code ? `${cause.code}: ${cause.message}` : cause.message;
-      return result({ isError: true, content: [{ type: 'text', text }, ...(cause.diagnostic ?
-        [{ type: 'text', text: JSON.stringify({ diagnostic: cause.diagnostic }) }] : [])] });
+      return result({ isError: true, content: [{ type: 'text', text }, ...(cause.diagnostic || cause.profileConflict ?
+        [{ type: 'text', text: JSON.stringify({ diagnostic: cause.diagnostic, profileConflict: cause.profileConflict }) }] : [])] });
     }
   }
 
@@ -521,7 +531,7 @@ async function serveMcp(client, input = process.stdin, output = process.stdout, 
     const settled = Promise.allSettled(pending);
     if (terminate) await Promise.race([settled, termination.promise.then(() => delay(1250, undefined, { ref: false }))]);
     else await settled;
-    if (mayOwnTabs || tabRequests) {
+    if (mayOwnTabs || tabRequests || mayOwnProfile) {
       const signal = AbortSignal.timeout(terminate?.aborted ? 2500 : 5000);
       await client.send('disconnectTaskSession', {}, identity, { connectedOnly: true, signal }).catch(() => {});
     }

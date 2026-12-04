@@ -17,10 +17,13 @@ const statusText = {
 };
 let active, toastTimer, defaultProfileId, profilesKey, editPasswordId, confirmDelete;
 let desktopPlatform;
+let tabLayoutFrame, tabWindowProfile, tabPickerKey;
+let tabWindowStart = 0, tabPickerOpening = false;
 let jobList = [], profiles = [], modalOpening = 0, passwordReadVersion = 0, passwordListVersion = 0;
 let agentActivityVersion = 0, agentActivityTimer;
 let profileToDelete, librarySelection;
 let profileSettingsId, modeProfileId, extensionSettings, extensionRemoval;
+let profileProxyEditor;
 let libraryLoadVersion = 0;
 let libraryCatalog = [];
 const extensionWork = new Set();
@@ -250,6 +253,92 @@ function createTab(id) {
   return item;
 }
 
+function renderTabPicker() {
+  const list = byId('tabPickerList');
+  const profileId = windows.get(active)?.profileId;
+  const entries = [...windows.values()].filter(entry => entry.profileId === profileId);
+  const key = JSON.stringify([active, entries.map(({ id, title }) => [id, title])]);
+  if (key === tabPickerKey) return;
+  tabPickerKey = key;
+  const focusId = list.contains(document.activeElement) ? document.activeElement.dataset.windowId : undefined;
+  let restoreFocus;
+  list.replaceChildren(...entries.map(entry => {
+    const row = node('li');
+    const button = control('', async () => {
+      await selectWindow(entry.id);
+      byId('tabPicker').hidePopover();
+    }, 'tab-picker-item');
+    button.dataset.windowId = entry.id;
+    button.append(node('span', '', entry.title || '新标签页'));
+    if (entry.id === active) button.setAttribute('aria-current', 'page');
+    if (entry.id === focusId) restoreFocus = button;
+    row.append(button);
+    return row;
+  }));
+  if (focusId) (restoreFocus || list.querySelector('[aria-current]'))?.focus({ preventScroll: true });
+}
+
+function layoutTabs() {
+  tabLayoutFrame = undefined;
+  const strip = byId('tabStrip');
+  const list = byId('tabList');
+  const more = byId('tabMore');
+  const picker = byId('tabPicker');
+  if (strip.hidden || !strip.clientWidth) {
+    picker.hidePopover();
+    more.hidden = true;
+    return;
+  }
+  const profile = windows.get(active)?.profileId;
+  if (profile !== tabWindowProfile) tabWindowStart = 0;
+  tabWindowProfile = profile;
+  const visible = [...list.children].filter(tab => !tab.hidden);
+  const listStyle = getComputedStyle(list);
+  const gap = Number.parseFloat(listStyle.columnGap);
+  const edge = Number.parseFloat(listStyle.paddingLeft) + Number.parseFloat(listStyle.paddingRight);
+  const tabWidth = Number.parseFloat(listStyle.getPropertyValue('--tab-width'));
+  const stripGap = Number.parseFloat(getComputedStyle(strip).columnGap);
+  const buttonWidth = byId('tabNew').offsetWidth;
+  const remaining = strip.clientWidth - buttonWidth - stripGap - edge;
+  const overflow = visible.length * (tabWidth + gap) - gap > remaining;
+  const room = Math.max(0, remaining - (overflow ? buttonWidth + stripGap : 0));
+  list.style.setProperty('--tab-room', room + 'px');
+  const capacity = overflow ? Math.max(1, Math.floor((room + gap) / (tabWidth + gap))) : visible.length;
+  const current = visible.indexOf(tabs.get(active)?.tab);
+  tabWindowStart = Math.min(tabWindowStart, Math.max(0, visible.length - capacity));
+  if (current < tabWindowStart) tabWindowStart = Math.max(0, current);
+  else if (current >= tabWindowStart + capacity) tabWindowStart = current - capacity + 1;
+  const focused = document.activeElement?.closest('.tab');
+  visible.forEach((tab, index) => tab.toggleAttribute('data-overflowed', index < tabWindowStart || index >= tabWindowStart + capacity));
+  more.hidden = !overflow;
+  if (overflow && focused?.hasAttribute('data-overflowed')) more.focus({ preventScroll: true });
+  if (!overflow) picker.hidePopover();
+  else if (picker.matches(':popover-open')) renderTabPicker();
+}
+
+function queueTabLayout() {
+  if (tabLayoutFrame === undefined) tabLayoutFrame = requestAnimationFrame(layoutTabs);
+}
+
+async function toggleTabPicker() {
+  const button = byId('tabMore');
+  const picker = byId('tabPicker');
+  if (picker.matches(':popover-open')) return picker.hidePopover();
+  if (tabPickerOpening || button.hidden || currentSettings()) return;
+  tabPickerOpening = true;
+  try {
+    await api.request('obscure', { hidden: true });
+    if (!active || button.hidden || currentSettings() || document.querySelector('dialog:modal')) return;
+    renderTabPicker();
+    picker.showPopover({ source: button });
+    (picker.querySelector('[aria-current]') || picker.querySelector('button'))?.focus();
+  } catch (error) { showError(error); }
+  finally {
+    tabPickerOpening = false;
+    if (!picker.matches(':popover-open')) void restorePage();
+  }
+}
+
 function paintTabSelection() {
   const profileId = windows.get(active)?.profileId;
   for (const [id, item] of tabs) {
@@ -260,6 +349,7 @@ function paintTabSelection() {
   }
   if (active || currentSettings()) byId('overviewLink').removeAttribute('aria-current');
   else byId('overviewLink').setAttribute('aria-current', 'page');
+  queueTabLayout();
 }
 
 function paintCardPreview(item, image) {
@@ -335,6 +425,7 @@ function paintTab(entry) {
   tab.open.title = [title, profile, needsVerification ? '需要人工验证' : statusText[state]].filter(Boolean).join(' · ');
   tab.open.setAttribute('aria-label', tab.open.title);
   tab.close.setAttribute('aria-label', '关闭标签页 ' + title);
+  queueTabLayout();
 }
 
 function paintWindow(entry) {
@@ -354,6 +445,7 @@ function removeWindow(id) {
   tabs.get(id)?.tab.remove();
   tabs.delete(id);
   if (profileId) paintProfileCard(profileId);
+  queueTabLayout();
 }
 
 function paintFocused(entry) {
@@ -371,10 +463,12 @@ function paintFocused(entry) {
   error.textContent = entry.navigation?.error || '';
   error.hidden = !entry.navigation?.error;
   byId('addressGo').textContent = entry.navigation?.loading ? '打开中' : '前往';
+  byId('bookmarkCurrent').disabled = !/^https?:\/\//.test(entry.url) || Boolean(entry.navigation?.loading);
   byId('activeProfile').textContent = profileName(entry.profileId) || entry.profileName || 'Profile';
   paintModeLink(byId('collectionMode'), entry.profileId);
   byId('onePassword').disabled = !/^https?:\/\//.test(entry.url) || Boolean(entry.privateLogin || running);
-  byId('manual').hidden = !entry.verification;
+  const verificationExpired = entry.verification?.observation === 'expired';
+  byId('manual').hidden = !entry.verification || (verificationExpired && !entry.privateLogin);
   byId('manual').disabled = Boolean(running);
   byId('manual').textContent = entry.privateLogin ? '登录完成，继续' : '验证完成，继续';
   const verificationNotice = byId('verificationNotice');
@@ -383,8 +477,9 @@ function paintFocused(entry) {
       ? '确认地址栏的网站后，用 1Password 快速访问选择登录项，再将它填入当前网页。'
       : '确认地址栏的网站后，点账号栏，再按 ⌘ + 反斜杠调用 1Password。')
     : '确认地址栏的网站后，点账号栏，再按 Ctrl + Shift + 空格，在 1Password 中选择登录项并使用 Auto-Type。';
-  const notice = entry.privateLogin ? instructions + ' 登录后点「登录完成，继续」。' :
-    '需要人工验证。完成后点击「验证完成，继续」。';
+  const notice = entry.privateLogin ? instructions + ' 登录后点「登录完成，继续」。' : verificationExpired
+    ? '观察已停止。完成验证后，在 Agent 对话里通知继续。'
+    : '请在此页完成人工验证。检测到页面恢复后会自动继续，最长观察 30 分钟。';
   if (verificationNotice.textContent !== notice) verificationNotice.textContent = notice;
   verificationNotice.hidden = !entry.verification;
   const reason = entry.collectionRequest?.reason;
@@ -406,7 +501,7 @@ function paintFocused(entry) {
 }
 
 function positionPage() {
-  if (!active || currentSettings() || modalOpening || document.querySelector('dialog:modal')) return;
+  if (!active || currentSettings() || tabPickerOpening || modalOpening || document.querySelector('dialog:modal, #tabPicker:popover-open')) return;
   const { x, y, width, height } = byId('browserPanel').getBoundingClientRect();
   if (width > 0 && height > 0) invoke('layout', { id: active, x, y, width, height });
 }
@@ -424,7 +519,6 @@ function setActive(id, userInitiated = false) {
     paintFocused(entry);
     requestAnimationFrame(positionPage);
     if (userInitiated && !currentSettings()) {
-      tabs.get(active)?.tab.scrollIntoView({ block: 'nearest', inline: 'nearest' });
       if (entry.url === 'about:blank') byId('address').focus();
     }
   } else {
@@ -440,9 +534,9 @@ async function selectWindow(id) {
   } catch (error) { showError(error); }
 }
 
-async function createWindow(profileId) {
+async function createWindow(profileId, url) {
   if (!profileId) return;
-  const entry = await invoke('new', { profileId });
+  const entry = await invoke('new', { profileId, url });
   if (entry) {
     paintWindow(entry);
     await selectWindow(entry.id);
@@ -553,7 +647,7 @@ function applyState(state) {
 
 async function restorePage() {
   if (modalOpening || document.querySelector('dialog:modal')) return;
-  await invoke('obscure', { hidden: Boolean(currentSettings()) });
+  await invoke('obscure', { hidden: Boolean(currentSettings()) || tabPickerOpening || byId('tabPicker').matches(':popover-open') });
   requestAnimationFrame(positionPage);
 }
 
@@ -699,9 +793,15 @@ function currentSettings() {
 
 function paintScene() {
   const page = currentSettings();
+  if (page !== 'profileProxyPage' && profileProxyEditor) {
+    byId('profileProxyForm').reset();
+    profileProxyEditor = undefined;
+  }
   byId('settings').hidden = !page;
   byId('overview').hidden = Boolean(active || page);
   byId('focused').hidden = !active || Boolean(page);
+  byId('gmailShortcut').hidden = !active || Boolean(page);
+  byId('tabStrip').hidden = !active || Boolean(page);
   byId('tabList').hidden = !active || Boolean(page);
   byId('tabNew').hidden = !active || Boolean(page);
   for (const section of byId('settings').querySelectorAll('[data-settings-page]')) section.hidden = section.id !== page;
@@ -773,6 +873,37 @@ function showModeSettings(profileId) {
   paintMode(byId('profileModeChoices'), profileId);
   setNotice(byId('profileModeForm'), '');
   openSettings('profileModePage');
+}
+
+function paintProxyFields() {
+  const mode = byId('profileProxyMode').value;
+  const source = byId('profileProxySource');
+  const fields = byId('profileProxyFields');
+  fields.hidden = fields.disabled = mode === 'system';
+  const previous = profileProxyEditor?.settings;
+  const keepsSource = Boolean(previous?.configured && previous.mode === mode);
+  source.required = !fields.hidden && !keepsSource;
+  byId('profileProxySourceLabel').textContent = mode === 'extract' ? 'Kookeey HTTPS 提取链接' : '代理主机和端口';
+  const example = mode === 'extract' ? '粘贴控制台生成的完整 HTTPS 提取链接。' : '输入主机和端口，例如 proxy.example.com:8080。';
+  byId('profileProxyHint').textContent = keepsSource ? '已保存地址。留空保留，填写新地址即可替换。' : example;
+  byId('profileProxyClear').hidden = !previous?.hasCredentials;
+}
+
+async function openProxySettings() {
+  const id = profileSettingsId;
+  const settings = await invoke('profileProxy', { id });
+  if (!settings || id !== profileSettingsId || currentSettings() !== 'profileSettingsPage') return;
+  profileProxyEditor = { id, settings };
+  const form = byId('profileProxyForm');
+  form.reset();
+  byId('profileProxyName').textContent = profileName(id);
+  byId('profileProxyMode').value = settings.mode;
+  byId('profileProxyProtocol').value = settings.protocol;
+  byId('profileProxyStatus').textContent = settings.restartRequired ? '下次打开此 Profile 时使用已保存的设置。' :
+    settings.inUse ? '当前工作区已启用代理。' : '打开 Profile 时建立连接，同一 Profile 的标签共用它。';
+  paintProxyFields();
+  setNotice(form, '');
+  openSettings('profileProxyPage');
 }
 
 function onSave(form, callback) {
@@ -901,7 +1032,8 @@ function renderLibrary(state) {
     const summary = node('div');
     summary.append(node('strong', '', item.name), node('small', '',
       item.kind === 'extension' ? '扩展 · ' + item.version : item.count + ' 条书签'),
-    node('small', '', item.profiles.map(profileName).filter(Boolean).join('、') || '尚未关联 Profile'));
+    node('small', '', item.kind === 'bookmarks' ? '所有 Profile 共享' :
+      item.profiles.map(profileName).filter(Boolean).join('、') || '尚未关联 Profile'));
     const compatibility = {
       sidePanel: '侧栏', optionalHostPermissions: '临时站点授权', identity: '扩展账号登录',
     };
@@ -914,7 +1046,8 @@ function renderLibrary(state) {
       configure.dataset.extensionConfigure = item.id;
       actions.append(configure);
     }
-    const details = control(item.kind === 'extension' ? '详情' : '管理关联', () => chooseLibraryTargets(item));
+    const details = item.kind === 'extension' ? control('详情', () => chooseLibraryTargets(item)) :
+      control('查看书签', openSharedBookmarks);
     details.dataset.extensionDetails = item.id;
     actions.append(details);
     if (item.kind === 'extension') {
@@ -1122,29 +1255,93 @@ async function showImportedLibraryItem(imported) {
   renderLibrary(state);
   const entries = imported.kind === 'extension' ? state?.extensions : state?.collections;
   const item = entries?.find(entry => entry.id === imported.id);
-  if (item && ['libraryPanel', 'extensionCatalog'].includes(currentSettings())) chooseLibraryTargets({ ...item, ...imported });
+  if (!item || !['libraryPanel', 'extensionCatalog'].includes(currentSettings())) return;
+  if (imported.kind === 'extension') chooseLibraryTargets({ ...item, ...imported });
+  else announce('书签已导入，所有 Profile 均可使用');
+}
+
+async function openSavedPage(url, profileId = windows.get(active)?.profileId || defaultProfileId) {
+  await createWindow(profileId, url);
 }
 
 async function paintBookmarks() {
-  const id = active;
-  if (!id) return;
-  const links = await invoke('bookmarks', { id });
-  if (!links || active !== id) return;
+  const links = await invoke('bookmarks');
+  if (!links || currentSettings() !== 'bookmarksPage') return;
+  byId('bookmarkAdd').disabled = !active || byId('bookmarkCurrent').disabled;
   const items = links.map(link => {
     const row = node('article', 'record library-record');
-    const open = control(link.title, async () => {
-      backSettings();
-      await invoke('act', { id, type: 'navigate', url: link.url });
-    }, 'text-action');
+    const open = control(link.title, () => openSavedPage(link.url), 'text-action');
     open.title = link.url;
     row.append(open);
     if (link.personal) row.append(control('移除', async () => {
-      await invoke('bookmarkRemove', { id, bookmarkId: link.id });
+      await invoke('bookmarkRemove', { bookmarkId: link.id });
       await paintBookmarks();
     }));
     return row;
   });
-  byId('bookmarkItems').replaceChildren(...(items.length ? items : [node('p', 'empty-state', '这个 Profile 还没有书签。')]));
+  byId('bookmarkItems').replaceChildren(...(items.length ? items : [node('p', 'empty-state', '还没有书签。')]));
+}
+
+function openSharedBookmarks() {
+  openSettings('bookmarksPage');
+  void paintBookmarks();
+}
+
+const historyTime = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short' });
+let historySearchTimer;
+let historySearchVersion = 0;
+async function paintBrowserHistory() {
+  const version = ++historySearchVersion;
+  const query = byId('historyQuery').value.trim();
+  const visits = await invoke('browserHistory', { query, limit: 150 });
+  if (!visits || version !== historySearchVersion || currentSettings() !== 'historyPage') return;
+  const rows = visits.map(visit => {
+    const row = node('article', 'record library-record');
+    const description = node('div');
+    const open = control(visit.title || new URL(visit.url).hostname, () => openSavedPage(visit.url), 'text-action');
+    open.title = visit.url;
+    description.append(open, node('small', 'helper', new URL(visit.url).hostname));
+    row.append(description, node('small', 'helper', historyTime.format(new Date(visit.visitedAt))));
+    return row;
+  });
+  byId('historyItems').replaceChildren(...(rows.length ? rows : [node('p', 'empty-state', query ? '没有找到匹配的记录。' : '还没有浏览记录。')]));
+}
+
+function openBrowserHistory() {
+  openSettings('historyPage');
+  byId('historyQuery').focus();
+  void paintBrowserHistory();
+}
+
+async function chooseBrowserImport() {
+  openSettings('browserImportPage');
+  const select = byId('browserImportSource');
+  if (select.options.length > 1 || select.value) return;
+  const sources = await invoke('browserImportSources');
+  if (!sources || currentSettings() !== 'browserImportPage') return;
+  select.replaceChildren(profileOption('', '请选择浏览器资料或文件夹'),
+    ...sources.map(source => profileOption(source.directory, `${source.browser} · ${source.name}`)));
+}
+
+function showBrowserImportSites(sites) {
+  const target = byId('browserImportProfile');
+  target.replaceChildren(...profiles.map(item => profileOption(item.id, item.name)));
+  target.value = windows.get(active)?.profileId || defaultProfileId || '';
+  const rows = sites.map(({ origin }) => {
+    const row = node('article', 'record library-record');
+    row.append(node('strong', '', new URL(origin).hostname), control('打开网站', () => openSavedPage(origin, target.value)));
+    return row;
+  });
+  byId('browserImportSites').replaceChildren(...rows);
+  byId('browserImportSignIn').hidden = rows.length === 0;
+}
+
+async function saveCurrentBookmark() {
+  if (!active || byId('bookmarkCurrent').disabled) return;
+  if (await invoke('bookmarkAdd', { id: active })) {
+    if (currentSettings() === 'bookmarksPage') await paintBookmarks();
+    announce('书签已保存');
+  }
 }
 
 function passwordProfileId() { return byId('passwordProfile').value; }
@@ -1256,6 +1453,22 @@ byId('createProfile').addEventListener('click', () => {
   byId('newProfileName').focus();
 });
 byId('tabNew').addEventListener('click', () => createWindow(windows.get(active)?.profileId));
+byId('gmailShortcut').addEventListener('click', () => createWindow(windows.get(active)?.profileId, 'https://mail.google.com/'));
+byId('tabMore').addEventListener('click', toggleTabPicker);
+byId('tabPicker').addEventListener('toggle', ({ newState }) => {
+  byId('tabMore').setAttribute('aria-expanded', String(newState === 'open'));
+  if (newState === 'closed') void restorePage();
+});
+byId('tabPicker').addEventListener('keydown', event => {
+  if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) return;
+  const buttons = [...byId('tabPickerList').querySelectorAll('button')];
+  if (!buttons.length) return;
+  const current = buttons.indexOf(document.activeElement);
+  const next = event.key === 'Home' ? 0 : event.key === 'End' ? buttons.length - 1 :
+    (current + (event.key === 'ArrowDown' ? 1 : -1) + buttons.length) % buttons.length;
+  event.preventDefault();
+  buttons[next].focus();
+});
 byId('npcWebsite').addEventListener('click', event => {
   event.preventDefault();
   invoke('openNpcWebsite');
@@ -1306,6 +1519,23 @@ onSave(byId('passwordForm'), async () => {
 buildModeChoices(byId('profileModeChoices'));
 byId('collectionMode').addEventListener('click', () => showModeSettings(windows.get(active)?.profileId));
 byId('profileModeLink').addEventListener('click', () => showModeSettings(profileSettingsId));
+byId('profileProxyLink').addEventListener('click', openProxySettings);
+byId('profileProxyMode').addEventListener('change', paintProxyFields);
+onSave(byId('profileProxyForm'), async form => {
+  const current = profileProxyEditor;
+  if (!current) return;
+  const input = new FormData(form);
+  try {
+    const settings = await api.request('profileProxySave', { id: current.id, mode: input.get('mode'),
+      protocol: input.get('protocol'), source: input.get('source') || '', username: input.get('username') || '',
+      password: input.get('password') || '', clearCredentials: input.has('clearCredentials') });
+    if (profileProxyEditor !== current) return;
+    finishSettingsSave('profileProxyPage');
+    announce(settings.restartRequired ? '代理已保存，下次打开此 Profile 时生效。' : '代理设置已保存。');
+  } catch (error) {
+    if (profileProxyEditor === current) setNotice(form, errorText(error), true);
+  }
+});
 onSave(byId('profileModeForm'), async form => {
   const id = modeProfileId;
   const mode = new FormData(form).get('profile-mode');
@@ -1476,16 +1706,44 @@ onSave(byId('removeExtensionForm'), async form => {
       : profileId ? '已保存，此 Profile 与扩展的关联已解除。' : '扩展已删除。');
   } catch (error) { setNotice(form, errorText(error), true); }
 });
-byId('bookmarksLink').addEventListener('click', () => {
-  openSettings('bookmarksPage');
-  void paintBookmarks();
+byId('bookmarksLink').addEventListener('click', openSharedBookmarks);
+byId('sharedBookmarksLink').addEventListener('click', openSharedBookmarks);
+byId('historyLink').addEventListener('click', openBrowserHistory);
+byId('historySearch').addEventListener('submit', event => {
+  event.preventDefault();
+  clearTimeout(historySearchTimer);
+  void paintBrowserHistory();
 });
-byId('bookmarkAdd').addEventListener('click', async () => {
-  if (await invoke('bookmarkAdd', { id: active })) {
-    await paintBookmarks();
-    announce('书签已保存');
+byId('historyQuery').addEventListener('input', event => {
+  if (event.isComposing) return;
+  clearTimeout(historySearchTimer);
+  historySearchTimer = setTimeout(paintBrowserHistory, 140);
+});
+byId('browserImportLink').addEventListener('click', chooseBrowserImport);
+byId('browserImportFolder').addEventListener('click', async () => {
+  const selected = await invoke('chooseBrowserImportFolder');
+  if (!selected) return;
+  const source = byId('browserImportSource');
+  if (![...source.options].some(option => option.value === selected.directory)) {
+    source.append(profileOption(selected.directory, selected.name));
   }
+  source.value = selected.directory;
 });
+onSave(byId('browserImportForm'), async form => {
+  const fields = new FormData(form);
+  if (!fields.has('bookmarks') && !fields.has('history')) return setNotice(form, '请至少选择一种数据。', true);
+  try {
+    const result = await api.request('importBrowserData', { directory: fields.get('source'),
+      bookmarks: fields.has('bookmarks'), history: fields.has('history') });
+    setNotice(form, `已导入 ${result.bookmarks} 条书签、${result.history} 条浏览记录。` +
+      (result.issues.length ? ' 部分源文件未能读取。' : '') +
+      (result.truncated.bookmarks || result.truncated.history ? ' 本次已达到导入上限。' : ''));
+    showBrowserImportSites(result.sites);
+    renderLibrary(await invoke('library'));
+  } catch (error) { setNotice(form, errorText(error), true); }
+});
+byId('bookmarkAdd').addEventListener('click', saveCurrentBookmark);
+byId('bookmarkCurrent').addEventListener('click', saveCurrentBookmark);
 byId('extensionsLink').addEventListener('click', () => showProfileExtensions(windows.get(active)?.profileId));
 byId('jobsLink').addEventListener('click', () => openSettings('jobsPage'));
 byId('scriptHistoryLink').addEventListener('click', () => {
@@ -1499,8 +1757,14 @@ byId('scriptHistoryLink').addEventListener('click', () => {
 byId('scriptWindow').addEventListener('change', paintScriptHistory);
 
 new ResizeObserver(positionPage).observe(byId('browserPanel'));
+new ResizeObserver(queueTabLayout).observe(byId('tabStrip'));
 api.subscribe(({ topic, data }) => {
   if (topic === 'window') paintWindow(data);
+  else if (topic === 'workspaceShortcut') {
+    if (data === 'saveBookmark') void saveCurrentBookmark();
+    if (data === 'bookmarks') openSharedBookmarks();
+    if (data === 'history') openBrowserHistory();
+  }
   else if (topic === 'preview') applyPreview(data);
   else if (topic === 'previewsCleared') {
     previews.clear();

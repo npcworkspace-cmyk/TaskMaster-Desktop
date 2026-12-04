@@ -50,9 +50,13 @@ Windows 的 `npm run dist` 和 macOS 的 `npm run dist:mac` 都把安装包输�
 
 使用 1Password 时，先打开目标 Profile 的登录页，再点浏览器工具栏的「1Password」，让 Agent 暂停读取和操作该标签。Windows 在 1Password 8 的设置里开启快速访问中的 Auto-Type。确认地址栏的网站后，点账号栏，按 `Ctrl + Shift + 空格`，选择登录项并使用 Auto-Type。Mac 可用 1Password 的通用自动填充，在账号栏按 `⌘ + 反斜杠`，首次需在系统设置中给 1Password 开启辅助功能权限。网页登录成功后，点「登录完成，继续」。网站会话保存在当前 Profile 内，由网站决定有效期。[Windows Auto-Type](https://support.1password.com/windows-auto-type/) · [Mac 通用自动填充](https://support.1password.com/mac-universal-autofill/)
 
-主页可拖入扩展 ZIP、CRX、文件夹及书签 HTML 或 JSON，再选要应用的 Profile。Profile 卡片支持打开、关闭和重启。名称、工作模式、默认 Profile 和扩展管理各有独立页面，通过左上角返回。修改工作模式等设置后，可在页底保存。关闭和重启 Profile 时保留可重新打开的标签页。
+主页可拖入扩展 ZIP、CRX、文件夹及书签 HTML 或 JSON。扩展按 Profile 应用，导入的书签直接加入共享书签。Profile 卡片支持打开、关闭和重启。名称、工作模式、默认 Profile 和扩展管理各有独立页面，通过左上角返回。关闭和重启 Profile 时保留可重新打开的标签页。
 
 从主页打开「扩展和书签」可以看到每款扩展关联的 Profile。进入「详情」后，勾选或取消 Profile，再点「保存关联」。也可以在某个 Profile 的「扩展管理」中只解除这一条关联。扩展库里的「删除」会卸载所有关联并移除安装包。
+
+「导入浏览器数据」可从 Chrome、Microsoft Edge 等 Chromium 资料导入书签和历史。其他使用相同格式的浏览器可选择资料文件夹，例如含 `Bookmarks` 或 `History` 的 360 资料目录。「继续登录网站」在选定的 Profile 中打开站点，由你完成登录。书签和历史在常规 Profile 间共享，内存临时 Profile 的访问记录不会写入共享历史。
+
+顶部可以打开全部标签、Gmail、书签和历史。在 Windows，`Ctrl+D` 加入书签，`Ctrl+Shift+O` 打开书签，`Ctrl+H` 打开历史。在 Mac 对应 `⌘D`、`⌘⌥B` 和 `⌘Y`。
 
 扩展行的「设置」会打开独立设置页。从这里打开扩展自己的窗口并保存，再回到设置页点「保存并同步」。正常关闭扩展设置窗口或退出软件也会同步。已同步的改动和删除项会作为以后新关联 Profile 的默认配置。支持扩展的 `chrome.storage.local`、本机的 `chrome.storage.sync` 和扩展页面的 `localStorage`。IndexedDB 同步仍需具体扩展支持。[Electron 支持的扩展能力](https://www.electronjs.org/docs/latest/api/extensions)
 
@@ -89,17 +93,23 @@ CLI/MCP 共用窗口和引用版本。安装版可运行 `taskmaster.cmd wake` �
 
 短时任务可用 `browser_open({taskId:"research", ephemeral:true, url:"https://example.org"})`。同一 MCP 连接和 `taskId` 下的临时标签共享独立内存会话。并行开页完成后用 `browser_finish_task` 清理，MCP 断开时也会自动回收。需要保存登录、人工验证或断点续跑时使用常规 Profile。
 
+需要确认页面兼容性时，`browser_service` 会回传当前安装包的 Chromium 和 Electron 版本以及默认 User-Agent。
+
+多 Agent 并行时，`browser_profiles` 会显示每份常规 Profile 的占用状态和 Agent 名称。正在占用的 Profile 只供该 Agent 的本机连接使用。其他 Agent 会得到 `profile_busy` 并看到空闲选项，或可用临时无痕 Profile。任务完成或连接断开后会释放占用。
+
+Profile 的「网络代理」可保存 Kookeey HTTPS 提取链接，也可填固定代理地址。打开或重启 Profile 时连接配置的代理，同次打开中的标签共用出口。保存的链接和代理凭据仅保存在本机加密设置中。已保存代理无法连接时，软件会提示检查设置。
+
 每个客户端添加一次。软件收到已验证的浏览器请求后，会在主页的添加指引下显示来访 Agent、动作、Profile 和窗口状态。多个 Agent 可各用自己的 Profile 并行操作。窗口较多时，`browser_list` 可按 `profile`、`offset` 和 `limit` 分页。完成后可用 `browser_close` 按 ID 关闭闲置窗口。
 
 打开页面后可以直接使用鼠标和键盘。遇到人工验证时，在页面上完成验证，再点「验证完成，继续」。通过 MCP 接入的 Agent 也可以用 `browser_wait` 等待具体文字、元素或页面状态变化。
 
-验证码或安全核验由用户处理。Agent 可以用 `browser_request_verification` 标记窗口，再用 `browser_wait_handoff` 等待实际交还。软件会显示红色卡片提示，交还时立即完成等待，返回事件游标。若请求时关联了当前窗口内可从断点恢复的任务，交还会尝试自动恢复并返回已恢复任务号。外部客户端要在当前会话中保持等待，才能立即收到回执。
+验证码或安全核验由用户在原窗口处理。Agent 用 `browser_request_verification` 暂停控制，再用 `browser_wait_handoff` 等待交还。软件最多只读观察 30 分钟，确认原页面恢复后自动交还。超时回执会返回 `expired: true`。此时完成验证后在 Agent 对话中说「验证好了，继续」，Agent 用 `browser_resume_verification` 恢复同一窗口。若请求关联了可恢复的后台任务，交还时会尝试从断点恢复，并返回相应任务号。
 
 操作打开新标签时，回执的 `openedWindow` 提供 `id`、落地网址及标题。延迟打开的页面可用 `waitFor: {openedWindow: true}` 等待。在用户原有标签上操作时，可传本次 `taskId`，让明确关联的子标签在任务收尾时一起关闭。
 
 实时动作失败和后台任务失败时，可凭回执里的 `diagnostic.id` 调用 `browser_diagnostic`，读取最近五步动作摘要。记录在本机保留 15 分钟，也会在退出软件时清除。对允许采集的普通页面，可传 `diagnostics: true` 生成小截图，再按需读取图片。
 
-怀疑网页脚本或接口报错时，先用 `browser_page_errors` 的 `start` 开启记录，重做需要检查的操作，再用 `read` 取回控制台错误类别和同源 HTTP 错误状态。继续读取时把返回的 `next` 传给 `after`，结束时用 `stop`。回包只含排障所需的元数据。
+怀疑网页脚本或接口报错时，先用 `browser_page_errors` 的 `start` 开启记录，重做需要检查的操作，再用 `read` 取回控制台错误类别和同源 HTTP 错误状态。刷新同一网址会清掉旧记录并继续采集本次加载的错误，跳转到其他页面会结束记录。继续读取时把返回的 `next` 传给 `after`，结束时用 `stop`。回包只含排障所需的元数据。
 
 `find` 按当前任务查找少量候选，带回控件所在行的上下文和页面版本。`click --op` 可携带调用方生成的动作 ID，超时重连时同一 ID 只重放已有回执。近期回执保存在当前执行器内。`wait` 可等待文本、页面地址、元素状态或文件完成。`capture` 给出按元素或视口矩形裁切的 JPEG。`extract` 按 CSS 选择器和字段类型读当前页的数据，支持分批读取。
 
@@ -135,7 +145,7 @@ MCP 和 CLI 默认保留遮挡等异常命中证据，省略正常命中控件�
 
 画布或只在悬停时展开的页面可用 `browser_capture` 获取带 `captureId` 的 JPEG。用 `clickAt`、`hoverAt` 或 `drag`，传该 ID 和 `point: {x, y}`。点位从 JPEG 左上角按像素计算，拖拽还需要 `to`。双击 `dblclick` 和右键 `rightClick` 也支持元素引用。截图过期就重新拍，操作后通过 `waitFor` 核验预期变化。扩展键盘输入支持方向键、Tab、退格和常用编辑快捷键。
 
-用 `browser_set_viewport` 指定 `width` 和 `height`，可以查看网页的窄屏布局。传 `reset: true` 恢复窗口尺寸。`browser_capture` 的 `fullPage: true` 可查看整页，长页面受截图高度上限约束。坐标操作前重新拍当前视口。
+用 `browser_set_viewport` 指定 `width` 和 `height`，可以查看网页的窄屏布局。回执的 `requested` 是设定尺寸，`viewport` 是考虑滚动条后的可用区域。传 `reset: true` 恢复窗口尺寸。`browser_capture` 的 `fullPage: true` 可查看整页，长页面受截图高度上限约束。坐标操作前重新拍当前视口。
 
 点击或双击进入编辑区后，回执中的 `focus.focusId` 可直接用于 `type`，在当前光标或选区插入文字。已有人工焦点可用 `browser_observe({focus: true})` 获取。焦点移动后旧 ID 会失效。`pasteImage` 用同一焦点和一个明确的本机图片路径，把图片交给页面的粘贴处理，系统剪贴板保持原样。用 `waitFor` 核验图片出现在编辑区。
 

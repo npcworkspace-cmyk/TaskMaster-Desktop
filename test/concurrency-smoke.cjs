@@ -8,7 +8,7 @@ const { PassThrough } = require('node:stream');
 const { setTimeout: delay } = require('node:timers/promises');
 const { makeClient, serveMcp } = require('../tools/taskmaster.cjs');
 
-async function createMcp(gateway) {
+async function createMcp(gateway, agentName) {
   const input = new PassThrough();
   const output = new PassThrough();
   const client = makeClient(gateway.endpointFile);
@@ -21,10 +21,12 @@ async function createMcp(gateway) {
     if (!waiter) return;
     pending.delete(result.id);
     if (result.error || result.result?.isError) {
-      waiter.reject(Error(result.error?.message || result.result.content[0].text));
+      const error = Error(result.error?.message || result.result.content[0].text);
+      if (result.result?.content[1]?.type === 'text') Object.assign(error, JSON.parse(result.result.content[1].text));
+      waiter.reject(error);
     } else waiter.resolve(result.result);
   });
-  const serving = serveMcp(client, input, output);
+  const serving = serveMcp(client, input, output, { agentName });
   const request = (method, params) => {
     const id = ++sequence;
     const receipt = Promise.withResolvers();
@@ -72,7 +74,7 @@ async function checkConcurrency({ gateway, windows }) {
   const origin = `http://127.0.0.1:${fixture.address().port}`;
   let first, second;
   try {
-    [first, second] = await Promise.all([createMcp(gateway), createMcp(gateway)]);
+    [first, second] = await Promise.all([createMcp(gateway, '验收 Agent 甲'), createMcp(gateway, '验收 Agent 乙')]);
     const waveStart = performance.now();
     const opens = Promise.all(Array.from({ length: wave }, (_, index) => first.tool('browser_open', {
       taskId: 'concurrent-opens', url: origin + '/wave/' + (index + 1),
@@ -101,6 +103,34 @@ async function checkConcurrency({ gateway, windows }) {
     const parallelOpenMs = Math.round(performance.now() - waveStart);
     const requestSpreadMs = Math.round(Math.max(...arrival.values()) - Math.min(...arrival.values()));
 
+    const [mine, theirs] = await Promise.all([
+      first.tool('browser_open', { newProfile: '并行资料甲', taskId: 'owned-alpha', url: origin + '/owner-a' }),
+      second.tool('browser_open', { newProfile: '并行资料乙', taskId: 'owned-beta', url: origin + '/owner-b' }),
+    ]);
+    assert.notEqual(mine.profileId, theirs.profileId);
+    const otherTask = await first.tool('browser_open', { profile: mine.profileId, taskId: 'owned-alpha-second', url: origin + '/owner-a-second' });
+    const occupancy = async (client, profileId) => {
+      const listed = await client.tool('browser_profiles');
+      return listed.profiles.find(profile => profile.id === profileId)?.occupancy;
+    };
+    assert.deepEqual(await occupancy(first, mine.profileId), { state: 'occupied', agentName: '验收 Agent 甲', ownedByCaller: true });
+    assert.deepEqual(await occupancy(second, mine.profileId), { state: 'occupied', agentName: '验收 Agent 甲', ownedByCaller: false });
+    await assert.rejects(second.tool('browser_open', { profile: mine.profileId, taskId: 'occupied-profile', url: origin + '/blocked' }), error => {
+      assert.match(error.message, /profile_busy.*验收 Agent 甲/);
+      assert.equal(error.profileConflict.profileId, mine.profileId);
+      assert.ok(error.profileConflict.alternatives.some(item => item.isDefault));
+      assert.ok(!error.profileConflict.alternatives.some(item => item.id === mine.profileId || item.id === theirs.profileId));
+      return true;
+    });
+    await assert.rejects(second.tool('browser_observe', { id: mine.id }), /profile_busy/);
+    assert.ok(!(await second.tool('browser_list', { limit: 100 })).some(item => item.id === mine.id));
+    assert.ok(![...windows.values()].some(entry => entry.url === origin + '/blocked'), 'a busy Profile never silently opens using another login');
+    await first.tool('browser_finish_task', { taskId: 'owned-alpha' });
+    assert.equal((await occupancy(second, mine.profileId)).state, 'occupied');
+    assert.ok(windows.has(otherTask.id));
+    await first.tool('browser_finish_task', { taskId: 'owned-alpha-second' });
+    assert.deepEqual(await occupancy(second, mine.profileId), { state: 'idle' });
+
     const openTemporary = (client, taskId) => client.tool('browser_open', {
       taskId, url: origin + '/private', ephemeral: true,
     });
@@ -117,15 +147,15 @@ async function checkConcurrency({ gateway, windows }) {
       cookie: document.cookie.includes('fixtureTask=shared-in-one-task'),
       storage: localStorage.getItem('fixtureTask')
     })`);
-    const [sibling, otherTask, otherClient] = await Promise.all([
+    const [sibling, otherTemporaryTask, otherClient] = await Promise.all([
       openTemporary(first, 'temporary-profile'), openTemporary(first, 'isolated-task'), openTemporary(second, 'temporary-profile'),
     ]);
     assert.equal(sibling.profileId, current.profileId);
     assert.equal(page(sibling.id).session, contents.session);
-    assert.notEqual(page(otherTask.id).session, contents.session);
+    assert.notEqual(page(otherTemporaryTask.id).session, contents.session);
     assert.notEqual(page(otherClient.id).session, contents.session);
     assert.deepEqual(await readStorage(sibling.id), { cookie: true, storage: 'shared-in-one-task' });
-    assert.deepEqual(await readStorage(otherTask.id), { cookie: false, storage: null });
+    assert.deepEqual(await readStorage(otherTemporaryTask.id), { cookie: false, storage: null });
     assert.deepEqual(await readStorage(otherClient.id), { cookie: false, storage: null });
     await assert.rejects(second.tool('browser_observe', { id: current.id }));
     await assert.rejects(first.tool('browser_act', {
@@ -136,7 +166,7 @@ async function checkConcurrency({ gateway, windows }) {
     assert.ok(ownTabs.some(entry => entry.id === current.id));
     assert.ok(!ownTabs.some(entry => entry.id === otherClient.id));
     const { profiles } = await first.tool('browser_profiles');
-    for (const tab of [current, otherTask, otherClient]) assert.ok(!profiles.some(profile => profile.id === tab.profileId));
+    for (const tab of [current, otherTemporaryTask, otherClient]) assert.ok(!profiles.some(profile => profile.id === tab.profileId));
 
     const oldSession = contents.session;
     const oldFinished = await first.tool('browser_finish_task', { taskId: 'temporary-profile' });
@@ -147,7 +177,9 @@ async function checkConcurrency({ gateway, windows }) {
     assert.deepEqual(await readStorage(reused.id), { cookie: false, storage: null });
     await second.close();
     assert.ok(!windows.has(otherClient.id), 'MCP disconnect automatically closes its temporary view');
-    assert.ok(windows.has(reused.id) && windows.has(otherTask.id), 'disconnect preserves other MCP tasks');
+    assert.ok(!windows.has(theirs.id), 'MCP disconnect automatically closes its persistent task view');
+    assert.deepEqual(await occupancy(first, theirs.profileId), { state: 'idle' });
+    assert.ok(windows.has(reused.id) && windows.has(otherTemporaryTask.id), 'disconnect preserves other MCP tasks');
     for (const taskId of ['reused-slot', 'isolated-task']) {
       const done = await first.tool('browser_finish_task', { taskId });
       assert.deepEqual(done, { closed: 1, skipped: [], temporaryProfilesReleased: 1 });
@@ -214,7 +246,7 @@ async function checkConcurrency({ gateway, windows }) {
       stress = { tabs: 20, profiles: 2, elapsedMs: Math.round(performance.now() - started), timedFixture: timings };
     }
 
-    return { parallel: { opened: tabs.length, elapsedMs: parallelOpenMs, requestSpreadMs },
+    return { parallel: { opened: tabs.length, elapsedMs: parallelOpenMs, requestSpreadMs }, persistentProfileOwnership: true,
       temporarySharedPerTask: true, temporaryScopeIsolated: true, temporarySlotScrubbed: true,
       releasedOnDisconnect: true, stoppedAdmittedAndQueued: true, ...(stress && { stress }) };
   } finally {

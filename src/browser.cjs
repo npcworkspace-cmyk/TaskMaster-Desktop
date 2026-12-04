@@ -1343,7 +1343,11 @@ class BrowserEngine {
       this.revisionFrames.clear();
       this.signals.changed();
       const { cssLayoutViewport } = await this.command('Page.getLayoutMetrics');
-      return { ok: true, viewport: { width: cssLayoutViewport.clientWidth, height: cssLayoutViewport.clientHeight, overridden: !reset } };
+      return {
+        ok: true,
+        viewport: { width: cssLayoutViewport.clientWidth, height: cssLayoutViewport.clientHeight, overridden: !reset },
+        ...(reset ? {} : { requested: { width, height } }),
+      };
     });
   }
 

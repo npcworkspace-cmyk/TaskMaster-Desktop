@@ -12,15 +12,21 @@ const { CrawlBrowserPool } = require('./crawl-browser.cjs');
 const { captureRegion } = require('./visual.cjs');
 const { NetworkJsonTap } = require('./network-json.cjs');
 const { PageErrorTap } = require('./page-errors.cjs');
+const { createExtensionDebugger } = require('./extension-debugger.cjs');
+const { discoverChromiumProfiles, importChromiumProfile } = require('./browser-import.cjs');
 const { startGateway } = require('./gateway.cjs');
 const { loadProfiles } = require('./profiles.cjs');
+const { loadProfileProxies } = require('./profile-proxies.cjs');
+const { historyUrl, loadBrowserHistory } = require('./browser-history.cjs');
 const { createTemporaryProfiles } = require('./temporary-profiles.cjs');
+const { createAgentProfileLeases, PROFILE_LEASE_ACTIONS } = require('./agent-profile-leases.cjs');
 const { validFormBatch } = require('./form-batch.cjs');
 const { createNavigationAdmission, loadWithinDeadline } = require('./navigation-admission.cjs');
 const { loadPasswordVault } = require('./password-vault.cjs');
 const { fillSavedLogin } = require('./login-fill.cjs');
 const { forwardSurfaceInput } = require('./surface-input.cjs');
 const { Handoff } = require('./handoff.cjs');
+const { MAX_VERIFICATION_WATCH_MS, validVerificationWatch, observeVerification, startVerificationWatch } = require('./verification-watch.cjs');
 const { addressUrl, navigationFailure, webUrl } = require('./navigation.cjs');
 const { openBrowserLibrary } = require('./browser-library.cjs');
 const { createExtensionCatalog } = require('./extension-catalog.cjs');
@@ -45,14 +51,17 @@ const openingProfiles = new Map();
 const jobWaiters = new Map();
 const collectionProfiles = new Set();
 const agentActivity = new Map();
+const browserImportDirectories = new Set();
 const demoStats = { crawlerMediaRequests: 0 };
 let host, jobs, crawls, crawlBrowser, gateway, demo, demoBase, activeId, layout, previewTimer;
-let profiles, vault, tray;
+let profiles, vault, tray, browserHistory, profileProxies;
 let library, cleaning, previewGeneration = 0, previewsPaused = false;
 let extensionCatalog;
 let chromeStore;
+let extensionDebugger;
 let activityLog;
 const temporaryProfiles = createTemporaryProfiles(partition => session.fromPartition(partition, { cache: false }));
+const agentProfileLeases = createAgentProfileLeases();
 const navigationAdmission = createNavigationAdmission();
 const mib = 1024 ** 2;
 const externalTabLimit = Math.min(64, Math.max(20, Math.floor(totalmem() / (420 * mib))));
@@ -89,10 +98,24 @@ function emit(topic, data) {
   if (host && !host.isDestroyed()) host.webContents.send('taskmaster:update', { topic, data });
 }
 
+function workspaceShortcut(event, input) {
+  const mac = process.platform === 'darwin';
+  if (input.type !== 'keyDown' || input.isAutoRepeat || (mac ? !input.meta || input.control : !input.control || input.meta)) return;
+  const key = /^Key[A-Z]$/.test(input.code) ? input.code[3].toLowerCase() : input.key.toLowerCase();
+  let action;
+  if (key === 'd' && !input.alt && !input.shift && activeId) action = 'saveBookmark';
+  if (key === (mac ? 'y' : 'h') && !input.alt && !input.shift) action = 'history';
+  if (mac ? key === 'b' && input.alt && !input.shift : key === 'o' && input.shift && !input.alt) action = 'bookmarks';
+  if (action) {
+    event.preventDefault();
+    emit('workspaceShortcut', action);
+  }
+}
+
 function logWindow(entry) {
   if (!entry) return {};
   return { windowId: entry.id, profileId: entry.profileId,
-    profile: profiles?.get(entry.profileId)?.name, origin: pageOrigin(entry.url) };
+    profile: profiles?.get(entry.profileId)?.name, origin: entry.temporaryProfile ? undefined : pageOrigin(entry.url) };
 }
 
 function operationWindow(args, result) {
@@ -103,8 +126,10 @@ function operationWindow(args, result) {
 }
 
 function loggedOperation(source, action, args, client, run) {
+  const privateTab = args.ephemeral === true || windows.get(args.id)?.temporaryProfile;
   return activityLog ? trackOperation(activityLog, {
-    source, action, args, client, windowDetails: result => operationWindow(args, result),
+    source, action, args: privateTab ? { ...args, url: undefined } : args, client,
+    windowDetails: result => operationWindow(args, result),
   }, run) : run();
 }
 
@@ -140,7 +165,8 @@ async function diagnoseAction(action, args, client, run) {
 }
 
 function logWindowEvent(entry, action, status = 'info', fields) {
-  activityLog?.record({ source: 'browser', action, phase: 'event', status, ...logWindow(entry), ...fields });
+  activityLog?.record({ source: 'browser', action, phase: 'event', status, ...logWindow(entry), ...fields,
+    ...(entry.temporaryProfile && { origin: undefined }) });
 }
 
 function logRejectedCommand({ action, args, client, code, message }) {
@@ -405,7 +431,17 @@ async function refreshPreview(entry) {
   }
 }
 function profilePartition(id) { return 'persist:taskmaster-' + id; }
-function profileSession(id) { return session.fromPartition(profilePartition(id)); }
+function recordBrowserVisit(entry, url, inPage = false) {
+  if (quitting || entry.temporaryProfile || entry.restoringHistory || entry.privateLogin || entry.handoff.verification ||
+      pageOrigin(url) === pageOrigin(demoBase)) return;
+  if (inPage && entry.historyVisit?.url === historyUrl(url)) return;
+  entry.historyVisit = browserHistory.record(url);
+}
+function profileSession(id) {
+  const browserSession = session.fromPartition(profilePartition(id));
+  extensionDebugger?.register(browserSession);
+  return browserSession;
+}
 
 function checkExternalTabCapacity(profileId) {
   if (windows.size >= externalTabLimit || [...windows.values()].filter(entry => entry.profileId === profileId).length >= profileTabLimit) {
@@ -463,6 +499,7 @@ async function createWindow({ url = 'about:blank', profileId, restore = false, .
   const profile = options.temporaryProfile ?? profiles.get(profileId);
   if (!profile) throw Error('找不到此 Profile。');
   const destination = url === '@demo' ? demoBase : webUrl(url);
+  if (!options.temporaryProfile) await profileProxies.prepare(profile.id);
   const extensions = !options.temporaryProfile && library?.activate(profile.id);
   if (extensions) {
     openingProfiles.set(profile.id, (openingProfiles.get(profile.id) || 0) + 1);
@@ -483,7 +520,8 @@ async function createWindow({ url = 'about:blank', profileId, restore = false, .
       }
       checkExternalTabCapacity(profile.id);
     }
-    const entry = mountWindow({ ...options, profileId: profile.id });
+    if (!options.temporaryProfile) await profileProxies.prepare(profile.id);
+    const entry = mountWindow({ ...options, profileId: profile.id, restoringHistory: restore });
     if (restore) entry.url = destination;
     const loaded = loadBrowserPage(entry, destination);
     if (!restore) await loaded;
@@ -494,7 +532,7 @@ async function createWindow({ url = 'about:blank', profileId, restore = false, .
 }
 
 function mountWindow({ id = randomUUID(), title = '新标签页', profileId, offscreen = false, guest,
-  taskScope, familyId = id, openedForJob, temporaryProfile, external = false } = {}) {
+  taskScope, familyId = id, openedForJob, temporaryProfile, external = false, restoringHistory = false } = {}) {
   if (windows.has(id)) throw Error('此窗口已存在。');
   previewsPaused = false;
   const view = new WebContentsView({
@@ -510,12 +548,13 @@ function mountWindow({ id = randomUUID(), title = '新标签页', profileId, off
     batchEnabled: collectionProfiles.has(profileId), collectionEnabled: collectionProfiles.has(profileId),
     status: 'ready', task: '', queue: Promise.resolve(), handoff: new Handoff(), collectionGate: new Handoff(),
     downloads: 0, taskScope, familyId, openedForJob, temporaryProfile, external, navigationVersion: 0,
-    lastUsed: performance.now(), pageWaits: 0
+    lastUsed: performance.now(), pageWaits: 0, restoringHistory
   };
   entry.engine.nativeSurface = () => useAgentSurface(entry);
   parkView(entry);
   windows.set(id, entry);
   const page = view.webContents;
+  page.on('before-input-event', workspaceShortcut);
   entry.engine.nativeDialogs = new NativeDialogs(page, {
     offscreen: entry.offscreen,
     canKeepOpen: () => !quitting && !entry.closingTab && !entry.offscreen && !entry.externalInput &&
@@ -548,11 +587,13 @@ function mountWindow({ id = randomUUID(), title = '新标签页', profileId, off
   page.on('did-start-navigation', (details, target, sameDocument, mainFrame) => {
     if (!(details.isMainFrame ?? mainFrame) || (details.isSameDocument ?? sameDocument)) return;
     entry.navigationVersion++;
+    entry.historyVisit = undefined;
     const url = details.url ?? target;
     report(entry, { navigation: url === 'about:blank' ? undefined : { url, loading: true } });
   });
   page.on('did-fail-load', (_event, _code, reason, url, mainFrame) => {
     if (!mainFrame) return;
+    entry.restoringHistory = false;
     const error = navigationFailure(reason);
     if (error) {
       logWindowEvent(entry, 'tab.load', 'failed', { code: identifier(reason), origin: pageOrigin(url) });
@@ -607,8 +648,11 @@ function mountWindow({ id = randomUUID(), title = '新标签页', profileId, off
       },
     };
   });
-  page.on('page-title-updated', (_event, value) => {
+  page.on('page-title-updated', (_event, value, explicitSet) => {
     report(entry, { title: page.getURL() === 'about:blank' ? '新标签页' : value || '浏览器窗口' });
+    if (explicitSet && !entry.privateLogin && !entry.handoff.verification) {
+      browserHistory.setTitle(entry.historyVisit, page.getURL(), value);
+    }
     if (!entry.temporaryProfile) saveWindows();
   });
   const updated = () => {
@@ -618,12 +662,17 @@ function mountWindow({ id = randomUUID(), title = '新标签页', profileId, off
   page.on('did-navigate', (_event, url, status) => {
     if (status === 429) navigationAdmission.backOff(profileId, url);
     updated();
+    recordBrowserVisit(entry, url);
     logWindowEvent(entry, 'tab.navigate', 'completed');
   });
-  page.on('did-navigate-in-page', (_event, _url, mainFrame) => {
+  page.on('did-navigate-in-page', (_event, url, mainFrame) => {
     updated();
     if (mainFrame) {
       entry.navigationVersion++;
+      recordBrowserVisit(entry, url, true);
+      if (!entry.privateLogin && !entry.handoff.verification) {
+        browserHistory.setTitle(entry.historyVisit, url, page.getTitle());
+      }
       logWindowEvent(entry, 'tab.navigateInPage', 'completed');
     }
   });
@@ -638,6 +687,10 @@ function mountWindow({ id = randomUUID(), title = '新标签页', profileId, off
     }
   });
   page.on('did-finish-load', () => {
+    entry.restoringHistory = false;
+    if (!entry.privateLogin && !entry.handoff.verification) {
+      browserHistory.setTitle(entry.historyVisit, page.getURL(), page.getTitle());
+    }
     previewsPaused = false;
     if (entry.navigation?.loading) report(entry, { navigation: undefined });
     updated();
@@ -669,6 +722,7 @@ function mountWindow({ id = randomUUID(), title = '新标签页', profileId, off
   partitionSession.on('will-download', onDownload);
   page.once('destroyed', () => {
     partitionSession.off('will-download', onDownload);
+    stopVerificationObservation(entry);
     if (quitting || windows.get(id) !== entry) return;
     if (activeId === id) {
       stopScreen(entry);
@@ -695,6 +749,7 @@ function mountWindow({ id = randomUUID(), title = '新标签页', profileId, off
     if (!openingProfiles.has(profileId) && ![...windows.values()].some(other => other.profileId === profileId)) {
       try { library?.deactivate(profileId); }
       catch (error) { emit('error', error.message); }
+      void profileProxies.release(profileId);
     }
     saveWindows();
     if (!quitting) emit('state', publicState());
@@ -842,13 +897,14 @@ function checkAgentConnection(sessionId) {
 
 async function finishTask(sessionId, taskId, disconnect) {
   const temporary = temporaryProfiles.prepareFinish(sessionId, taskId, disconnect);
+  const persistent = agentProfileLeases.prepareFinish(sessionId, taskId, disconnect);
   const belongs = scope => scope?.sessionId === sessionId && (disconnect || scope.taskId === taskId);
   for (const entry of windows.values()) {
     if (!temporary.includes(entry.temporaryProfile) && !(disconnect && belongs(entry.taskScope))) continue;
     const page = entry.view.webContents;
     if (page && !page.isDestroyed() && page.isLoadingMainFrame()) page.stop();
   }
-  await Promise.allSettled(temporary.flatMap(lease => [...lease.pending]));
+  await Promise.allSettled([...temporary.flatMap(lease => [...lease.pending]), ...persistent.flatMap(lease => lease.pending)]);
   const producing = [...windows.values()].flatMap(entry => [...(entry.pendingInputs ?? [])]
     .filter(([, scope]) => belongs(scope) || belongs(entry.taskScope)).map(([operation]) => operation));
   await Promise.allSettled(producing);
@@ -860,6 +916,10 @@ async function finishTask(sessionId, taskId, disconnect) {
   }
   const completed = temporary.filter(lease => ![...windows.values()].some(entry => entry.temporaryProfile === lease));
   const released = await Promise.all(completed.map(lease => temporaryProfiles.release(lease)));
+  for (const lease of persistent) {
+    lease.release(() => entries.some(entry => entry.profileId === lease.profileId && windows.get(entry.id) === entry &&
+      (!disconnect || backgroundOwns(entry.id))));
+  }
   return temporary.length ? { ...result, temporaryProfilesReleased: released.filter(Boolean).length,
     ...(released.some(success => !success) && { temporaryProfileCleanupFailed: true }) } : result;
 }
@@ -969,6 +1029,7 @@ async function closeProfile(id) {
     throw error;
   }
   library.deactivate(id);
+  await profileProxies.release(id);
   return { closed: entries.length };
 }
 
@@ -984,6 +1045,7 @@ async function deleteProfile(id) {
   await local.clearCache();
   await local.clearCodeCaches({});
   await vault.removeProfile(id);
+  await profileProxies.save({ profileId: id, mode: 'system' });
   await library.removeProfile(id);
   collectionProfiles.delete(id);
   for (const record of affected) closedTabs.delete(record.id);
@@ -1110,12 +1172,31 @@ function publicState() {
     chromium: process.versions.chrome, platform: process.platform, activeId, profiles: items, defaultProfileId: defaultId
   };
 }
-function publicProfiles() {
+function publicProfiles(sessionId) {
   const { profiles: items, defaultId } = profiles.list();
-  return { defaultId, profiles: items.map(profile => ({ ...profile,
-    open: [...windows.values()].some(entry => entry.profileId === profile.id),
-    savedTabs: [...closedTabs.values()].filter(entry => entry.profileId === profile.id).length,
-    mode: collectionProfiles.has(profile.id) ? 'collection' : 'realtime' })) };
+  return { defaultId, profiles: items.map(profile => {
+    const owner = agentProfileLeases.owner(profile.id);
+    return { ...profile, open: [...windows.values()].some(entry => entry.profileId === profile.id),
+      savedTabs: [...closedTabs.values()].filter(entry => entry.profileId === profile.id).length,
+      mode: collectionProfiles.has(profile.id) ? 'collection' : 'realtime',
+      occupancy: owner ? { state: 'occupied', agentName: owner.name, ownedByCaller: owner.sessionId === sessionId }
+        : { state: 'idle' } };
+  }) };
+}
+
+function checkAgentProfile(profileId, sessionId) {
+  const owner = agentProfileLeases.owner(profileId);
+  if (!owner || owner.sessionId === sessionId) return;
+  const { profiles: items, defaultId } = profiles.list();
+  const profile = items.find(item => item.id === profileId);
+  const idle = items.filter(item => !agentProfileLeases.owner(item.id));
+  const alternatives = [...idle.filter(item => item.id === defaultId), ...idle.filter(item => item.id !== defaultId)]
+    .slice(0, 5).map(({ id, name }) => ({ id, name, ...(id === defaultId && { isDefault: true }) }));
+  const profileName = profile?.name || '当前资料';
+  const choices = alternatives.length ? `空闲 Profile 有 ${alternatives.map(item => `「${item.name}」`).join('、')}。` : '目前没有空闲 Profile。';
+  throw Object.assign(Error(`「${profileName}」正在由「${owner.name}」使用。${choices}需要原登录资料时请等待其释放。`), {
+    code: 'profile_busy', profileConflict: { profileId, profileName, agentName: owner.name, alternatives },
+  });
 }
 
 function setProfileMode(id, mode) {
@@ -1143,7 +1224,17 @@ async function dispatch(action, args = {}, source = 'external', client) {
 
 async function dispatchBrowser(action, args, source, client) {
   const sessionId = /^mcp-[a-f0-9-]{36}$/i.test(client?.id || '') ? client.id : undefined;
-  const accessible = entry => !entry.temporaryProfile || entry.temporaryProfile.scope.sessionId === sessionId;
+  const external = source === 'external';
+  const accessible = entry => {
+    if (entry.temporaryProfile) return entry.temporaryProfile.scope.sessionId === sessionId;
+    const owner = external && agentProfileLeases.owner(entry.profileId);
+    return !owner || owner.sessionId === sessionId;
+  };
+  const checkEntry = entry => {
+    if (external && !entry.temporaryProfile) checkAgentProfile(entry.profileId, sessionId);
+    if (!accessible(entry)) throw Error('找不到浏览器窗口。');
+  };
+  const scopeFor = taskId => ({ sessionId, name: client?.name || 'Agent', taskId });
   if (action === 'list') {
     const { profile, offset = 0, limit } = args;
     if (!Number.isSafeInteger(offset) || offset < 0 || (limit !== undefined && (!Number.isSafeInteger(limit) || limit < 1 || limit > 100))) {
@@ -1151,12 +1242,14 @@ async function dispatchBrowser(action, args, source, client) {
     }
     const selected = profile === undefined ? undefined : profiles.resolve(profile);
     if (profile !== undefined && !selected) throw Error('找不到此 Profile。');
+    if (external && selected) checkAgentProfile(selected.id, sessionId);
     return [...windows.values()].filter(entry => accessible(entry) && (!selected || selected.id === entry.profileId))
       .slice(offset, limit === undefined ? undefined : offset + limit).map(agentWindow);
   }
-  if (action === 'profiles') return publicProfiles();
+  if (action === 'profiles') return publicProfiles(sessionId);
   if (action === 'service') return { running: true, visible: host.isVisible() && !host.isMinimized(),
-    version: app.getVersion(), browser: 'chromium', chromium: process.versions.chrome };
+    version: app.getVersion(), browser: 'chromium', chromium: process.versions.chrome,
+    electron: process.versions.electron, userAgent: session.defaultSession.getUserAgent() };
   if (action === 'open') {
     checkAgentConnection(sessionId);
     const url = args.url === undefined ? 'about:blank' : webUrl(args.url);
@@ -1168,8 +1261,10 @@ async function dispatchBrowser(action, args, source, client) {
     const profile = args.newProfile === undefined ? profiles.resolve(args.profile) : await profiles.create(args.newProfile);
     if (!profile) throw Error('找不到此 Profile。');
     if (profileChanges.has(profile.id)) throw Error('此 Profile 正在打开或关闭。');
+    if (external) checkAgentProfile(profile.id, sessionId);
     if (args.newProfile !== undefined) emit('state', publicState());
-    return createWindow({ url, profileId: profile.id, offscreen: true, taskScope, external: true });
+    const open = () => createWindow({ url, profileId: profile.id, offscreen: true, taskScope, external: true });
+    return external && sessionId ? agentProfileLeases.run(profile.id, scopeFor(args.taskId), open) : open();
   }
   if (action === 'finishTask' || action === 'disconnectTaskSession') {
     if (!sessionId) throw Error('此操作只清理当前 MCP 连接创建的标签。');
@@ -1177,7 +1272,7 @@ async function dispatchBrowser(action, args, source, client) {
   }
   if (action === 'close') {
     const entry = entryFor(args.id);
-    if (!accessible(entry)) throw Error('找不到浏览器窗口。');
+    checkEntry(entry);
     return closeWindow(args.id, false, true);
   }
   if (action === 'diagnostic') return failureDiagnostics.read(args.id, args.image === true);
@@ -1187,13 +1282,24 @@ async function dispatchBrowser(action, args, source, client) {
   if (action === 'crawlRows') return crawls.rows(args);
   if (action === 'stopJob') return isCrawl(args.jobId) ? crawls.stop(args.jobId).then(crawlSummary) : jobs.stop(args.jobId);
   const entry = entryFor(args.id);
-  if (!accessible(entry)) throw Error('找不到浏览器窗口。');
-  if (entry.temporaryProfile && ['requestVerification', 'waitHandoff', 'requestCollection', 'waitCollection',
+  checkEntry(entry);
+  const execute = () => dispatchWindowAction(action, args, source, client, sessionId, entry);
+  if (!external || !sessionId || entry.temporaryProfile || !PROFILE_LEASE_ACTIONS.has(action)) return execute();
+  checkAgentConnection(sessionId);
+  const taskId = args.taskId ?? (entry.taskScope?.sessionId === sessionId ? entry.taskScope?.taskId : undefined);
+  return agentProfileLeases.run(entry.profileId, scopeFor(taskId), execute);
+}
+
+async function dispatchWindowAction(action, args, source, client, sessionId, entry) {
+  if (entry.temporaryProfile && ['requestVerification', 'waitHandoff', 'resumeVerification', 'requestCollection', 'waitCollection',
     'crawl', 'submitJob', 'resumeJob', 'rerunScript'].includes(action)) {
     throw Object.assign(Error('请在持久 Profile 中使用需要人工交接或后台续跑的任务。'), { code: 'persistent_profile_required' });
   }
   const checkLogin = () => {
     if (entry.privateLogin && source !== 'human') throw Error('此标签正在等待你登录。请交还后再继续。');
+    if (entry.handoff.verification?.observation === 'expired' && source !== 'human') {
+      throw Object.assign(Error('验证观察已超时。等用户在 Agent 对话里确认完成后，再恢复任务。'), { code: 'verification_expired' });
+    }
   };
   const readPage = callback => withWindow(entry, () => {
     checkLogin();
@@ -1203,17 +1309,32 @@ async function dispatchBrowser(action, args, source, client) {
   if (action === 'status') return { ...(source === 'human' ? publicWindow(entry) : agentWindow(entry)), jobs: allJobs(args.id) };
   if (action === 'scriptVersions') return jobs.scriptVersions(entry.id);
   if (action === 'requestVerification') {
-    if (entry.privateLogin) return { ready: false, after: entry.handoff.revision, verification: entry.handoff.verification };
+    if (entry.handoff.verification) return { ready: false, after: entry.handoff.revision, verification: entry.handoff.verification };
+    if (!validVerificationWatch(args.watch)) throw Error('验证观察需要有效的验证码与就绪选择器。');
     const reason = typeof args.reason === 'string' ? args.reason.trim().slice(0, 400) : '';
     if (args.jobId && !allJobs(entry.id).some(job => job.id === args.jobId)) throw Error('此任务不属于当前窗口。');
-    if (args.jobId && backgroundOwns(entry.id)) {
-      await dispatch('stopJob', { jobId: args.jobId });
-    }
-    const state = entry.handoff.request(reason || '需要人工验证', args.jobId);
+    if (args.jobId && entry.activeJobId && args.jobId !== entry.activeJobId) throw Error('请交接当前正在运行的后台任务。');
+    const jobId = args.jobId || entry.activeJobId;
+    const state = entry.handoff.request(reason || '需要人工验证', jobId);
+    state.verification.observation = 'watching';
+    state.verification.observationEndsAt = new Date(Date.now() + MAX_VERIFICATION_WATCH_MS).toISOString();
+    entry.feed?.stop().catch(() => {});
+    entry.pageErrors?.stop();
+    wakeTab(entry);
+    beginVerificationObservation(entry, state.verification, args.watch);
     report(entry, { status: 'waiting', realtimeActive: false });
+    const runningJobId = entry.activeJobId || jobId;
+    if (runningJobId && backgroundOwns(entry.id)) await dispatch('stopJob', { jobId: runningJobId });
     return state;
   }
   if (action === 'waitHandoff') return entry.handoff.wait(args.after, args.timeoutMs);
+  if (action === 'resumeVerification') {
+    if (entry.privateLogin || !entry.handoff.verification || args.userConfirmed !== true) {
+      throw Error('仅在用户明确确认此验证码已完成后才能恢复任务。');
+    }
+    if (!await completeVerification(entry)) throw Error('当前验证交接正在处理。');
+    return entry.handoff.receipt;
+  }
   if (action === 'requestCollection') {
     const profileName = profiles.get(entry.profileId)?.name || '当前资料';
     const instruction = `请打开「${profileName}」的工作模式设置，选择「批量采集」并点「保存工作模式」。`;
@@ -1271,12 +1392,14 @@ async function dispatchBrowser(action, args, source, client) {
   }
   if (action === 'feed') {
     return readPage(() => {
+      if (entry.handoff.verification && args.mode !== 'stop') throw Error('人工验证期间已暂停数据流。');
       if (entry.jobFeed) throw Error('当前数据流由后台任务使用。');
       entry.feed ||= new NetworkJsonTap({ engine: entry.engine });
       return entry.feed.request(args);
     });
   }
   if (action === 'pageErrors') return readPage(() => {
+    if (entry.handoff.verification && args.mode !== 'stop') throw Error('人工验证期间已暂停页面错误记录。');
     entry.pageErrors ||= new PageErrorTap(entry.view.webContents);
     return entry.pageErrors.request(args);
   });
@@ -1367,10 +1490,42 @@ async function surfaceInput(entry, input) {
   return forwardSurfaceInput(entry.engine, entry.view.getBounds(), input);
 }
 
-async function completeVerification(entry) {
+function stopVerificationObservation(entry) {
+  entry.verificationWatch?.stop();
+  entry.verificationWatch = undefined;
+}
+
+function beginVerificationObservation(entry, verification, watch) {
+  const page = entry.view.webContents;
+  const url = URL.parse(page.getURL());
+  const origin = ['http:', 'https:'].includes(url?.protocol) ? url.origin : undefined;
+  entry.verificationWatch = startVerificationWatch({
+    maxWaitMs: Math.max(0, Date.parse(verification.observationEndsAt) - Date.now()),
+    probe: () => !quitting && entry.handoff.verification === verification && !entry.privateLogin && !backgroundOwns(entry.id)
+      ? observeVerification(entry, origin, watch) : undefined,
+    onReady: () => {
+      if (!quitting && entry.handoff.verification === verification && !entry.privateLogin) {
+        void completeVerification(entry, { automatic: true }).catch(error => {
+          report(entry, { status: 'failed', task: error.message });
+        });
+      }
+    },
+    onExpired: () => {
+      if (entry.handoff.verification !== verification) return;
+      stopVerificationObservation(entry);
+      entry.agentPageWait?.abort(Error('验证观察已超时。'));
+      entry.agentPageWait = undefined;
+      entry.handoff.expireObservation();
+      report(entry, { status: 'waiting', task: '验证观察已超时。验证后请在 Agent 对话中通知继续。' });
+    },
+  });
+}
+
+async function completeVerification(entry, details) {
   if (!entry.handoff.verification || entry.finishingVerification) return false;
   entry.finishingVerification = true;
   const verification = entry.handoff.verification;
+  stopVerificationObservation(entry);
   try {
     const pendingJobId = verification.jobId;
     let resumedJobId, resumeError;
@@ -1385,7 +1540,7 @@ async function completeVerification(entry) {
       void browserSession.cookies.flushStore().catch(() => {});
       entry.privateLogin = false;
     }
-    entry.handoff.complete({ ...(resumedJobId ? { resumedJobId } : {}), ...(resumeError ? { resumeError } : {}) });
+    entry.handoff.complete({ ...details, ...(resumedJobId ? { resumedJobId } : {}), ...(resumeError ? { resumeError } : {}) });
     report(entry, { status: resumeError ? 'failed' : 'ready', task: resumeError || '' });
     return true;
   } finally { entry.finishingVerification = false; }
@@ -1443,6 +1598,14 @@ async function handleShellRequest(action, args) {
       return;
     }
     case 'profiles': return publicProfiles();
+    case 'profileProxy': {
+      if (!args.id || !profiles.get(args.id)) throw Error('请选择有效的 Profile。');
+      return profileProxies.status(args.id);
+    }
+    case 'profileProxySave': {
+      if (!args.id || !profiles.get(args.id)) throw Error('请选择有效的 Profile。');
+      return profileProxies.save({ ...args, profileId: args.id });
+    }
     case 'profileMode': return setProfileMode(args.id, args.mode);
     case 'profileOpen': return changeProfile(args.id, () => openProfile(args.id));
     case 'profileClose': return changeProfile(args.id, () => closeProfile(args.id));
@@ -1472,6 +1635,28 @@ async function handleShellRequest(action, args) {
       return result.canceled ? null : library.import(result.filePaths[0]);
     }
     case 'libraryImport': return library.import(args.file);
+    case 'browserImportSources': {
+      const sources = await discoverChromiumProfiles();
+      for (const { directory } of sources) browserImportDirectories.add(directory);
+      return sources;
+    }
+    case 'chooseBrowserImportFolder': {
+      const choice = await dialog.showOpenDialog(host, { title: '选择 Chromium 浏览器资料文件夹', properties: ['openDirectory'] });
+      const directory = choice.filePaths[0];
+      if (choice.canceled || !directory) return null;
+      browserImportDirectories.add(directory);
+      return { directory, name: path.basename(directory) };
+    }
+    case 'importBrowserData': {
+      if (!browserImportDirectories.has(args.directory) || typeof args.bookmarks !== 'boolean' || typeof args.history !== 'boolean' ||
+          (!args.bookmarks && !args.history)) throw Error('请选择资料目录和要导入的数据。');
+      const result = await importChromiumProfile(args.directory, { bookmarks: args.bookmarks, history: args.history });
+      const [saved, visits] = await Promise.all([
+        result.bookmarks.length ? library.importBookmarks(path.basename(args.directory) + ' · 已导入书签', result.bookmarks) : { count: 0 },
+        result.history.length ? browserHistory.importVisits(result.history) : 0,
+      ]);
+      return { bookmarks: saved.count, history: visits, sites: result.sites, issues: result.issues, truncated: result.truncated };
+    }
     case 'libraryRemoveExtension': return library.removeExtension(args.id);
     case 'libraryDetachExtension': return library.detachExtension(args.id, args.profileId);
     case 'libraryApply': {
@@ -1502,13 +1687,15 @@ async function handleShellRequest(action, args) {
     }
     case 'activeExtensions': return library.active(entryFor(args.id).profileId);
     case 'extensionPopup': return library.popup(args.extensionId, entryFor(args.id).profileId, profile => extensionWindow(profile, true));
-    case 'bookmarks': return library.bookmarks(entryFor(args.id).profileId);
+    case 'bookmarks': return library.bookmarks();
     case 'bookmarkAdd': {
       const entry = entryFor(args.id);
-      await library.addBookmark(entry.profileId, entry.title, entry.url);
+      if (entry.temporaryProfile) throw Error('临时资料无法添加书签。');
+      await library.addBookmark(entry.title, entry.url);
       return true;
     }
-    case 'bookmarkRemove': return library.removeBookmark(entryFor(args.id).profileId, args.bookmarkId);
+    case 'bookmarkRemove': return library.removeBookmark(args.bookmarkId);
+    case 'browserHistory': return browserHistory.list(args);
     case 'openNpcWebsite': return shell.openExternal('https://www.npctech.site/');
     case 'openExtensionSource': {
       const sources = {
@@ -1582,6 +1769,7 @@ async function handleShellRequest(action, args) {
         if (activeId !== entry.id || !pageOrigin(entry.view.webContents.getURL())) throw Error('请先打开需要登录的网站。');
         if (backgroundOwns(entry.id) || entry.finishingVerification) throw Error('请先等当前任务结束。');
         if (entry.privateLogin) return { ready: true };
+        stopVerificationObservation(entry);
         entry.privateLogin = true;
         entry.agentPageWait?.abort(Error('此标签正在等待你登录。'));
         entry.agentPageWait = undefined;
@@ -1597,7 +1785,11 @@ async function handleShellRequest(action, args) {
         return { ready: true };
       });
     }
-    case 'manual': return completeVerification(entryFor(args.id));
+    case 'manual': {
+      const entry = entryFor(args.id);
+      if (!entry.privateLogin && entry.handoff.verification?.observation === 'expired') return false;
+      return completeVerification(entry);
+    }
     case 'surfaceInput': {
       const entry = entryFor(args.id);
       if (['keyDown', 'text'].includes(args.event?.type)) diagnosticInputTabs.add(entry);
@@ -1655,7 +1847,26 @@ async function start() {
   }
   await serveDemo();
   profiles = await loadProfiles(dataPath('profiles.json'));
+  profileProxies = await loadProfileProxies(dataPath('profile-proxies.json'), safeStorage, { sessionFor: profileSession, allowLoopback: isSmoke });
+  app.on('login', (event, contents, details, authInfo, respond) => {
+    const credentials = profileProxies.credentialsFor(contents?.session, details, authInfo);
+    if (!credentials) return;
+    event.preventDefault();
+    respond(credentials.username, credentials.password);
+  });
+  browserHistory = await loadBrowserHistory(dataPath('browser-history.json'), {
+    onWriteError: error => activityLog.record({ source: 'system', action: 'browserHistory.save', phase: 'finished',
+      status: 'failed', code: identifier(error?.code) }),
+  });
   vault = await loadPasswordVault(dataPath('passwords.json'), safeStorage);
+  extensionDebugger = createExtensionDebugger({ ipcMain, tabs: () => windows.values(),
+    canControl: entry => windows.get(entry.id) === entry && !entry.closingTab && !entry.privateLogin &&
+      !entry.handoff.verification && !backgroundOwns(entry.id),
+    run: (entry, command) => withWindow(entry, () => {
+      wakeTab(entry);
+      return entry.engine.enqueue(command);
+    }),
+  });
   library = await openBrowserLibrary({ filename: dataPath('browser-library.json'), root: dataPath('extensions'),
     profileSession, isProfileOpen: id => [...windows.values()].some(entry => entry.profileId === id),
     createSettingsWindow: extensionWindow });
@@ -1683,6 +1894,7 @@ async function start() {
   });
   if (!isSmoke) startTray();
   host.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+  host.webContents.on('before-input-event', workspaceShortcut);
   host.webContents.on('will-navigate', event => event.preventDefault());
   ipcMain.handle('taskmaster:shell', (event, action, args = {}) => {
     if (event.sender !== host.webContents || event.senderFrame !== host.webContents.mainFrame) {
@@ -1702,13 +1914,27 @@ async function start() {
     browserPage: details => crawlBrowser.page(details)
   });
   await host.loadFile(path.join(__dirname, 'index.html'));
-  if (!saved) await createWindow({ title: '销售报表演示', url: '@demo' });
+  if (!saved) {
+    try { await createWindow({ title: '销售报表演示', url: '@demo' }); }
+    catch (error) {
+      if (error.code !== 'profile_proxy_unavailable') throw error;
+      emit('error', error.message);
+    }
+  }
   else {
+    const unavailableProxies = new Set();
     for (const record of existing) {
       const tab = { ...record, profileId: record.profileId || record.id };
-      if (tab.closed) closedTabs.set(tab.id, tab);
-      else await createWindow({ ...tab, restore: true });
+      if (tab.closed || unavailableProxies.has(tab.profileId)) { closedTabs.set(tab.id, { ...tab, closed: true }); continue; }
+      try { await createWindow({ ...tab, restore: true }); }
+      catch (error) {
+        if (error.code !== 'profile_proxy_unavailable') throw error;
+        unavailableProxies.add(tab.profileId);
+        closedTabs.set(tab.id, { ...tab, closed: true });
+        emit('error', error.message);
+      }
     }
+    if (unavailableProxies.size) saveWindows();
   }
   gateway = await startGateway({ dispatch, onClientActivity: recordAgentActivity, onRejected: logRejectedCommand,
     endpointFile: process.env.TASKMASTER_ENDPOINT_FILE || dataPath('endpoint.json') });
@@ -1749,12 +1975,14 @@ app.on('before-quit', event => {
   const feedStops = [];
   for (const entry of windows.values()) {
     clearTimeout(entry.activityTimer);
+    stopVerificationObservation(entry);
     entry.handoff.close();
     entry.collectionGate.close();
     if (entry.feed) feedStops.push(entry.feed.stop());
     entry.pageErrors?.stop();
   }
-  Promise.allSettled([jobs?.close(), crawls?.close(), gateway?.close(), library?.flush({ syncOpen: true }), stateWrite, ...feedStops]).finally(async () => {
+  Promise.allSettled([jobs?.close(), crawls?.close(), gateway?.close(), library?.flush({ syncOpen: true }),
+    browserHistory?.flush(), stateWrite, ...feedStops]).finally(async () => {
     crawlBrowser?.close();
     demo?.close();
     for (const entry of windows.values()) {

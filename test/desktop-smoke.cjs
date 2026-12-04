@@ -15,6 +15,7 @@ const { checkFocusInput } = require('./focus-input-smoke.cjs');
 const { checkSettingsNavigation } = require('./settings-navigation-smoke.cjs');
 const { checkConcurrency } = require('./concurrency-smoke.cjs');
 const { checkFormBatch } = require('./form-batch-smoke.cjs');
+const { checkExtensionDebugger } = require('./extension-debugger-smoke.cjs');
 
 async function until(callback, label, timeout = 7500) {
   const deadline = Date.now() + timeout;
@@ -580,7 +581,7 @@ async function checkTaskReclamation({ execute, shellRequest, windows, createWind
     const open = (client, taskId) => client.send('open', { profile: first.profileId, url: demoBase, taskId });
     const extra = await open(agent, 'first');
     const anotherTask = await open(agent, 'parallel');
-    const anotherAgent = await open(peer, 'first');
+    const anotherAgent = await peer.send('open', { newProfile: '并行独立资料', url: demoBase, taskId: 'first' });
     const manual = await createWindow({ profileId: first.profileId, url: demoBase });
     const entry = windows.get(first.id);
     await entry.view.webContents.executeJavaScript("void window.open('/sample/feed', '_blank')", true);
@@ -629,7 +630,7 @@ async function checkTaskReclamation({ execute, shellRequest, windows, createWind
   }
 }
 
-async function checkActionPopups({ gateway, createWindow, windows }) {
+async function checkActionPopups({ gateway, createWindow, windows, shellRequest }) {
   const fixture = createServer((request, response) => {
     response.setHeader('content-type', 'text/html; charset=utf-8');
     if (request.url === '/jump') return response.writeHead(302, { location: '/receipt' }).end();
@@ -657,7 +658,8 @@ async function checkActionPopups({ gateway, createWindow, windows }) {
   };
   try {
     const owned = await agent.send('open', { newProfile: '弹窗归属', url: base + '/owned', taskId: 'owned-popup' });
-    manual = await createWindow({ profileId: owned.profileId, url: base + '/manual', offscreen: true });
+    const manualProfile = await shellRequest('profileCreate', { name: '弹窗共享资料验收' });
+    manual = await createWindow({ profileId: manualProfile.id, url: base + '/manual', offscreen: true });
     const link = await request(agent, owned, 'Open owned receipt', 'link');
     const delayed = await request(peer, manual, 'Open delayed receipt', 'button', {
       taskId: 'manual-popup', operationId: 'popup-operation', waitFor: { openedWindow: true, timeoutMs: 1200 },
@@ -675,7 +677,7 @@ async function checkActionPopups({ gateway, createWindow, windows }) {
     const again = await peer.send('act', delayed);
     assert.equal(again.openedWindow.id, asynchronous.openedWindow.id);
     assert.equal(again.replayed, true);
-    await assert.rejects(agent.send('act', delayed), error => error.code === 'busy_by_agent');
+    await assert.rejects(agent.send('act', delayed), error => error.code === 'profile_busy');
 
     const script = await request(peer, manual, 'Open blank then navigate', 'button', { taskId: 'manual-popup' });
     const scripted = await peer.send('act', script);
@@ -787,6 +789,60 @@ async function checkRemoteExtensionHomepage({ shellRequest, createWindow, window
   await until(() => execute(`Boolean(document.querySelector('[data-extension-configure="${installed.id}"]'))`),
     'installed extension can be configured from the homepage');
   return { source, homepageInstall: true, installedId: result.id, version: installed.version, selectedProfile: true };
+}
+
+async function checkSharedBrowserData({ shellRequest, createWindow, windows, demoBase, gateway }) {
+  const server = createServer((request, response) => {
+    const route = new URL(request.url, 'http://fixture.invalid').pathname.slice(1);
+    response.setHeader('Content-Type', 'text/html; charset=utf-8');
+    response.end(`<title>Shared browser fixture ${route}</title><main>Fixture</main>`);
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const origin = `http://127.0.0.1:${server.address().port}`;
+  const client = makeClient(gateway.endpointFile, { identity: { id: 'mcp-' + randomUUID(), name: 'Shared data fixture' } });
+  const taskId = 'shared-data-fixture';
+  try {
+    const [alpha, beta] = await Promise.all([
+      shellRequest('profileCreate', { name: '浏览历史资料甲' }), shellRequest('profileCreate', { name: '浏览历史资料乙' }),
+    ]);
+    const first = await createWindow({ profileId: alpha.id, url: origin + '/alpha?q=kept&access_token=priv-test#hidden-test' });
+    const second = await createWindow({ profileId: beta.id, offscreen: true, url: origin + '/beta' });
+    const visits = await shellRequest('browserHistory', { query: 'shared browser fixture' });
+    assert.deepEqual(visits.map(row => row.url), [origin + '/beta', origin + '/alpha?q=kept']);
+    const report = new URL(demoBase);
+    assert.ok(!(await shellRequest('browserHistory')).some(row => new URL(row.url).origin === report.origin));
+    await client.send('open', { url: origin + '/temporary', taskId, ephemeral: true });
+    assert.deepEqual(await shellRequest('browserHistory', { query: origin + '/temporary' }), []);
+
+    const entry = windows.get(second.id);
+    entry.handoff.request('检查验证期间的历史隔离');
+    try { await entry.view.webContents.loadURL(origin + '/private-auth'); }
+    finally { await shellRequest('manual', { id: second.id }); }
+    assert.deepEqual(await shellRequest('browserHistory', { query: origin + '/private-auth' }), []);
+
+    await shellRequest('bookmarkAdd', { id: first.id });
+    const shared = (await shellRequest('bookmarks', { id: second.id })).find(row => row.personal && row.url.startsWith(origin + '/alpha'));
+    assert.ok(shared, 'the second Profile reads the first Profile bookmark');
+    await shellRequest('bookmarkRemove', { id: second.id, bookmarkId: shared.id });
+    assert.ok(!(await shellRequest('bookmarks', { id: first.id })).some(row => row.id === shared.id));
+    const importFile = path.join(app.getPath('userData'), 'shared-data-test-bookmarks.json');
+    await writeFile(importFile, JSON.stringify([{ name: 'Shared imported link', url: origin + '/imported' }]));
+    await shellRequest('libraryImport', { file: importFile });
+    assert.deepEqual((await shellRequest('bookmarks')).find(row => row.title === 'Shared imported link'),
+      { title: 'Shared imported link', url: origin + '/imported' });
+
+    const persisted = await until(async () => {
+      const saved = await readFile(path.join(app.getPath('userData'), 'browser-history.json'), 'utf8');
+      return saved.includes(origin + '/alpha?q=kept') && saved;
+    }, 'the shared history reaches disk');
+    assert.doesNotMatch(persisted, /priv-test|hidden-test|private-auth|temporary/);
+    return { sharedHistory: true, sharedBookmarks: true, privateAndTemporaryExcluded: true, durable: true };
+  } finally {
+    await client.send('finishTask', { taskId }).catch(() => {});
+    client.close();
+    server.closeAllConnections();
+    await new Promise(resolve => server.close(resolve));
+  }
 }
 
 async function checkBrowserLibrary({ shellRequest, createWindow, windows, demoBase, host, execute }) {
@@ -1246,7 +1302,14 @@ async function checkOnePasswordHandoff({ host, windows, createWindow, shellReque
     await execute('document.querySelector("#overviewLink").click()');
     await until(() => execute(`Boolean(document.querySelector('[data-window-id="${tab.id}"] .open-card'))`), 'sign-in Profile card');
     await execute(`document.querySelector('[data-window-id="${tab.id}"] .open-card').click()`);
-    await until(() => windows.get(tab.id).engine.presented, 'visible sign-in page');
+    await until(() => windows.get(tab.id).engine.presented, 'visible sign-in page').catch(async error => {
+      const entry = windows.get(tab.id);
+      const state = await shellRequest('init');
+      const shell = await execute(`({ overviewHidden: document.querySelector('#overview').hidden,
+        browserHidden: document.querySelector('#browserPanel').hidden, modal: document.querySelector('dialog:modal')?.id })`);
+      throw Error(error.message + ' ' + JSON.stringify({ active: state.activeId === tab.id, parked: entry.parked,
+        hostVisible: host.isVisible(), hostMinimized: host.isMinimized(), shell }), { cause: error });
+    });
     const before = await client.send('observe', { id: tab.id });
     assert.ok(before.elements.some(item => item.name === 'Fixture account'), 'the test login is readable before private handoff');
     await client.send('feed', { id: tab.id, mode: 'start', prefix: '/api/fixture' });
@@ -1372,6 +1435,60 @@ async function checkVisibleBrowserInput(host, page, execute) {
       'keyboard input reaches the page before any takeover');
   } finally { client.detach(); }
 }
+async function checkVerificationObservation({ gateway, windows, shellRequest }) {
+  const fixture = createServer((_request, response) => {
+    response.setHeader('content-type', 'text/html; charset=utf-8');
+    response.end('<title>Verification fixture</title><div id="challenge">Synthetic challenge</div><main id="ready" hidden><h1>Restored content</h1></main>');
+  });
+  await new Promise(resolve => fixture.listen(0, '127.0.0.1', resolve));
+  const client = makeClient(gateway.endpointFile);
+  const open = () => client.send('open', { url: `http://127.0.0.1:${fixture.address().port}/` });
+  const request = id => client.send('requestVerification', {
+    id, reason: 'Synthetic verification fixture', watch: { challengeSelector: '#challenge', readySelector: '#ready' },
+  });
+  const watched = [];
+  try {
+    const { id } = await open();
+    watched.push(id);
+    const challenge = await request(id);
+    assert.equal(challenge.verification.observation, 'watching');
+    await assert.rejects(client.send('act', { id, type: 'reload' }), /需要人工验证/);
+    const waiting = client.send('waitHandoff', { id, after: challenge.after, timeoutMs: 7000 });
+    const page = windows.get(id).view.webContents;
+    await sleep(1700);
+    await page.executeJavaScript('document.getElementById("challenge").remove(); document.getElementById("ready").hidden = false; true');
+    const auto = await waiting;
+    assert.equal(auto.ready, true);
+    assert.equal(auto.automatic, true);
+    assert.equal((await client.send('status', { id })).verification, undefined);
+
+    const second = await open();
+    watched.push(second.id);
+    const pending = await request(second.id);
+    const entry = windows.get(second.id);
+    entry.verificationWatch.stop();
+    entry.handoff.expireObservation(); // The independent clock test proves the exact 30-minute cutoff.
+    assert.deepEqual(await client.send('waitHandoff', { id: second.id, after: pending.after }), {
+      after: pending.after + 1, expired: true, ready: false,
+    });
+    await assert.rejects(client.send('observe', { id: second.id }), error => error.code === 'verification_expired');
+    await assert.rejects(client.send('resumeVerification', { id: second.id, userConfirmed: false }), /userConfirmed/);
+    assert.equal(await shellRequest('manual', { id: second.id }), false);
+    await entry.view.webContents.executeJavaScript('document.getElementById("challenge").remove(); true');
+    const resumed = await client.send('resumeVerification', { id: second.id, userConfirmed: true });
+    assert.equal(resumed.ready, true);
+    assert.equal(resumed.automatic, undefined);
+    return { blockedInput: true, resumedWithoutButton: true, expiredWaitEnds: true, explicitChatConfirmation: true };
+  } finally {
+    for (const id of watched) {
+      if (windows.get(id)?.handoff.verification) await client.send('resumeVerification', { id, userConfirmed: true }).catch(() => {});
+      await client.send('close', { id }).catch(() => {});
+    }
+    client.close();
+    await new Promise(resolve => { fixture.close(resolve); fixture.closeAllConnections(); });
+  }
+}
+
 async function smoke({ host, windows, dispatch, createWindow, shellRequest, demoBase, demoStats, gateway }) {
   const first = windows.values().next().value;
   const secondProfile = await shellRequest('profileCreate', { name: '隔离测试资料' });
@@ -1379,8 +1496,26 @@ async function smoke({ host, windows, dispatch, createWindow, shellRequest, demo
   const execute = expression => host.webContents.executeJavaScript(expression).catch(cause => {
     throw Error('Desktop expression failed: ' + expression.slice(0, 150), { cause });
   });
+  if (process.env.TASKMASTER_SMOKE_BROWSER_CHROME_ONLY === '1') {
+    const { checkBrowserChrome } = require('./browser-chrome-smoke.cjs');
+    console.log(JSON.stringify(await checkBrowserChrome({ host, windows, createWindow, shellRequest, execute, until })));
+    return;
+  }
+  if (process.env.TASKMASTER_SMOKE_PROFILE_PROXY_ONLY === '1') {
+    const { checkProfileProxy } = require('./profile-proxy-smoke.cjs');
+    console.log(JSON.stringify(await checkProfileProxy({ windows, createWindow, shellRequest, execute, until })));
+    return;
+  }
+  if (process.env.TASKMASTER_SMOKE_EXTENSION_DEBUGGER_ONLY === '1') {
+    console.log(JSON.stringify(await checkExtensionDebugger({ shellRequest, createWindow, windows, demoBase })));
+    return;
+  }
   if (process.env.TASKMASTER_SMOKE_GESTURES_ONLY === '1') {
     console.log(JSON.stringify(await checkGestures({ gateway, windows })));
+    return;
+  }
+  if (process.env.TASKMASTER_SMOKE_BROWSER_IMPORT_ONLY === '1') {
+    console.log(JSON.stringify(await require('./browser-import-smoke.cjs').checkBrowserImport({ host, windows, shellRequest })));
     return;
   }
   if (process.env.TASKMASTER_SMOKE_FOCUS_INPUT_ONLY === '1') {
@@ -1409,6 +1544,10 @@ async function smoke({ host, windows, dispatch, createWindow, shellRequest, demo
     console.log(JSON.stringify(await checkSettingsNavigation({ host, windows, createWindow, shellRequest, execute, demoBase })));
     return;
   }
+  if (process.env.TASKMASTER_SMOKE_VERIFICATION_ONLY === '1') {
+    console.log(JSON.stringify(await checkVerificationObservation({ gateway, windows, shellRequest })));
+    return;
+  }
   if (process.env.TASKMASTER_SMOKE_CONCURRENCY_ONLY === '1') {
     console.log(JSON.stringify(await checkConcurrency({ gateway, windows })));
     return;
@@ -1420,6 +1559,7 @@ async function smoke({ host, windows, dispatch, createWindow, shellRequest, demo
   if (process.env.TASKMASTER_SMOKE_RELEASE_CHECKS === '1') {
     // Measure concurrent opening before the other fixtures create profiles and consume tab capacity.
     const concurrency = await checkConcurrency({ gateway, windows });
+    const extensionDebugger = await checkExtensionDebugger({ shellRequest, createWindow, windows, demoBase });
     const nativeDialogs = await checkNativeDialogs({ gateway, windows, shellRequest, createWindow });
     const visibleOffscreenClose = await checkVisibleOffscreenClose({ gateway, windows, shellRequest, demoBase });
     const operationLog = await checkOperationLogs({ execute, gateway, windows, shellRequest });
@@ -1428,13 +1568,22 @@ async function smoke({ host, windows, dispatch, createWindow, shellRequest, demo
     const { drafts } = await checkFirstPass({ dispatch, windows });
     const gestures = await checkGestures({ gateway, windows });
     const focusInput = await checkFocusInput({ gateway, windows });
-    const actionPopups = await checkActionPopups({ gateway, createWindow, windows });
+    const actionPopups = await checkActionPopups({ gateway, createWindow, windows, shellRequest });
     const onePassword = await checkOnePasswordHandoff({ host, windows, createWindow, shellRequest, execute, gateway });
+    const verificationObservation = await checkVerificationObservation({ gateway, windows, shellRequest });
     const library = await checkBrowserLibrary({ shellRequest, createWindow, windows, demoBase, host, execute });
     const settingsNavigation = await checkSettingsNavigation({ host, windows, createWindow, shellRequest, execute, demoBase });
     const formBatch = await checkFormBatch({ gateway, windows });
-    console.log(JSON.stringify({ nativeDialogs, visibleOffscreenClose, operationLog, diagnostics, closeOutcomes,
-      drafts, gestures, focusInput, actionPopups, onePassword, library, settingsNavigation, concurrency, formBatch }));
+    const sharedBrowserData = await checkSharedBrowserData({ shellRequest, createWindow, windows, demoBase, gateway });
+    const { checkBrowserChrome } = require('./browser-chrome-smoke.cjs');
+    const browserChrome = await checkBrowserChrome({ host, windows, createWindow, shellRequest, execute, until });
+    const { checkBrowserImport } = require('./browser-import-smoke.cjs');
+    const browserImport = await checkBrowserImport({ host, windows, shellRequest });
+    const { checkProfileProxy } = require('./profile-proxy-smoke.cjs');
+    const profileProxy = await checkProfileProxy({ windows, createWindow, shellRequest, execute, until });
+    console.log(JSON.stringify({ extensionDebugger, nativeDialogs, visibleOffscreenClose, operationLog, diagnostics, closeOutcomes,
+      drafts, gestures, focusInput, actionPopups, onePassword, verificationObservation, library, settingsNavigation, concurrency,
+      formBatch, sharedBrowserData, browserChrome, browserImport, profileProxy }));
     return;
   }
   if (process.env.TASKMASTER_SMOKE_LOGS_ONLY === '1') {
@@ -1447,6 +1596,10 @@ async function smoke({ host, windows, dispatch, createWindow, shellRequest, demo
   }
   if (process.env.TASKMASTER_SMOKE_LIBRARY_ONLY === '1') {
     console.log(JSON.stringify(await checkBrowserLibrary({ shellRequest, createWindow, windows, demoBase, host, execute })));
+    return;
+  }
+  if (process.env.TASKMASTER_SMOKE_SHARED_BROWSER_DATA_ONLY === '1') {
+    console.log(JSON.stringify(await checkSharedBrowserData({ shellRequest, createWindow, windows, demoBase, gateway })));
     return;
   }
   if (process.env.TASKMASTER_SMOKE_DIALOGS_ONLY === '1') {
@@ -1863,7 +2016,7 @@ async function smoke({ host, windows, dispatch, createWindow, shellRequest, demo
   await assert.rejects(access(completed.resultFile), { code: 'ENOENT' });
   const bulkClose = await checkBulkClose({ execute, shellRequest, windows, dispatch, createWindow, demoBase });
   const taskReclamation = await checkTaskReclamation({ execute, shellRequest, windows, createWindow, demoBase, gateway, project });
-  const actionPopups = await checkActionPopups({ gateway, windows, createWindow });
+  const actionPopups = await checkActionPopups({ gateway, windows, createWindow, shellRequest });
   const nativeDialogs = await checkNativeDialogs({ gateway, windows, shellRequest, createWindow });
   const gestures = await checkGestures({ gateway, windows });
   const visibleOffscreenClose = await checkVisibleOffscreenClose({ gateway, windows, shellRequest, demoBase });

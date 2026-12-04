@@ -325,7 +325,8 @@ test('named clicks use the existing single-action route and require exact target
     assert.equal(isError, true);
     assert.match(content[0].text, /Use match with/);
   }
-  assert.deepEqual(calls, [{ action: 'act', args }, { action: 'act', args: disclosure }, { action: 'act', args }]);
+  assert.deepEqual(calls, [{ action: 'act', args }, { action: 'act', args: disclosure }, { action: 'act', args },
+    { action: 'disconnectTaskSession', args: {} }]);
 });
 
 test('CLI forwards field-bound clicks and the new single-control actions', async t => {
@@ -401,7 +402,7 @@ test('single named checkbox actions forward the desired boolean through CLI and 
   assert.ok(batch.inputSchema.properties.steps.else.items.oneOf.some(step => step.properties.type.const === 'setChecked'));
   assert.deepEqual(JSON.parse(replies.get(3).content[0].text), { ok: true, verified: true, checked: true });
   for (let id = 4; id <= requests.length; id++) assert.equal(replies.get(id).isError, true);
-  assert.deepEqual(calls, [['act', args], ['act', set]]);
+  assert.deepEqual(calls, [['act', args], ['act', set], ['disconnectTaskSession', {}]]);
 });
 
 test('file selection is a single MCP and CLI action with an explicit absolute path and recent ref', async t => {
@@ -440,7 +441,7 @@ test('file selection is a single MCP and CLI action with an explicit absolute pa
   assert.equal(act.inputSchema.properties.files.maxItems, 10);
   assert.equal(JSON.parse(resultFor(3).content[0].text).verified, true);
   for (let id = 4; id <= requests.length; id++) assert.equal(resultFor(id).isError, true);
-  assert.deepEqual(calls, [['act', { ...params, receiptOnly: true }], ['act', params]]);
+  assert.deepEqual(calls, [['act', { ...params, receiptOnly: true }], ['act', params], ['disconnectTaskSession', {}]]);
 });
 
 test('new commands share dispatch and MCP crops are images, not JSON-encoded pixels', async t => {
@@ -560,7 +561,7 @@ test('MCP toolsets advertise and accept only their own tools, with a full defaul
   ]);
   const prefix = names => names.split(' ').map(name => `browser_${name}`);
   const service = 'list profiles open close finish_task service request_collection wait_collection';
-  const handoff = ' status request_verification wait_handoff';
+  const handoff = ' status request_verification wait_handoff resume_verification';
   assert.deepEqual(interactive.names, prefix(service + ' observe find wait capture set_viewport diagnostic page_errors extract feed act batch' + handoff));
   assert.deepEqual(crawl.names, prefix(service + ' diagnostic feed' + handoff + ' crawl crawl_rows jobs wait_job resume_job stop_job'));
   assert.deepEqual(full.names, prefix(service + ' observe find wait capture set_viewport diagnostic page_errors extract feed act batch' + handoff +
@@ -586,7 +587,7 @@ test('MCP toolsets advertise and accept only their own tools, with a full defaul
   const tools = JSON.parse(interactive.line).result.tools;
   assert.equal(tools.find(entry => entry.name === 'browser_profiles').annotations.readOnlyHint, true);
   assert.equal(tools.find(entry => entry.name === 'browser_finish_task').annotations.destructiveHint, true);
-  for (const name of ['browser_open', 'browser_request_collection', 'browser_request_verification']) {
+  for (const name of ['browser_open', 'browser_request_collection', 'browser_request_verification', 'browser_resume_verification']) {
     assert.equal(tools.find(entry => entry.name === name).annotations?.readOnlyHint, undefined);
   }
   assert.equal(defaultSet.line, full.line);
@@ -665,7 +666,7 @@ test('short CLI provisions windows and sends only a collection advisory', async 
     assert.equal(result.code, 0, result.stderr);
     assert.equal(result.stdout.trim().split('\n').map(JSON.parse).find(message => message.id === 2).result.isError, true);
   }
-  assert.equal(calls.length, count);
+  assert.deepEqual(calls.slice(count), [['disconnectTaskSession', {}]]);
 });
 
 test('MCP discovery stays passive and concurrent commands share one background startup', async t => {
@@ -780,7 +781,8 @@ test('agent activity labels authenticated commands without exposing request data
   ]));
   assert.equal(first.code, 0, first.stderr);
   const associated = activity.filter(event => event.name === 'Codex');
-  assert.equal(associated.length, 4);
+  assert.equal(associated.length, 6);
+  assert.ok(associated.some(event => event.action === 'disconnectTaskSession' && event.phase === 'completed'));
   assert.equal(new Set(associated.map(event => event.id)).size, 1);
   assert.match(associated[0].id, /^mcp-[a-f\d-]{36}$/);
   assert.ok(associated.some(event => event.action === 'act' && event.windowId === 'w-second' && event.phase === 'failed'));
@@ -798,7 +800,7 @@ test('agent activity labels authenticated commands without exposing request data
   assert.equal(new Set(labelled.map(event => event.id)).size, 1);
   assert.notEqual(labelled[0].id, associated[0].id);
   assert.ok(labelled.some(event => event.action === 'open' && event.phase === 'completed' && event.windowId === 'w-opened'));
-  assert.equal(cleanupCount, 1);
+  assert.equal(cleanupCount, 2);
   assert.ok(labelled.some(event => event.action === 'requestCollection' && event.phase === 'failed'));
   assert.ok(!JSON.stringify(activity).includes('example.org'));
 

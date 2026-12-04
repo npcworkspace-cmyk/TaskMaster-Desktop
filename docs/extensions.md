@@ -29,4 +29,6 @@ Stylus 的官方 2.4.19 MV3 包在隔离测试中无法启动后台，MV2 包的
 
 维护者可更新仓库中的 [catalog/extensions.json](../catalog/extensions.json)。版本 `1` 的每个条目填写 `id`、`name`、`version`、`description`、`sourceUrl`、`packageUrl`、`bytes` 和 `sha256`。提交前，使用官方附件验证安装、设置和网页效果。应用打开目录时会在后台刷新，先核对确切版本的 GitHub 附件摘要及字节数，再展示通过校验的目录。离线或校验失败时会继续使用内置目录或上次成功读取的目录。
 
+安装并关联到常规 Profile 的扩展，如果在清单里声明 `debugger`，可通过 `chrome.debugger` 连接同一 Profile 的浏览标签。当前兼容范围包括连接、断开、标签查询、部分页面和 DOM 读写、鼠标键盘、截图及对应事件。浏览标签进入人工验证或被后台任务使用时，扩展端会收到不可操作的回执。依赖其他 Chrome 扩展 API 的插件仍需要逐项验证。
+
 已下载的同一份安装包会复用。选取其他已发布版本会下载一份独立安装包，应用到哪些 Profile 仍由用户选择。
