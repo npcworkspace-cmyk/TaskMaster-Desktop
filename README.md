@@ -4,7 +4,7 @@
 
 English · [简体中文](README.zh-CN.md) · [Download installers](https://github.com/npcworkspace-cmyk/TaskMaster-Desktop/releases/latest)
 
-TaskMaster Desktop is a local browser workspace with standard Chromium built in. You can watch your agent work, take over a window yourself, or give a profile a batch collection job to run in the background.
+TaskMaster Desktop is a standalone browser workspace for AI agents. The installer includes standard Chromium and its runtime. You can watch your agent work, take over a window yourself, or give a profile a batch collection job to run in the background.
 
 Built by **NPC**, a global PR and brand communications team. We also make **NPC Press Bridge (NPC 媒介桥)**, a workspace where brands and agencies can discover media across markets, compare placements, approve plans, and track publication. [NPC website ↗](https://www.npctech.site/) · [NPC Press Bridge ↗](https://npcpressbridge.com/)
 
@@ -30,10 +30,6 @@ Built by **NPC**, a global PR and brand communications team. We also make **NPC 
 Use the profile overview to see active jobs, reopen tabs, and find windows that need attention. Closing the main window keeps the service in the tray. The tray also offers a full exit that saves supported job checkpoints.
 
 The home screen can import extension packages and bookmark files, apply them to selected profiles, and clean up previews, caches and expired script copies. A new profile can inherit extensions, bookmarks and supported local extension settings from a configured profile. The extension support depends on the APIs available in Electron. [Electron extension support](https://www.electronjs.org/docs/latest/api/extensions)
-
-## Use it alongside Eric Task Master
-
-Both tools can live on the same computer. Each keeps its own profiles, sign-in sessions, and task history. Connect to TaskMaster Desktop over MCP and use the existing Eric Task Master CLI path for its workflows. If both launchers are called `taskmaster.cmd`, use the full path to the one you want. [Eric Task Master](https://github.com/npcworkspace-cmyk/eric-task-master)
 
 ## Develop and build
 

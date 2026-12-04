@@ -4,7 +4,7 @@
 
 简体中文 · [English](README.md) · [下载安装包](https://github.com/npcworkspace-cmyk/TaskMaster-Desktop/releases/latest)
 
-TaskMaster Desktop 是一个内置标准 Chromium 的本地浏览器工作台。你可以看着 Agent 操作，随时用自己的鼠标接手。要处理一批网页时，把对应 Profile 切到「批量采集」，任务就可以留在后台运行。
+TaskMaster Desktop 是一款独立安装的本地浏览器工作台，安装包内置标准 Chromium 和运行环境。你可以看着 Agent 操作，随时用自己的鼠标接手。要处理一批网页时，把对应 Profile 切到「批量采集」，任务就可以留在后台运行。
 
 由 **NPC 核子力文化科技** 开发。我们为品牌提供全球公关与传播服务，也做自己日常用的工具。**NPC Press Bridge（NPC 媒介桥）** 是我们的海外媒体采购与自助发稿工作台，品牌和代理商可以在同一个地方查找媒体、比较投放选项、审批方案和跟进发布。[NPC 官网 ↗](https://www.npctech.site/) · [NPC Press Bridge 媒介桥 ↗](https://npcpressbridge.com/)
 
@@ -26,10 +26,6 @@ TaskMaster Desktop 是一个内置标准 Chromium 的本地浏览器工作台。
 - **任务自动收尾。** 批量任务成功后，软件会关闭任务创建的标签。实时任务由 Agent 使用同一个 `taskId` 打开页面，并在回复前调用 `browser_finish_task` 关闭。这些操作会保留正在执行、等待验证或有未保存内容的标签。
 - **批量采集。** 每个 Profile 有自己的模式开关。项目可保留采集进度、输出和断点，需要定制离线逻辑时可以使用 MJS。
 - **人工接管。** 验证或登录需要你参与时，可在同一窗口处理，再点击「交还 Agent」。正在等待交还的 Agent 会立即收到回执。
-
-## 和 Eric Task Master 一起使用
-
-TaskMaster Desktop 与 Eric Task Master 可以装在同一台电脑上。两款工具各自保存 Profile、登录状态和任务记录。Agent 可以通过 MCP 使用桌面版，同时通过原来的 CLI 路径运行 Eric Task Master 的任务。如果两款工具都提供 `taskmaster.cmd`，用相应安装目录里的完整路径来调用。[Eric Task Master](https://github.com/npcworkspace-cmyk/eric-task-master)
 
 ## 从源码启动、测试和打包
 
