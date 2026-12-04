@@ -8,6 +8,8 @@ const start = [
 const realtime = [
   'For real-time control, use browser_find with the task or target and surrounding row, then browser_act once.',
   'Read the action receipt before deciding the next step. Use a new revision after navigation or a stale-ref error.',
+  'A native JS dialog returns native_dialog with the message in blocker. Observe again before the next action.',
+  'For a native file input, use browser_act upload with its ref, current revision, and absolute local files. When a requested download completes, read download.path and download.bytes from the receipt.',
   'Use browser_capture for a small region when page semantics do not identify the target.',
   '1. Visible rows or fields in the current, possibly signed-in tab: browser_extract.',
   '   Continue with offset equal to next, keeping the selector, fields, frame and page unchanged.',

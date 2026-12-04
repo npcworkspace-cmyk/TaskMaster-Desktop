@@ -1,0 +1,206 @@
+'use strict';
+
+const { randomUUID } = require('node:crypto');
+const { setTimeout: delay } = require('node:timers/promises');
+
+const dialogTypes = new Set(['alert', 'confirm', 'prompt']);
+
+function bridgeUnsupportedPrompt(bindingName) {
+  const notify = globalThis[bindingName];
+  const original = globalThis.prompt;
+  if (typeof notify !== 'function') return;
+  delete globalThis[bindingName];
+  if (typeof original !== 'function' || !Function.prototype.toString.call(original).includes('[native code]')) return;
+  globalThis.prompt = function (...args) {
+    try {
+      return Reflect.apply(original, this, args);
+    } catch (error) {
+      if (!(error instanceof Error) || error.message !== 'prompt() is not supported.') throw error;
+      try { notify(typeof args[0] === 'string' ? args[0].slice(0, 500) : ''); } catch {}
+      return null;
+    }
+  };
+}
+
+class NativeDialogs {
+  constructor(contents, { canKeepOpen, onChange, offscreen }) {
+    this.contents = contents;
+    this.canKeepOpen = canKeepOpen;
+    this.onChange = onChange;
+    this.waiters = new Set();
+    this.running = 0;
+    this.promptSessions = new Map();
+    if (offscreen) {
+      this.promptBinding = `__taskmasterPrompt_${randomUUID().replaceAll('-', '')}`;
+      this.promptSource = `(${bridgeUnsupportedPrompt.toString()})(${JSON.stringify(this.promptBinding)})`;
+      this.promptSessions.set(undefined, undefined);
+    }
+
+    // Electron 45.5.0's dialog bridge otherwise opens an unowned OS message
+    // box for offscreen pages, even when CDP can already dismiss the renderer.
+    const defaults = contents.rawListeners('-run-dialog');
+    for (const listener of defaults) contents.off('-run-dialog', listener);
+    contents.on('-run-dialog', (info, respond) => {
+      const dialog = this.open(info.dialogType, info.messageText);
+      if (!dialog) return respond(false, '');
+      dialog.nativeRespond = (accepted, text) => {
+        if (dialog.closed) return;
+        try { respond(accepted, text); }
+        finally { this.closeRecord(dialog); }
+      };
+      if (this.shouldDismiss() || !defaults.length) {
+        void this.dismiss(dialog).catch(() => {});
+      } else {
+        dialog.forwarded = true;
+        for (const listener of defaults) listener.call(contents, info, dialog.nativeRespond);
+      }
+    });
+    contents.debugger.on('message', (_event, method, params, sessionId) => {
+      if (this.promptBinding && method === 'Target.attachedToTarget' && params.targetInfo.type === 'iframe') {
+        this.promptSessions.set(params.sessionId, undefined);
+        if (this.promptSessions.get(undefined)) void this.preparePromptSession(params.sessionId);
+      } else if (this.promptBinding && method === 'Target.detachedFromTarget') {
+        this.promptSessions.delete(params.sessionId);
+      } else if (this.promptBinding && method === 'Runtime.bindingCalled' && params.name === this.promptBinding) {
+        if (!this.current) {
+          const dialog = this.open('prompt', params.payload);
+          dialog.cancelled = true;
+          this.closeRecord(dialog);
+        }
+      }
+      if (sessionId) return;
+      if (method === 'Page.javascriptDialogOpening') {
+        // beforeunload is handled by Electron's will-prevent-unload. Keeping
+        // that path intact prevents cleanup from discarding unsaved changes.
+        const dialog = this.open(params.type, params.message);
+        if (dialog) queueMicrotask(() => {
+          if (this.current === dialog && this.shouldDismiss()) void this.dismiss(dialog).catch(() => {});
+        });
+      } else if (method === 'Page.javascriptDialogClosed' && this.current) {
+        this.closeRecord(this.current);
+      }
+    });
+    if (this.promptBinding) contents.debugger.on('detach', () => {
+      this.promptSessions.clear();
+      this.promptSessions.set(undefined, undefined);
+    });
+    contents.on('did-start-navigation', (details, _url, sameDocument, mainFrame) => {
+      if ((details.isMainFrame ?? mainFrame) && !(details.isSameDocument ?? sameDocument)) this.clear();
+    });
+  }
+
+  shouldDismiss() {
+    return this.running > 0 || !this.canKeepOpen();
+  }
+
+  preparePromptSession(sessionId) {
+    const existing = this.promptSessions.get(sessionId);
+    if (existing) return existing;
+    const debuggerSession = this.contents.debugger;
+    const ready = Promise.resolve().then(async () => {
+      if (!debuggerSession.isAttached()) debuggerSession.attach('1.3');
+      await debuggerSession.sendCommand('Runtime.addBinding', { name: this.promptBinding }, sessionId);
+      // Electron 45.5.0 rejects window.prompt() in renderer/window_setup.cc
+      // before any native dialog event. Match that exact failure on offscreen pages.
+      await debuggerSession.sendCommand('Page.addScriptToEvaluateOnNewDocument',
+        { source: this.promptSource, runImmediately: true }, sessionId);
+    }).catch(() => {
+      if (this.promptSessions.get(sessionId) === ready) this.promptSessions.set(sessionId, undefined);
+    });
+    this.promptSessions.set(sessionId, ready);
+    return ready;
+  }
+
+  open(type, message) {
+    if (!dialogTypes.has(type)) return undefined;
+    if (this.current) return this.current;
+    const dialog = {
+      info: { kind: 'dialog', type, message: String(message ?? '').replace(/[\u0000-\u001f\u007f]/g, ' ').slice(0, 500) }
+    };
+    this.current = dialog;
+    this.last = { ...dialog.info, state: 'open' };
+    this.onChange();
+    for (const notify of this.waiters) notify(dialog);
+    return dialog;
+  }
+
+  closeRecord(dialog) {
+    dialog.closed = true;
+    if (this.current !== dialog) return;
+    this.current = undefined;
+    this.last = dialog.cancelled ? { ...dialog.info, state: 'dismissed' } : undefined;
+    this.onChange();
+  }
+
+  clear() {
+    if (this.current || !this.last) return;
+    this.last = undefined;
+    this.onChange();
+  }
+
+  async dismiss(dialog = this.current) {
+    if (!dialog || dialog.closed) return Boolean(dialog?.cancelled);
+    if (dialog.dismissal) return dialog.dismissal;
+    dialog.cancelled = true;
+    if (dialog.nativeRespond) {
+      // Cancel Electron's existing native UI, then resume the page. For an
+      // automatic alert the original MessageBox handler has not run at all.
+      if (dialog.forwarded) this.contents.emit('-cancel-dialogs', { resetState: false });
+      dialog.nativeRespond(false, '');
+      return true;
+    }
+    const debuggerSession = this.contents.debugger;
+    dialog.dismissal = Promise.race([
+      Promise.resolve().then(() => debuggerSession.sendCommand('Page.handleJavaScriptDialog', { accept: false }))
+        .then(() => true, () => false),
+      delay(750, false, { ref: false }),
+    ]).then(dismissed => {
+      if (dismissed && this.current === dialog) this.closeRecord(dialog);
+      return dismissed || dialog.closed;
+    });
+    return dialog.dismissal;
+  }
+
+  async runAction(options, perform) {
+    const started = performance.now();
+    const receipt = async (dialog, dispatched) => {
+      const dismissed = dialog.forwarded && dispatched === false ? false : await this.dismiss(dialog);
+      return {
+        ok: false, verified: false, type: options.type, code: 'native_dialog',
+        feedback: dismissed ? 'A native JavaScript dialog interrupted the action and was dismissed. Observe the page before continuing.'
+          : 'A native JavaScript dialog blocked the action. Close the tab or dismiss the dialog before continuing.',
+        blocker: { ...dialog.info, state: dismissed ? 'dismissed' : 'open' },
+        outcome: { state: dismissed ? 'dialog_dismissed' : 'awaiting_confirmation',
+          ...(dispatched === false && { dispatched: false }) },
+        elapsedMs: Math.round(performance.now() - started),
+      };
+    };
+    if (this.current) return receipt(this.current, false);
+    this.clear();
+    this.running++;
+    const interruption = new AbortController();
+    let opened;
+    const notice = Promise.withResolvers();
+    const onDialog = dialog => {
+      opened ||= dialog;
+      interruption.abort(new Error('A native dialog interrupted the browser action.'));
+      notice.resolve();
+    };
+    this.waiters.add(onDialog);
+    const work = Promise.resolve().then(async () => {
+      if (this.promptBinding) await Promise.all([...this.promptSessions.keys()].map(sessionId => this.preparePromptSession(sessionId)));
+      return perform(interruption.signal);
+    }).finally(() => { this.running--; });
+    try {
+      const result = await Promise.race([work, notice.promise]);
+      return opened ? receipt(opened) : result;
+    } catch (error) {
+      if (opened) return receipt(opened);
+      throw error;
+    } finally {
+      this.waiters.delete(onDialog);
+    }
+  }
+}
+
+module.exports = { NativeDialogs };

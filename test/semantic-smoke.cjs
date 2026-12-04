@@ -28,6 +28,15 @@ function reportSection(label, id) {
 
 function handleRequest(request, response, server) {
   response.setHeader('content-type', 'text/html; charset=utf-8');
+  if (request.url === '/checklist') {
+    response.end(`<!doctype html><title>Checklist</title>${styles}
+      <ul>
+        <li><div><input id="first-check" type="checkbox" aria-label="Toggle Todo"><label id="first-caption">Buy <span>oat milk</span></label></div></li>
+        <li><div><input id="target-check" type="checkbox" aria-label="Toggle Todo"><label for="target-check"><strong>Check</strong> invoices</label><button aria-label="Delete Todo"></button></div></li>
+        <li><div><input id="last-check" type="checkbox" aria-label="Toggle Todo"><label>Review estimates</label><label hidden>Private note</label></div></li>
+      </ul>`);
+    return;
+  }
   if (request.url === '/frame') {
     response.end(`<!doctype html><title>Identical validation frame</title>${styles}
       <form aria-label="Cycle checks">
@@ -204,8 +213,41 @@ async function acceptance() {
       matchedEvidence(result.elements[0], 'frame');
     });
     const ambiguousFrameStats = await measureFind(browser, genericFrame, sameLabel);
+
+    await page.loadURL(`${base}/checklist`);
+    snapshot = await browser.observe({ scope: 'all' });
+    const checks = snapshot.elements.filter(item => item.role === 'checkbox');
+    assert.deepEqual(checks.map(({ name, context }) => [name, context]), [
+      ['Toggle Todo', 'Buy oat milk'], ['Toggle Todo', 'Check invoices'], ['Toggle Todo', 'Review estimates'],
+    ]);
+    const checkMatch = { name: 'Toggle Todo', role: 'checkbox' };
+    const foundCheck = await browser.find({ query: checkMatch.name, role: checkMatch.role, exact: true, context: 'Check invoices' });
+    assert.equal(qualified(foundCheck).ref, checks[1].ref, JSON.stringify(foundCheck));
+    const ambiguousCheck = await browser.act({ type: 'setChecked', match: checkMatch, checked: true });
+    assert.equal(ambiguousCheck.code, 'ambiguous_target', JSON.stringify(ambiguousCheck));
+    const setCheck = await browser.act({ type: 'setChecked', match: { ...checkMatch, context: 'Check invoices' }, checked: true });
+    assert.equal(setCheck.verified, true, JSON.stringify(setCheck));
+    assert.equal(setCheck.target.context, 'Check invoices');
+    assert.deepEqual(await page.executeJavaScript(`Array.from(document.querySelectorAll('input')).map(node => node.checked)`), [false, true, false]);
+
+    const originalCommand = browser.command.bind(browser);
+    browser.command = async (...args) => {
+      const result = await originalCommand(...args);
+      if (args[0] === 'DOM.scrollIntoViewIfNeeded') {
+        await page.executeJavaScript(`document.getElementById('first-caption').textContent = 'Recycled to another item';`);
+      }
+      return result;
+    };
+    try {
+      const staleCheck = await browser.act({ type: 'setChecked', match: { ...checkMatch, context: 'Buy oat milk' }, checked: true });
+      assert.equal(staleCheck.code, 'stale_ref', JSON.stringify(staleCheck));
+      assert.deepEqual(await page.executeJavaScript(`Array.from(document.querySelectorAll('input')).map(node => node.checked)`), [false, true, false]);
+    } finally {
+      browser.command = originalCommand;
+    }
     console.log(JSON.stringify({
       source: snapshot.source, ambiguousDespiteLimitOne: true, businessContextScoped: true, namedCrossSiteFrameScoped: true,
+      checkboxSiblingLabelScoped: true, recycledCheckboxRejected: true,
       trustedClicks: { treasury: 1, settlement: 1, archiveDecoy: 0, hiddenDecoy: 0, auditDecoy: 0 },
       clickMs: { treasury: accepted.elapsedMs, settlement: validated.elapsedMs },
       repeatedFind: { approvalStats, ambiguousApprovalStats, frameStats, ambiguousFrameStats },

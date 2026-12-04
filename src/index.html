@@ -38,6 +38,7 @@
     <div class="home-actions">
       <button id="libraryLink" class="quiet" type="button" aria-controls="libraryPanel" aria-expanded="false">导入插件和书签</button>
       <button id="cleanupLink" class="quiet" type="button" aria-controls="cleanupPanel" aria-expanded="false">清理文件</button>
+      <button id="activityLogLink" class="quiet" type="button" aria-controls="activityLogPanel" aria-expanded="false">操作日志</button>
       <button id="closeAllTabs" class="quiet" type="button" title="关闭所有 Profile 当前打开的标签页" disabled>关闭全部标签</button>
       <button id="createProfile" class="solid" type="button" aria-controls="newProfileForm" aria-expanded="false"><span aria-hidden="true">＋</span> 新建 Profile</button>
     </div>
@@ -93,6 +94,25 @@
     <p class="feedback" data-notice role="status" hidden></p>
     <footer><button id="cleanupConfirm" class="solid" type="button">清理</button></footer>
   </section>
+    <section id="activityLogPanel" class="home-panel" aria-labelledby="activityLogTitle" hidden>
+      <div class="activity-log-header">
+        <h1 id="activityLogTitle">操作日志</h1>
+        <div class="record-controls">
+          <button id="activityLogRefresh" class="quiet" type="button">刷新</button>
+          <button id="activityLogFolder" class="quiet" type="button">打开日志文件夹</button>
+        </div>
+      </div>
+      <p id="activityLogStatus" class="activity-log-status helper" role="status"></p>
+      <div id="activityLogScroll" class="activity-log-scroll" tabindex="0" role="region" aria-labelledby="activityLogTitle" hidden>
+        <table class="activity-log-table" aria-labelledby="activityLogTitle">
+          <thead>
+            <tr><th scope="col">时间</th><th scope="col">来源</th><th scope="col">操作和目标</th><th scope="col">结果</th><th scope="col">耗时</th></tr>
+          </thead>
+          <tbody id="activityLogEntries"></tbody>
+        </table>
+      </div>
+      <p id="activityLogDirectory" class="activity-log-directory helper" hidden></p>
+    </section>
     <form id="newProfileForm" class="home-panel inline-form" hidden aria-label="新建 Profile">
       <label for="newProfileName">Profile 名称</label>
       <input type="text" id="newProfileName" name="name" maxlength="80" required placeholder="例如：工作账号">

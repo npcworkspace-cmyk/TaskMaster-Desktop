@@ -12,13 +12,14 @@ const { HOST, ROUTE, MAX_REQUEST, MAX_RESPONSE, CLICK_MATCH_ROLES, PROFILE_VALUE
   agentName: sanitizeAgentName, defaultEndpointFile } = require('../src/gateway.cjs');
 const { createEndpointResolver, desktopLauncher } = require('../src/client-wake.cjs');
 const { MAX_IMAGE_BYTES, MAX_IMAGE_SIDE } = require('../src/visual.cjs');
+const { MAX_UPLOAD_FILES, MAX_UPLOAD_PATH, validUploadPaths } = require('../src/file-upload.cjs');
 const { mcpGuides } = require('./mcp-guides.cjs');
 const { version } = require('../package.json');
 
 const PROTOCOLS = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05'];
 const MAX_BATCH_STEPS = 1;
 const TASK_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,79}$/;
-const RECEIPT_COMMANDS = new Set(['wait', 'click', 'click-match', 'set-checked', 'fill', 'press', 'hover', 'select-option', 'navigate', 'back', 'reload', 'scroll']);
+const RECEIPT_COMMANDS = new Set(['wait', 'click', 'click-match', 'set-checked', 'upload', 'fill', 'press', 'hover', 'select-option', 'navigate', 'back', 'reload', 'scroll']);
 const GEOMETRY_COMMANDS = new Set([...RECEIPT_COMMANDS, 'observe', 'find', 'batch']);
 const string = { type: 'string' };
 const number = { type: 'number' };
@@ -31,7 +32,10 @@ const groupName = { type: 'string', minLength: 1, maxLength: 200, description: '
 const geometry = { type: 'boolean', description: 'Include routine snapshot coordinates where available' };
 const receiptOnly = { type: 'boolean', description: 'When only confirmation is needed, return page identity without a verified snapshot. Blockers and failures keep their evidence.' };
 const integer = (minimum, maximum) => ({ type: 'integer', minimum, maximum });
-const download = { anyOf: [string, { type: 'boolean', const: true }] };
+const download = {
+  description: 'Wait for this filename or any download. A completed download returns its absolute saved path and byte count.',
+  anyOf: [string, { type: 'boolean', const: true }],
+};
 const waitCondition = { anyOf: [
   string,
   { type: 'object', additionalProperties: false, properties: { text: string, url: string, selector: string, frameId,
@@ -151,15 +155,22 @@ const tools = [
     prefix: { type: 'string', description: 'Required on start. Same-origin path such as /api/items.' },
     after: integer(0, Number.MAX_SAFE_INTEGER), limit: integer(1, 20), maxBytes: integer(512, 65536),
   }, ['id', 'mode'], true),
-  tool('browser_act', 'act', 'Execute one action on a window, verify its outcome, then decide the next action from the receipt.', {
+  tool('browser_act', 'act', 'Execute one action on a window. setChecked requires match with role checkbox and checked; omit ref and waitFor. upload selects files on a native file input using ref, current revision and files. Include waitFor.download to obtain the saved path and bytes after a download completes.', {
     id, ...actionProperties, geometry, receiptOnly,
-    type: { enum: [...actionProperties.type.enum, 'setChecked'] },
-    match: { type: 'object', description: 'Match one exact target. A named click uses waitFor. setChecked uses checked.',
+    type: { enum: [...actionProperties.type.enum, 'setChecked', 'upload'] },
+    ref: { ...actionProperties.ref, description: 'Exact element ref from a recent snapshot. Required for upload. Omit for setChecked.' },
+    revision: { ...actionProperties.revision, description: 'Current snapshot revision. Required for upload.' },
+    waitFor: { ...actionProperties.waitFor,
+      description: actionProperties.waitFor.description + ' Omit for setChecked and upload, which verify their own outcome.' },
+    match: { type: 'object', description: 'Match one exact target. A named click uses waitFor. For setChecked provide role checkbox, the exact name, and row context when names repeat.',
       additionalProperties: false, required: ['name', 'role'], properties: {
         name: { type: 'string', minLength: 1, maxLength: 200 }, role: { enum: [...CLICK_MATCH_ROLES, 'checkbox'] },
         context: groupName, frameId: { ...frameId, maxLength: 128 },
       } },
-    checked: { type: 'boolean', description: 'Desired checkbox state for setChecked' },
+    checked: { type: 'boolean', description: 'Required desired checkbox state for setChecked. Use with match and omit ref and waitFor.' },
+    files: { type: 'array', minItems: 1, maxItems: MAX_UPLOAD_FILES,
+      items: { type: 'string', minLength: 1, maxLength: MAX_UPLOAD_PATH },
+      description: 'For upload only. Explicit absolute paths to regular local files, up to 100 MiB total. Selects files without submitting the form.' },
   }, ['id', 'type']),
   tool('browser_batch', 'batch', 'Compatibility wrapper for one real-time action. Read its outcome before sending another action.', {
     id, geometry,
@@ -441,6 +452,7 @@ const usage = `TaskMaster Desktop browser commands
   click <id> <ref> [--revision <revision>] [--wait-for <text-or-json>] [--scope <text>]
   click-match <id> <name> --role <${CLICK_MATCH_ROLES.join('|')}> [--context <name>] [--frame <frame-id>] --wait-for <text-or-json>
   set-checked <id> --name <name> --checked <true|false> [--context <name>] [--frame <frame-id>] [--receipt]
+  upload <id> <ref> <absolute-path> [<absolute-path> ...] --revision <revision> [--frame <frame-id>] [--op <action-id>] [--receipt]
   fill <id> <ref> <text> [--revision <revision>]
   press <id> <Enter|Escape> [--ref <ref>] [--frame <frame-id>] [--revision <revision>] [--wait-for <text-or-json>]
   select-option <id> <ref> <value-or-label> [--label] [--revision <revision>]
@@ -521,6 +533,15 @@ function getCommand(command, positionals, values) {
     return ['requestCollection', { id: window, reason: arg }];
   }
   if (command === 'jobs' && positionals.length < 2) return ['jobs', window ? { id: window } : {}];
+  if (command === 'upload') {
+    const files = positionals.slice(2);
+    if (!window?.trim() || !arg?.trim() || !values.revision?.trim() || values['wait-for'] !== undefined || !validUploadPaths(files)) {
+      throw Error(`upload needs a window ID, ref, --revision, and 1–${MAX_UPLOAD_FILES} absolute local file paths`);
+    }
+    return ['act', { id: window, type: 'upload', ref: arg, revision: values.revision, frameId: values.frame, files,
+      operationId: values.op, scope: values.scope,
+      ...(values.geometry && { geometry: true }), ...(values.receipt && { receiptOnly: true }) }];
+  }
   if (command === 'capture') {
     if (positionals.length < 1 || positionals.length > 2 || arg === '' ||
         (arg === undefined) === (values.rect === undefined) || !values.revision) {
@@ -661,8 +682,8 @@ async function runCli(argv = process.argv.slice(2)) {
     }
     if (values.toolset !== undefined && command !== 'mcp') throw Error('--toolset is only available for mcp');
     if (values.frame !== undefined) {
-      if (!['capture', 'click-match', 'extract', 'find', 'observe', 'set-checked', 'wait', 'press'].includes(command)) {
-        throw Error('--frame is only available for capture, click-match, extract, find, observe, set-checked, wait and press');
+      if (!['capture', 'click-match', 'extract', 'find', 'observe', 'set-checked', 'upload', 'wait', 'press'].includes(command)) {
+        throw Error('--frame is only available for capture, click-match, extract, find, observe, set-checked, upload, wait and press');
       }
       if (!values.frame.trim()) throw Error('--frame requires a frame ID');
     }

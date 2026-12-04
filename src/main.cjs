@@ -19,6 +19,9 @@ const { Handoff } = require('./handoff.cjs');
 const { addressUrl, navigationFailure, webUrl } = require('./navigation.cjs');
 const { openBrowserLibrary } = require('./browser-library.cjs');
 const { removeManagedFile } = require('./managed-cleanup.cjs');
+const { NativeDialogs } = require('./native-dialogs.cjs');
+const { createActivityLog } = require('./activity-log.cjs');
+const { actionName, identifier, pageOrigin, operationDetail, trackOperation } = require('./operation-diagnostics.cjs');
 
 app.setName('TaskMaster Desktop');
 const isSmoke = process.argv.includes('--smoke') && !!process.env.TASKMASTER_DATA_DIR;
@@ -38,6 +41,7 @@ const demoStats = { crawlerMediaRequests: 0 };
 let host, jobs, crawls, crawlBrowser, gateway, demo, demoBase, activeId, layout, previewTimer;
 let profiles, vault, tray;
 let library, cleaning, previewGeneration = 0, previewsPaused = false;
+let activityLog;
 let stateWrite = Promise.resolve();
 let previewIndex = 0;
 let selectionRevision = 0;
@@ -57,7 +61,38 @@ async function saveJson(filename, data) {
   await rename(temporary, filename);
 }
 function emit(topic, data) {
+  if (topic === 'error') activityLog?.record({ source: 'system', action: 'error', phase: 'event',
+    status: 'failed', code: 'desktop_error' });
   if (host && !host.isDestroyed()) host.webContents.send('taskmaster:update', { topic, data });
+}
+
+function logWindow(entry) {
+  if (!entry) return {};
+  return { windowId: entry.id, profileId: entry.profileId,
+    profile: profiles?.get(entry.profileId)?.name, origin: pageOrigin(entry.url) };
+}
+
+function operationWindow(args, result) {
+  const entry = windows.get(args.id) || windows.get(result?.id);
+  if (entry) return logWindow(entry);
+  const profile = profiles?.get(args.profileId || args.id);
+  return profile ? { profileId: profile.id, profile: profile.name } : {};
+}
+
+function loggedOperation(source, action, args, client, run) {
+  return activityLog ? trackOperation(activityLog, {
+    source, action, args, client, windowDetails: result => operationWindow(args, result),
+  }, run) : run();
+}
+
+function logWindowEvent(entry, action, status = 'info', fields) {
+  activityLog?.record({ source: 'browser', action, phase: 'event', status, ...logWindow(entry), ...fields });
+}
+
+function logRejectedCommand({ action, args, client, code, message }) {
+  activityLog?.record({ source: client?.id?.startsWith('cli-') ? 'cli' : 'agent',
+    action: actionName(action, args), phase: 'finished', status: 'failed',
+    ...operationWindow(args), agent: client?.name, agentId: client?.id, code, message, detail: operationDetail(args) });
 }
 
 function listAgentActivity() {
@@ -107,10 +142,11 @@ function entryFor(id) {
 }
 function publicWindow(entry) {
   const { id, title, url, profileId, offscreen, batchEnabled, collectionEnabled, collectionRequest, realtimeActive, status, task, download, navigation } = entry;
+  const browserDialog = entry.engine.nativeDialogs?.last;
   return { id, title, url, profileId, profileName: profiles.get(profileId)?.name, batchEnabled, collectionEnabled,
     mode: collectionEnabled ? 'collection' : 'realtime',
     offscreen, collectionRequest, realtimeActive, verification: entry.handoff.verification, handoffRevision: entry.handoff.revision,
-    status, task, download, navigation };
+    status: browserDialog ? 'dialog' : status, task, download, navigation, ...(browserDialog && { dialog: browserDialog }) };
 }
 function report(entry, change = {}) {
   Object.assign(entry, change);
@@ -340,6 +376,17 @@ function mountWindow({ id = randomUUID(), title = '新标签页', profileId, off
   parkView(entry);
   windows.set(id, entry);
   const page = view.webContents;
+  entry.engine.nativeDialogs = new NativeDialogs(page, {
+    offscreen: entry.offscreen,
+    canKeepOpen: () => !quitting && !entry.closingTab && !entry.offscreen && !entry.externalInput &&
+      !backgroundOwns(id) && activeId === id && host.isVisible() && !host.isMinimized(),
+    onChange: () => {
+      const dialog = entry.engine.nativeDialogs?.last;
+      if (dialog) logWindowEvent(entry, 'dialog.' + dialog.type, dialog.state);
+      report(entry);
+    },
+  });
+  logWindowEvent(entry, 'tab.opened');
   const partitionSession = page.session;
   if (entry.offscreen) {
     page.setFrameRate(24);
@@ -362,7 +409,10 @@ function mountWindow({ id = randomUUID(), title = '新标签页', profileId, off
   page.on('did-fail-load', (_event, _code, reason, url, mainFrame) => {
     if (!mainFrame) return;
     const error = navigationFailure(reason);
-    if (error) report(entry, { navigation: { url, error } });
+    if (error) {
+      logWindowEvent(entry, 'tab.load', 'failed', { code: identifier(reason), origin: pageOrigin(url) });
+      report(entry, { navigation: { url, error } });
+    }
     else if (entry.navigation?.loading && entry.navigation.url === url) report(entry, { navigation: undefined });
   });
   page.setWindowOpenHandler(({ url: target, disposition }) => {
@@ -398,8 +448,21 @@ function mountWindow({ id = randomUUID(), title = '新标签页', profileId, off
     saveWindows();
   });
   const updated = () => { report(entry, { url: page.getURL() || 'about:blank' }); saveWindows(); };
-  page.on('did-navigate', updated);
-  page.on('did-navigate-in-page', updated);
+  page.on('did-navigate', () => { updated(); logWindowEvent(entry, 'tab.navigate', 'completed'); });
+  page.on('did-navigate-in-page', (_event, _url, mainFrame) => {
+    updated();
+    if (mainFrame) logWindowEvent(entry, 'tab.navigateInPage', 'completed');
+  });
+  page.on('input-event', (_event, input) => {
+    if (entry.offscreen || entry.externalInput || backgroundOwns(id)) return;
+    const type = String(input?.type).toLowerCase();
+    if (type === 'mousedown') logWindowEvent(entry, 'input.click', 'info', { detail: identifier(input.button) });
+    if (type === 'keydown' && !input.isAutoRepeat) logWindowEvent(entry, 'input.key', 'info');
+    if (type === 'mousewheel' && performance.now() - (entry.scrollLoggedAt || 0) > 400) {
+      entry.scrollLoggedAt = performance.now();
+      logWindowEvent(entry, 'input.scroll', 'info');
+    }
+  });
   page.on('did-finish-load', () => {
     previewsPaused = false;
     if (entry.navigation?.loading) report(entry, { navigation: undefined });
@@ -412,11 +475,17 @@ function mountWindow({ id = randomUUID(), title = '新标签页', profileId, off
     entry.downloads += 1;
     const name = item.getFilename().replace(/[^\p{L}\p{N}._ -]/gu, '_').slice(0, 115).replace(/[ .]+$/, '') || 'download';
     const target = path.join(app.getPath('downloads'), 'TaskMaster', randomUUID().slice(0, 8), name);
+    const started = performance.now();
+    logWindowEvent(entry, 'download', 'started');
     item.setSavePath(target);
     item.once('done', (_finished, state) => {
       entry.downloads -= 1;
-      if (state === 'completed') report(entry, { download: { name, path: target } });
+      if (state === 'completed') report(entry, { download: {
+        name, path: item.getSavePath() || target, bytes: item.getReceivedBytes()
+      } });
       else report(entry, { task: '下载未完成' });
+      logWindowEvent(entry, 'download', state, { elapsedMs: Math.round(performance.now() - started),
+        detail: 'bytes=' + item.getReceivedBytes() });
       if (!entry.downloads && entry.reclaimAfterDownload && !quitting && windows.get(id) === entry) {
         entry.reclaimAfterDownload = false;
         void closeWindow(id).catch(() => {});
@@ -433,6 +502,7 @@ function mountWindow({ id = randomUUID(), title = '新标签页', profileId, off
       layout = undefined;
     }
     windows.delete(id);
+    logWindowEvent(entry, 'tab.closed', 'completed');
     clearTimeout(entry.activityTimer);
     entry.handoff.close();
     entry.collectionGate.close();
@@ -459,12 +529,18 @@ function canClose(entry, keepTabs) {
 
 async function closeWindow(id, keepTabs = false) {
   const entry = entryFor(id);
+  const nativeDialogs = entry.engine.nativeDialogs;
+  if (nativeDialogs?.current) {
+    canClose(entry, keepTabs);
+    await nativeDialogs.dismiss();
+  }
   return withWindow(entry, async () => {
     canClose(entry, keepTabs);
     const page = entry.view.webContents;
     if (page.isDestroyed()) return { id, closed: true };
     if (keepTabs) closedTabs.set(id, { ...storedWindow(entry), closed: true });
     entry.closingTab = true;
+    await nativeDialogs?.dismiss();
     const closed = await new Promise(resolve => {
       const finish = value => {
         clearTimeout(timer);
@@ -675,6 +751,11 @@ function backgroundChanged(job) {
   }
   emit('jobs', allJobs());
   const entry = windows.get(job.windowId);
+  const progress = job.progress;
+  activityLog?.record({ source: 'job', action: isCrawl(job.id) ? 'job.crawl' : 'job.script',
+    phase: activeJob ? 'event' : 'finished', status: job.status, ...logWindow(entry), windowId: job.windowId,
+    detail: ['job=' + job.id, Number.isFinite(progress?.done) ? 'done=' + progress.done : '',
+      Number.isFinite(progress?.total) ? 'total=' + progress.total : ''].filter(Boolean).join(' · ') });
   if (entry) {
     entry.activeJobId = activeJob ? job.id : undefined;
     report(entry);
@@ -724,6 +805,12 @@ function setProfileMode(id, mode) {
 }
 
 async function dispatch(action, args = {}, source = 'external', client) {
+  const channel = source !== 'external' ? 'desktop' : client?.id?.startsWith('cli-') ? 'cli' : 'agent';
+  return loggedOperation(channel, action, args, client,
+    () => dispatchBrowser(action, args, source, client));
+}
+
+async function dispatchBrowser(action, args, source, client) {
   const sessionId = /^mcp-[a-f0-9-]{36}$/i.test(client?.id || '') ? client.id : undefined;
   if (action === 'list') {
     const { profile, offset = 0, limit } = args;
@@ -900,9 +987,26 @@ async function completeVerification(entry) {
   } finally { entry.finishingVerification = false; }
 }
 
-async function shellRequest(action, args) {
+const internalShellCalls = new Set(['init', 'layout', 'obscure', 'agentConnections', 'activityLogRecent']);
+
+async function shellRequest(action, args = {}) {
+  if (internalShellCalls.has(action) ||
+      (action === 'surfaceInput' && !['mouseReleased', 'keyDown', 'mouseWheel', 'text'].includes(args.event?.type))) {
+    return handleShellRequest(action, args);
+  }
+  return loggedOperation('desktop', action, args, undefined, () => handleShellRequest(action, args));
+}
+
+async function handleShellRequest(action, args) {
   switch (action) {
     case 'init': return publicState();
+    case 'activityLogRecent': return { entries: await activityLog.recent({ limit: args.limit }), directory: activityLog.directory };
+    case 'activityLogFolder': {
+      await mkdir(activityLog.directory, { recursive: true, mode: 0o700 });
+      const problem = await shell.openPath(activityLog.directory);
+      if (problem) throw Error('无法在文件管理器中打开操作日志。');
+      return { opened: true };
+    }
     case 'agentConnection': return agentConnection();
     case 'agentConnections': return listAgentActivity();
     case 'copyAgentConnection': {
@@ -1068,6 +1172,8 @@ function startTray() {
 }
 
 async function start() {
+  activityLog = createActivityLog(dataPath('activity-logs'));
+  activityLog.record({ source: 'system', action: 'startup', phase: 'started', status: 'started', detail: 'version=' + app.getVersion() });
   await mkdir(app.getPath('userData'), { recursive: true });
   if (isSmoke) {
     const testDownloads = dataPath('test-downloads');
@@ -1124,8 +1230,9 @@ async function start() {
       else await createWindow({ ...tab, restore: true });
     }
   }
-  gateway = await startGateway({ dispatch, onClientActivity: recordAgentActivity,
+  gateway = await startGateway({ dispatch, onClientActivity: recordAgentActivity, onRejected: logRejectedCommand,
     endpointFile: process.env.TASKMASTER_ENDPOINT_FILE || dataPath('endpoint.json') });
+  activityLog.record({ source: 'system', action: 'startup', phase: 'finished', status: 'completed' });
   emit('state', publicState());
   if (!isSmoke && !backgroundStart) host.show();
   setTimeout(() => refreshPreview(windows.values().next().value), 350);
@@ -1146,6 +1253,7 @@ app.on('before-quit', event => {
   if (quitting) return;
   event.preventDefault();
   quitting = true;
+  activityLog?.record({ source: 'system', action: 'shutdown', phase: 'started', status: 'started' });
   updateSuspendBlocker();
   tray?.destroy();
   clearInterval(previewTimer);
@@ -1156,12 +1264,18 @@ app.on('before-quit', event => {
     entry.collectionGate.close();
     if (entry.feed) feedStops.push(entry.feed.stop());
   }
-  Promise.allSettled([jobs?.close(), crawls?.close(), gateway?.close(), stateWrite, ...feedStops]).finally(() => {
+  Promise.allSettled([jobs?.close(), crawls?.close(), gateway?.close(), stateWrite, ...feedStops]).finally(async () => {
     crawlBrowser?.close();
     demo?.close();
     for (const entry of windows.values()) {
       if (!entry.view.webContents.isDestroyed()) entry.view.webContents.close();
       disposeQuietHost(entry);
+    }
+    if (activityLog) {
+      activityLog.record({ source: 'system', action: 'shutdown', phase: 'finished', status: 'completed' });
+      await Promise.race([activityLog.flush().catch(() => {}), new Promise(resolve => {
+        setTimeout(resolve, 1500).unref();
+      })]);
     }
     app.quit();
   });
@@ -1171,5 +1285,11 @@ if (app.requestSingleInstanceLock()) {
   app.on('second-instance', (_event, argv) => {
     if (!argv.includes('--background')) revealHost();
   });
-  app.whenReady().then(start).catch(error => { console.error(error); app.exit(1); });
+  app.whenReady().then(start).catch(async error => {
+    activityLog?.record({ source: 'system', action: 'startup', phase: 'finished', status: 'failed',
+      code: identifier(error?.code) || 'startup_failed' });
+    await activityLog?.flush().catch(() => {});
+    console.error(error);
+    app.exit(1);
+  });
 } else app.quit();

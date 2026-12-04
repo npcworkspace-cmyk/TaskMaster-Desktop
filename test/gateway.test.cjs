@@ -392,6 +392,7 @@ test('single named checkbox actions forward the desired boolean through CLI and 
   const act = catalog.find(tool => tool.name === 'browser_act');
   const batch = catalog.find(tool => tool.name === 'browser_batch');
   assert.ok(act.inputSchema.properties.type.enum.includes('setChecked'));
+  assert.match(act.description, /setChecked requires match with role checkbox and checked; omit ref and waitFor/);
   assert.equal(act.inputSchema.properties.checked.type, 'boolean');
   assert.ok(act.inputSchema.properties.match.properties.role.enum.includes('checkbox'));
   assert.equal(act.annotations?.readOnlyHint, undefined);
@@ -399,6 +400,45 @@ test('single named checkbox actions forward the desired boolean through CLI and 
   assert.deepEqual(JSON.parse(replies.get(3).content[0].text), { ok: true, verified: true, checked: true });
   for (let id = 4; id <= requests.length; id++) assert.equal(replies.get(id).isError, true);
   assert.deepEqual(calls, [['act', args], ['act', set]]);
+});
+
+test('file selection is a single MCP and CLI action with an explicit absolute path and recent ref', async t => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'taskmaster-upload-gateway-'));
+  const endpoint = path.join(dir, 'endpoint.json');
+  const file = path.join(dir, 'report draft.csv');
+  const calls = [];
+  const gateway = await startGateway({ endpointFile: endpoint, dispatch(action, args) {
+    calls.push([action, args]);
+    return { ok: true, verified: true, upload: { files: [{ name: 'report draft.csv', bytes: 23 }] } };
+  } });
+  t.after(async () => { await gateway.close(); await fs.rmdir(dir); });
+
+  const params = { id: 'w1', type: 'upload', ref: 'r2', revision: 'scene-3', files: [file] };
+  const cli = await runCli(endpoint, ['upload', params.id, params.ref, file, '--revision', params.revision, '--receipt']);
+  assert.equal(cli.code, 0, cli.stderr);
+  assert.equal(JSON.parse(cli.stdout).upload.files[0].name, 'report draft.csv');
+  const requests = [
+    { method: 'initialize', params: { protocolVersion: '2025-11-25' } },
+    { method: 'tools/list' },
+    ...[
+      params, { ...params, files: ['relative.csv'] }, { ...params, revision: undefined },
+      { ...params, files: [] }, { ...params, waitFor: 'some text' }, { ...params, type: 'click' },
+    ].map(args => ({ method: 'tools/call', params: { name: 'browser_act', arguments: args } })),
+    { method: 'tools/call', params: { name: 'browser_batch', arguments: {
+      id: params.id, steps: [{ type: 'upload', ref: params.ref, revision: params.revision, files: [file] }],
+    } } },
+  ];
+  const mcp = await runCli(endpoint, ['mcp'], requests.map((request, index) =>
+    JSON.stringify({ jsonrpc: '2.0', id: index + 1, ...request })).join('\n') + '\n');
+  assert.equal(mcp.code, 0, mcp.stderr);
+  const replies = mcp.stdout.trim().split('\n').map(JSON.parse);
+  const resultFor = id => replies.find(reply => reply.id === id).result;
+  const act = resultFor(2).tools.find(entry => entry.name === 'browser_act');
+  assert.ok(act.inputSchema.properties.type.enum.includes('upload'));
+  assert.equal(act.inputSchema.properties.files.maxItems, 10);
+  assert.equal(JSON.parse(resultFor(3).content[0].text).verified, true);
+  for (let id = 4; id <= requests.length; id++) assert.equal(resultFor(id).isError, true);
+  assert.deepEqual(calls, [['act', { ...params, receiptOnly: true }], ['act', params]]);
 });
 
 test('new commands share dispatch and MCP crops are images, not JSON-encoded pixels', async t => {

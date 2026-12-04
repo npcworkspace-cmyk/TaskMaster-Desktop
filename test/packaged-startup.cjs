@@ -51,4 +51,28 @@ async function verify(executable, archive) {
   }
 }
 
-verify(...process.argv.slice(2)).catch(error => { console.error(error); process.exitCode = 1; });
+async function verifyReleaseChecks(executable) {
+  const directory = await mkdtemp(join(tmpdir(), 'taskmaster-desktop-regressions-'));
+  const env = { ...process.env, TASKMASTER_DATA_DIR: directory,
+    TASKMASTER_ENDPOINT_FILE: join(directory, 'endpoint.json'), TASKMASTER_SMOKE_RELEASE_CHECKS: '1' };
+  delete env.ELECTRON_RUN_AS_NODE;
+  try {
+    const { stdout } = await run(executable, ['--smoke'], { env, windowsHide: true, timeout: 60000 });
+    const result = JSON.parse(stdout.trim().split('\n').at(-1));
+    assert.ok(result.nativeDialogs && result.operationLog?.privateDataOmitted && result.operationLog?.persisted);
+    console.log(JSON.stringify(result));
+  } catch (error) {
+    if (error.stderr) console.error(error.stderr);
+    throw error;
+  } finally {
+    await rm(directory, { recursive: true, force: true, maxRetries: 5 });
+  }
+}
+
+async function main() {
+  const [executable, archive] = process.argv.slice(2);
+  await verify(executable, archive);
+  if (process.argv.includes('--regressions')) await verifyReleaseChecks(executable);
+}
+
+main().catch(error => { console.error(error); process.exitCode = 1; });

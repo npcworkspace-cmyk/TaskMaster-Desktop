@@ -83,6 +83,20 @@ h1, h2, p { margin: 0; }
 .home-panel h2 { font-size: 15px; }
 .home-panel p + button, .home-panel > .check-row, .home-panel > footer { margin-top: 11px; }
 .home-panel footer, dialog footer { display: flex; flex-wrap: wrap; justify-content: end; gap: 8px; }
+.activity-log-header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 16px; }
+.activity-log-status { margin-block: 9px; }
+.activity-log-status.form-error { color: var(--danger); }
+.activity-log-scroll { overflow: auto; max-block-size: min(44vh, 440px); border: 1px solid var(--line); border-radius: 9px; }
+.activity-log-table { min-inline-size: 520px; inline-size: 100%; border-spacing: 0; }
+.activity-log-table thead { position: sticky; inset-block-start: 0; z-index: 1; background: var(--surface-raised); }
+.activity-log-table th, .activity-log-table td { padding: 7px 10px; border-block-end: 1px solid var(--line); text-align: start; vertical-align: top; }
+.activity-log-table tbody tr:last-child > * { border-block-end: 0; }
+.activity-log-table tbody th { position: sticky; inset-inline-start: 0; background: var(--surface); font-weight: inherit; }
+.activity-log-table thead th:first-child { position: sticky; inset-inline-start: 0; z-index: 1; background: var(--surface-raised); }
+.activity-log-table time, .activity-log-duration { white-space: nowrap; font-variant-numeric: tabular-nums; }
+.activity-log-detail { display: block; color: var(--quiet); overflow-wrap: anywhere; }
+.activity-log-result[data-status="failed"], .activity-log-result[data-status="blocked"] { color: var(--danger); }
+.activity-log-directory { margin-block-start: 9px; overflow-wrap: anywhere; }
 .setup-list { display: grid; grid-template-columns: repeat(auto-fit,minmax(235px,1fr)); gap: 8px; margin: 12px 0; }
 .setup-list details { background: var(--page); border: 1px solid var(--line); border-radius: 9px; padding: 7px 10px; }
 .setup-list p { color: var(--quiet); margin-top: 5px; }

@@ -11,7 +11,7 @@ const pendingModes = new Set();
 const modeChoices = [['realtime', '实时看屏'], ['collection', '批量采集']];
 const statusText = {
   ready: '就绪', thinking: 'Agent 判断中', acting: 'Agent 操作中', watching: '盯屏中', waiting: '等待你操作',
-  done: '已完成', failed: '有异常', manual: '手动操作', running: '后台运行',
+  done: '已完成', failed: '有异常', dialog: '网页弹窗', manual: '手动操作', running: '后台运行',
   stopping: '正在停止', stopped: '已停止', interrupted: '等待恢复', completed: '已完成', queued: '待执行',
   collecting: '采集中', 'collection-requested': '待开启采集', verification: '待验证', closed: '未打开'
 };
@@ -28,6 +28,27 @@ const agentActionText = {
   requestVerification: '请求人工验证', crawl: '提交采集', jobs: '查看任务', status: '查看状态', wait: '等待页面更新'
 };
 const agentPhaseText = { active: '处理中', running: '处理中', done: '已完成', completed: '已完成', failed: '请求失败', error: '请求失败' };
+const logSources = { agent: 'Agent', cli: '命令行', desktop: '工作台', browser: '浏览器', job: '后台任务', system: '系统' };
+const logActions = {
+  ...agentActionText,
+  startup: '启动应用', shutdown: '退出应用', error: '系统异常', activity_log_overflow: '日志容量提示',
+  'act.click': '点击网页', 'act.fill': '填写表单', 'act.press': '按键', 'act.selectOption': '选择选项',
+  'act.setChecked': '设置勾选状态', 'act.upload': '上传文件', 'act.scroll': '滚动页面',
+  'tab.opened': '打开标签页', 'tab.closed': '关闭标签页', 'tab.load': '加载页面',
+  'tab.navigate': '访问页面', 'tab.navigateInPage': '切换页面内地址',
+  'input.click': '手动点击', 'input.key': '手动按键', 'input.scroll': '手动滚动',
+  'dialog.alert': '网页提示弹窗', 'dialog.confirm': '网页确认弹窗', 'dialog.prompt': '网页输入弹窗',
+  'dialog.beforeunload': '离开页面提示', download: '下载文件',
+  'job.crawl': '批量采集', 'job.script': '脚本任务', activityLogFolder: '打开日志文件夹'
+};
+const logStatuses = {
+  ...statusText, started: '已开始', completed: '成功', failed: '失败', blocked: '已阻断', unverified: '待核验',
+  partial: '部分完成', info: '已记录', dismissed: '已关闭弹窗', accepted: '已确认', cancelled: '已取消',
+  interrupted: '已中断', pending: '等待处理'
+};
+const logDateTime = new Intl.DateTimeFormat('zh-CN', {
+  year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23'
+});
 
 function errorText(error) {
   return String(error?.message || error).replace(/^Error invoking remote method '[^']+': Error: /, '');
@@ -602,6 +623,69 @@ function updateObservedAgents(list) {
   }, 80);
 }
 
+function logLabel(labels, field) {
+  return Object.hasOwn(labels, field) ? labels[field] : field || '—';
+}
+
+function logRow(entry) {
+  const row = node('tr');
+  const timestamp = node('th');
+  timestamp.scope = 'row';
+  const time = node('time', '', logDateTime.format(new Date(entry.at)));
+  time.dateTime = entry.at;
+  timestamp.append(time);
+
+  const source = node('td', '', logLabel(logSources, entry.source));
+  if (entry.agent) source.append(node('small', 'activity-log-detail', entry.agent));
+
+  const action = node('td', '', logLabel(logActions, entry.action));
+  action.title = entry.action;
+  const target = [entry.profile, entry.title || entry.windowId, entry.origin].filter(Boolean).join(' · ');
+  if (target) {
+    const location = node('small', 'activity-log-detail', target);
+    if (entry.windowId) location.title = '标签标识 ' + entry.windowId;
+    action.append(location);
+  }
+  if (entry.detail) action.append(node('small', 'activity-log-detail', entry.detail));
+  if (entry.taskId) action.append(node('small', 'activity-log-detail', '任务 ' + entry.taskId));
+
+  const status = entry.status || entry.phase;
+  const result = node('td', 'activity-log-result', logLabel(logStatuses, status));
+  if (status) result.dataset.status = status;
+  const reason = [entry.code, entry.message || entry.error].filter(Boolean).join(' · ');
+  if (reason) result.append(node('small', 'activity-log-detail', reason));
+
+  const duration = Number.isFinite(entry.elapsedMs) ? `${entry.elapsedMs} ms` : '—';
+  row.append(timestamp, source, action, result, node('td', 'activity-log-duration', duration));
+  return row;
+}
+
+function setActivityLogStatus(text, error = false) {
+  const status = byId('activityLogStatus');
+  status.textContent = text;
+  status.classList.toggle('form-error', error);
+}
+
+async function refreshActivityLog() {
+  const button = byId('activityLogRefresh');
+  if (button.disabled) return;
+  button.disabled = true;
+  setActivityLogStatus('正在读取操作日志…');
+  try {
+    const { entries, directory } = await api.request('activityLogRecent', { limit: 100 });
+    byId('activityLogEntries').replaceChildren(...entries.map(logRow));
+    const scroll = byId('activityLogScroll');
+    scroll.hidden = !entries.length;
+    scroll.scrollTop = 0;
+    const location = byId('activityLogDirectory');
+    location.textContent = directory ? `保存位置 ${directory}` : '';
+    location.hidden = !directory;
+    setActivityLogStatus(entries.length ? `最近 ${entries.length} 条记录` : '暂无操作记录');
+  } catch (error) {
+    setActivityLogStatus(`读取操作日志失败。${errorText(error)}`, true);
+  } finally { button.disabled = false; }
+}
+
 function clearPasswordDetail() {
   passwordReadVersion += 1;
   editPasswordId = undefined;
@@ -937,6 +1021,17 @@ byId('connectAgentLink').addEventListener('click', async () => {
 });
 byId('agentGuide').addEventListener('click', () => invoke('openAgentGuide'));
 byId('download').addEventListener('click', () => invoke('openDownload', { id: active }));
+byId('activityLogLink').addEventListener('click', () => {
+  if (toggleHomePanel('activityLogLink')) void refreshActivityLog();
+});
+byId('activityLogRefresh').addEventListener('click', refreshActivityLog);
+byId('activityLogFolder').addEventListener('click', async event => {
+  const button = event.currentTarget;
+  button.disabled = true;
+  try { await api.request('activityLogFolder'); }
+  catch (error) { setActivityLogStatus(errorText(error), true); }
+  finally { button.disabled = false; }
+});
 byId('cleanupLink').addEventListener('click', () => toggleHomePanel('cleanupLink'));
 byId('cleanupConfirm').addEventListener('click', async event => {
   const button = event.currentTarget;

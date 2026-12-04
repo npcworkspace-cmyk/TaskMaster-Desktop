@@ -1,12 +1,14 @@
 'use strict';
 
 const { createHash } = require('node:crypto');
+const { isAbsolute } = require('node:path');
 const { setTimeout: delay } = require('node:timers/promises');
 const { PageSignals } = require('./page-signals.cjs');
 const { FrameSessions, flattenFrames } = require('./frame-sessions.cjs');
 const { extractionOptions, readRows, checkSelector, selectorValue } = require('./dom-read.cjs');
 const { classifyPageResource, RESOURCE_EVIDENCE_ATTRIBUTES } = require('./page-resources.cjs');
 const { canFocus, measureFocusedCandidates, focusSignature } = require('./focused-find.cjs');
+const { uploadFiles } = require('./file-upload.cjs');
 const { normalized, includesIdentity, recordIds, recordFields, rowId, rowIdentity, rowTextEvidence,
   stateField, exactRowState, readLiveRow } = require('./action-evidence.cjs');
 
@@ -155,6 +157,47 @@ function liveRegionText(node, byId) {
   return compact(parts.join(' '), 160);
 }
 
+function labelTextInOrder(label, byId) {
+  const pending = [label.nodeId];
+  const parts = [];
+  for (let visited = 0; pending.length && visited < 24; visited += 1) {
+    const node = byId.get(pending.pop());
+    if (!node || ACTIONABLE.has(node.role?.value?.toLowerCase())) continue;
+    if (!node.ignored && node.role?.value === 'StaticText') parts.push(node.name?.value || '');
+    else if (!node.ignored && node.role?.value === 'LineBreak') parts.push(' ');
+    else if (node.childIds) pending.push(...node.childIds.slice(0, 24 - visited - 1).reverse());
+  }
+  return compact(parts.join(''), 100);
+}
+
+function checkboxCaption(node, byId) {
+  if (node?.role?.value !== 'checkbox') return undefined;
+  const childIds = byId.get(node.parentId)?.childIds;
+  if (!childIds || childIds.length > 24) return undefined;
+  const siblings = childIds.map(id => byId.get(id)).filter(child => child && !child.ignored);
+  const associated = new Set((node.name?.sources || [])
+    .filter(source => ['label', 'labelfor', 'labelwrapped'].includes(source.nativeSource))
+    .flatMap(source => source.nativeSourceValue?.relatedNodes || []).map(item => item.backendDOMNodeId));
+  const isLabel = child => child?.role?.value === 'LabelText';
+  let labels;
+  if (associated.size) {
+    labels = siblings.filter(child => isLabel(child) && associated.has(child.backendDOMNodeId));
+  } else {
+    // A task label next to a single checkbox can qualify its generic accessible name.
+    const hasOtherField = siblings.some(child => {
+      const role = child.role?.value?.toLowerCase();
+      return child !== node && (FIELDS.has(role) || ['checkbox', 'combobox', 'radio', 'switch', 'listbox'].includes(role));
+    });
+    if (hasOtherField) return undefined;
+    const index = siblings.indexOf(node);
+    labels = [siblings[index - 1], siblings[index + 1]].filter(isLabel);
+  }
+  if (labels.length !== 1 || labels[0].backendDOMNodeId === undefined) return undefined;
+  const text = labelTextInOrder(labels[0], byId);
+  if (!text || labelKey(text) === labelKey(node.name?.value)) return undefined;
+  return { text, backendId: labels[0].backendDOMNodeId };
+}
+
 function axContext(node, byId) {
   const ancestors = [];
   const labels = [];
@@ -181,6 +224,11 @@ function axContext(node, byId) {
       if (label && label !== name && !labels.includes(label)) labels.push(label);
     }
     parent = byId.get(parent.parentId);
+  }
+  const caption = row ? undefined : checkboxCaption(node, byId);
+  if (caption) {
+    const path = labels.filter(label => label !== caption.text && /[\p{L}\p{N}]/u.test(label)).slice(0, 3);
+    return { text: caption.text, path, namedAncestors: [caption.text, ...namedAncestors], ancestors, row, form, caption };
   }
   return { text: labels[0], path: labels.slice(1), namedAncestors, ancestors, row, form };
 }
@@ -348,6 +396,12 @@ function downloadObserver(contents, expected, notify) {
     else return;
     item.once('done', (_event, state) => {
       download.state = state;
+      if (state === 'completed') {
+        const savedPath = item.getSavePath?.();
+        const bytes = item.getReceivedBytes?.();
+        if (typeof savedPath === 'string' && isAbsolute(savedPath)) download.path = savedPath;
+        if (Number.isSafeInteger(bytes) && bytes >= 0) download.bytes = bytes;
+      }
       notify();
       if (matches) completed.resolve();
     });
@@ -355,12 +409,14 @@ function downloadObserver(contents, expected, notify) {
   return {
     get current() { return result || observed; },
     get matched() { return !watching || result?.state === 'completed'; },
-    async wait(ms) {
+    async wait(ms, signal) {
       if (!watching || result?.state === 'completed') return;
-      let timer;
+      signal?.throwIfAborted();
+      const endTimer = new AbortController();
       try {
-        await Promise.race([completed.promise, new Promise(resolve => { timer = setTimeout(resolve, Math.max(0, ms)); })]);
-      } finally { clearTimeout(timer); }
+        const waitSignal = signal ? AbortSignal.any([signal, endTimer.signal]) : endTimer.signal;
+        await Promise.race([completed.promise, delay(Math.max(0, ms), undefined, { signal: waitSignal })]);
+      } finally { endTimer.abort(); }
     },
     attach: () => { if (watching) contents.session?.on('will-download', listener); },
     close: () => { if (watching) contents.session?.off('will-download', listener); }
@@ -666,7 +722,7 @@ class BrowserEngine {
         if (frame.id !== main.id) data.frameId = frame.id;
         elements.push({ data, backendId, frameId: frame.id, loaderId: frame.loaderId, sessionId: frame.sessionId, rootFrameId: frame.rootFrameId,
           document: frameDocument, ancestors: context.ancestors, accessibleName: node.name?.value, namedAncestors: context.namedAncestors,
-          record, formKey });
+          checkboxCaption: context.caption, record, formKey });
       }
       textByFrame.set(frame.id, frameText.join('\n'));
     }
@@ -1162,7 +1218,9 @@ class BrowserEngine {
   }
 
   async confirmCheckbox(target, expected) {
-    const { nodes } = await this.command('Accessibility.getPartialAXTree', {
+    const { nodes } = target.checkboxCaption ? await this.readFrameAX({
+      id: target.frameId, rootFrameId: target.rootFrameId, sessionId: target.sessionId,
+    }, false) : await this.command('Accessibility.getPartialAXTree', {
       backendNodeId: target.backendId, fetchRelatives: false,
     }, target.sessionId);
     const node = nodes?.find(node => !node.ignored && node.backendDOMNodeId === target.backendId);
@@ -1171,6 +1229,12 @@ class BrowserEngine {
     if (node?.role?.value !== 'checkbox' || labelKey(node.name?.value) !== labelKey(target.accessibleName) ||
         checkboxState(checked) !== expected || disabled) {
       throw contextError('state_changed', 'The checkbox changed before its state could be confirmed. Read it again.');
+    }
+    if (target.checkboxCaption) {
+      const caption = checkboxCaption(node, new Map(nodes.map(item => [item.nodeId, item])));
+      if (caption?.backendId !== target.checkboxCaption.backendId || labelKey(caption?.text) !== labelKey(target.checkboxCaption.text)) {
+        throw contextError('stale_ref', 'The checkbox label changed. Read the intended item before acting.');
+      }
     }
     await this.checkTargetDocument(target);
   }
@@ -1307,9 +1371,10 @@ class BrowserEngine {
     });
   }
 
-  async waitForBoundRow(target, original, expected, field, url, deadline) {
+  async waitForBoundRow(target, original, expected, field, url, deadline, signal) {
     const identity = rowIdentity(original);
     do {
+      signal?.throwIfAborted();
       const wakeVersion = this.signals.version;
       const version = this.signals.versionFor(target.frameId);
       const row = await this.readBoundRow(target);
@@ -1321,7 +1386,7 @@ class BrowserEngine {
         if (version === this.signals.versionFor(target.frameId)) return { row, matched };
       }
       if (performance.now() >= deadline) return null;
-      await this.signals.wait(wakeVersion, Math.min(250, deadline - performance.now()));
+      await this.signals.wait(wakeVersion, Math.min(250, deadline - performance.now()), signal);
     } while (performance.now() <= deadline);
     return null;
   }
@@ -1362,6 +1427,37 @@ class BrowserEngine {
       actions: entry ? dialogActions(current, entry) : [] };
   }
 
+  async upload(target, files, onDispatch) {
+    const selection = files.map(({ name, bytes }) => ({ name, bytes }));
+    await this.checkTargetDocument(target);
+    return this.withNode(target, async (call, objectId) => {
+      // Serialized into the target's renderer by withNode.
+      function inspectFileInput(expected) {
+        if (!this.isConnected || this.localName !== 'input' || this.type !== 'file') return null;
+        if (!expected) {
+          if (this.webkitdirectory || this.matches(':disabled') || this.closest('[aria-disabled="true"],[inert]') ||
+              !this.getClientRects().length || getComputedStyle(this).visibility !== 'visible') return null;
+          return { multiple: this.multiple };
+        }
+        const selected = this.files;
+        return Boolean(selected && selected.length === expected.length &&
+          expected.every(({ name, bytes }, index) => selected[index].name === name && selected[index].size === bytes));
+      }
+      const input = await call(inspectFileInput);
+      if (!input) throw contextError('invalid_upload_target', 'Choose a visible, enabled native file input.');
+      if (files.length > 1 && !input.multiple) {
+        throw contextError('upload_single_file', 'This input accepts a single file.');
+      }
+      onDispatch();
+      await this.command('DOM.setFileInputFiles', { objectId, files: files.map(file => file.path) }, target.sessionId);
+      if (!await call(inspectFileInput, [selection])) {
+        throw contextError('upload_unconfirmed', 'The page did not retain the requested file selection. Read its current state before retrying.');
+      }
+      await this.checkTargetDocument(target);
+      return { files: selection };
+    });
+  }
+
   async fill(target, text, nativeInput) {
     if (typeof text !== 'string' || text.length > 20000) throw contextError('invalid_text', 'Fill requires text of up to 20,000 characters.');
     return this.withNode(target, async (call) => {
@@ -1390,6 +1486,9 @@ class BrowserEngine {
   }
 
   async act(options = {}) {
+    const run = () => this.nativeDialogs
+      ? this.nativeDialogs.runAction(options, signal => this.runAction(options, signal))
+      : this.runAction(options);
     const { operationId } = options;
     if (operationId !== undefined) {
       if (typeof operationId !== 'string' || !/^[a-z\d_-]{4,120}$/i.test(operationId)) {
@@ -1397,7 +1496,7 @@ class BrowserEngine {
       }
       const fingerprint = digest([options.type, options.ref, options.url, options.text, options.revision, options.direction,
         options.amount, options.frameId, options.waitFor, options.scope, options.limit, options.since, options.fullAfter,
-        options.receiptOnly === true, options.match, options.checked, options.key, options.option]);
+        options.receiptOnly === true, options.match, options.checked, options.key, options.option, options.files]);
       const existing = this.actionReceipts.get(operationId);
       if (existing) {
         if (existing.fingerprint !== fingerprint) return { ok: false, verified: false, code: 'operation_id_conflict',
@@ -1410,19 +1509,21 @@ class BrowserEngine {
         this.actionReceipts.delete(finished[0]);
       }
       const receipt = { fingerprint };
-      receipt.promise = this.runAction(options).finally(() => { receipt.finished = true; });
+      receipt.promise = run().finally(() => { receipt.finished = true; });
       this.actionReceipts.set(operationId, receipt);
       return receipt.promise;
     }
-    return this.runAction(options);
+    return run();
   }
 
-  async runAction(options) {
+  async runAction(options, signal) {
     const start = performance.now();
     return this.enqueue(async () => {
       const { type, ref, text, url, revision, waitFor, direction, amount, match, checked, operationId, key, option } = options;
       const settingCheckbox = type === 'setChecked';
-      const selectsTarget = settingCheckbox || ['click', 'fill', 'hover', 'selectOption'].includes(type) || (type === 'press' && Boolean(ref));
+      const selectingFiles = type === 'upload';
+      const selectsTarget = settingCheckbox || ['click', 'fill', 'hover', 'selectOption', 'upload'].includes(type) ||
+        (type === 'press' && Boolean(ref));
       let attempted = false;
       let dispatched = false;
       let downloads;
@@ -1463,9 +1564,15 @@ class BrowserEngine {
           elapsedMs: Math.round(performance.now() - start) };
       };
       try {
+        signal?.throwIfAborted();
         if (!selectsTarget && !['navigate', 'back', 'reload', 'scroll', 'press'].includes(type)) {
-          throw contextError('invalid_action', 'Use click, setChecked, fill, selectOption, hover, press, navigate, back, reload, or scroll.');
+          throw contextError('invalid_action', 'Use click, setChecked, fill, selectOption, upload, hover, press, navigate, back, reload, or scroll.');
         }
+        if (selectingFiles && (typeof ref !== 'string' || !ref || typeof revision !== 'string' || !revision ||
+            match !== undefined || waitFor !== undefined)) {
+          throw contextError('invalid_upload', 'Upload takes a current ref, its revision, and absolute local files.');
+        }
+        const selectedFiles = selectingFiles ? await uploadFiles(options.files) : undefined;
         if (type === 'press' && (!Object.hasOwn(KEY_CODES, key) || (key === 'Enter' && !ref))) {
           throw contextError('invalid_target', 'Use Enter with a current control ref, or Escape with an optional ref.');
         }
@@ -1567,6 +1674,15 @@ class BrowserEngine {
           if (!ACTIONABLE.has(target.data.role) || target.data.state?.disabled === true) {
             throw contextError('not_actionable', 'This element is not an enabled control.');
           }
+          if (selectingFiles) {
+            const upload = await this.upload(target, selectedFiles, () => { attempted = dispatched = true; });
+            const receipt = { ok: true, verified: true, upload, feedback: 'The file selection was verified on the original input.' };
+            if (options.receiptOnly) return finish({ ...receipt,
+              page: { title: this.contents.getTitle(), url: this.contents.getURL(), source: before.source } });
+            const after = await this.readCurrent(false, false, before.scopedFrameId);
+            return finish({ ...receipt, snapshot: this.snapshot(after,
+              { ...snapshotOptions, since: options.fullAfter ? undefined : options.since || baseline.cacheKey }) });
+          }
           if (settingCheckbox) {
             priorChecked = checkboxState(target.data.state?.checked);
             if (priorChecked === undefined || target.data.state?.readonly === true) {
@@ -1632,6 +1748,7 @@ class BrowserEngine {
         if (type === 'click' && !explicit && target?.data.role === 'link') {
           expectedTabUrl = await this.withNode(target, call => call(linkDestination));
         }
+        signal?.throwIfAborted();
         downloads.attach();
         releaseSurface = selectsTarget || type === 'scroll' || type === 'press' ? this.nativeSurface?.() : null;
         const nativeInput = Boolean(releaseSurface) || (this.presented !== false && this.view.getVisible?.() !== false);
@@ -1699,17 +1816,18 @@ class BrowserEngine {
           }
         }
 
+        signal?.throwIfAborted();
         dispatched = type !== 'selectOption' || selection.changed;
         const deadline = performance.now() + timeout;
         const downloadOnly = Boolean(condition.download && !condition.text && !condition.url && !condition.selector);
-        if (downloadOnly) await downloads.wait(timeout);
+        if (downloadOnly) await downloads.wait(timeout, signal);
         if (options.receiptOnly === true && downloadOnly && typeof condition.download === 'string' && downloads.matched) {
           return finish({ ok: true, verified: true, feedback: 'The expected download completed.', download: downloads.current,
             ...(resolvedMatch ? { target: resolvedMatch } : {}),
             page: { title: this.contents.getTitle(), url: this.contents.getURL() } });
         }
         if (!options.fullAfter && condition.targetText && !liveBefore.hasDialog) {
-          const local = await this.waitForBoundRow(target, liveBefore, condition.targetText, boundField, before.url, deadline);
+          const local = await this.waitForBoundRow(target, liveBefore, condition.targetText, boundField, before.url, deadline, signal);
           if (local) {
             rowAfter = local.row.fields.slice(0, 8);
             textEvidence = { record: liveBefore.label, source: 'target_row', text: local.matched, ...(boundField ? { field: boundField } : {}) };
@@ -1781,7 +1899,7 @@ class BrowserEngine {
           ['fill', 'navigate', 'back', 'reload'].includes(type);
         while (conditionCanVerify && !downloadOnly && performance.now() < deadline && !outcome && !closedDialog) {
           if (modal) break;
-          await this.signals.wait(version, Math.min(this.signals.ready ? 450 : 100, deadline - performance.now()));
+          await this.signals.wait(version, Math.min(this.signals.ready ? 450 : 100, deadline - performance.now()), signal);
           version = this.signals.version;
           after = await this.readCurrent(false, false, before.scopedFrameId);
           modal = newModal();

@@ -3,6 +3,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { EventEmitter } = require('node:events');
+const path = require('node:path');
 const { BrowserEngine } = require('../src/browser.cjs');
 const { PageSignals } = require('../src/page-signals.cjs');
 
@@ -348,11 +349,14 @@ test('a requested download is verified from the matching browser view only', asy
   const session = new EventEmitter();
   browser.contents.session = session;
   const before = await browser.observe();
+  const savedReport = path.resolve('Downloads', 'TaskMaster', 'test-report', 'requested.csv');
   browser.click = async () => {
     const other = new EventEmitter();
     other.getFilename = () => 'unrelated.csv';
     const report = new EventEmitter();
     report.getFilename = () => 'requested.csv';
+    report.getSavePath = () => savedReport;
+    report.getReceivedBytes = () => 31;
     session.emit('will-download', {}, report, {});
     session.emit('will-download', {}, other, browser.contents);
     other.emit('done', {}, 'completed');
@@ -364,7 +368,7 @@ test('a requested download is verified from the matching browser view only', asy
   const response = await browser.act({ type: 'click', ref: before.elements[0].ref, revision: before.revision,
     waitFor: { download: 'requested.csv' }, receiptOnly: true });
   assert.equal(response.verified, true);
-  assert.deepEqual(response.download, { name: 'requested.csv', state: 'completed' });
+  assert.deepEqual(response.download, { name: 'requested.csv', state: 'completed', path: savedReport, bytes: 31 });
   assert.equal(response.snapshot, undefined);
   assert.equal(calls.filter(method => method === 'Accessibility.getFullAXTree').length, initialReads + 1);
   assert.equal(session.listenerCount('will-download'), 0);

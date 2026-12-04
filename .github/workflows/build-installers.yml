@@ -50,7 +50,7 @@ jobs:
         run: npm run dist:mac -- --${{ matrix.arch }} --publish never
       - name: Start the packaged Windows app
         if: runner.os == 'Windows'
-        run: node test/packaged-startup.cjs 'dist/win-unpacked/TaskMaster Desktop.exe' 'dist/win-unpacked/resources/app.asar'
+        run: node test/packaged-startup.cjs 'dist/win-unpacked/TaskMaster Desktop.exe' 'dist/win-unpacked/resources/app.asar' --regressions
       - name: Mount, verify and start the macOS app
         if: runner.os == 'macOS'
         shell: bash
@@ -68,7 +68,7 @@ jobs:
           test "$(lipo -archs "$binary")" = "$(uname -m)"
           codesign --verify --deep --strict "$bundle"
           cmp LICENSE "$bundle/Contents/Resources/LICENSE.taskmaster-desktop.txt"
-          node test/packaged-startup.cjs "$binary" "$bundle/Contents/Resources/app.asar"
+          node test/packaged-startup.cjs "$binary" "$bundle/Contents/Resources/app.asar" --regressions
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ matrix.artifact }}

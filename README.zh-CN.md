@@ -25,6 +25,7 @@ TaskMaster Desktop 是一款独立安装的本地浏览器工作台，安装包�
 - **实时看屏。** Agent 可以按任务读取控件名称、业务行和同一行的字段。执行单步点击前，浏览器检查目标和实际命中。有预期结果时，同一条调用可返回核验后的证据。
 - **任务自动收尾。** 批量任务成功后，软件会关闭任务创建的标签。实时任务由 Agent 使用同一个 `taskId` 打开页面，并在回复前调用 `browser_finish_task` 关闭。这些操作会保留正在执行、等待验证或有未保存内容的标签。
 - **批量采集。** 每个 Profile 有自己的模式开关。项目可保留采集进度、输出和断点，需要定制离线逻辑时可以使用 MJS。
+- **操作日志。** 从主页打开「操作日志」，可查看最近 100 条记录的时间、来源、Profile、操作结果、耗时和错误码，也可直接打开日志文件夹。日志在本机滚动保留，最多 16 MiB。密码、表单输入原文和网址查询参数会省略。
 - **人工接管。** 验证或登录需要你参与时，可在同一窗口处理，再点击「交还 Agent」。正在等待交还的 Agent 会立即收到回执。
 
 ## 从源码启动、测试和打包
@@ -104,7 +105,11 @@ MCP 和 CLI 默认保留遮挡等异常命中证据，省略正常命中控件�
 
 浏览器将网页原生折叠区的展开控件标为 `disclosuretriangle` 时，使用该角色和页面返回的控件名称。预期结果可指定展开后才出现的文字。
 
-复选框可以用 `set-checked <窗口ID> --name "只显示有库存" --checked true --receipt`。MCP 使用 `type: "setChecked"`、`match: {name, role: "checkbox", context?, frameId?}` 和布尔值 `checked`。浏览器确认唯一控件和当前选中状态，必要时点击一次，并回传核验过的状态。控件已经处于目标状态时，回传 `changed: false`。
+复选框可以用 `set-checked <窗口ID> --name "只显示有库存" --checked true --receipt`。MCP 使用 `type: "setChecked"`、`match: {name, role: "checkbox", context?, frameId?}` 和布尔值 `checked`，省略 `ref` 和 `waitFor`。同名复选框可按快照中的同行文字填写 `context`。浏览器确认唯一控件和当前选中状态，必要时点击一次，并回传核验过的状态。控件已经处于目标状态时，回传 `changed: false`。
+
+为原生文件选择框选文件时，用 `browser_act` 的 `type: "upload"`，传当前的 `ref`、`revision` 和本机绝对路径数组 `files`。一次最多 10 个文件，总大小不超过 100 MiB。单选输入框可选一个文件。回执会核对文件名称和大小，提交表单是下一步操作。下载可以用 `waitFor: {download: "report.csv"}` 核验，完成回执含 `download.path` 和 `download.bytes`。
+
+Agent 操作触发原生 `alert`、`confirm` 或 `prompt` 时，软件会取消弹窗并回传 `native_dialog` 和弹窗文字。拿到回执后先重新读取页面。网页的未保存内容提示仍由关闭标签的保护流程处理。
 
 只需确认结果时，可在单步动作或 `wait` 上使用 `--receipt`，MCP 参数为 `receiptOnly: true`。已验证结果返回页面网址、标题和当前版本。遇到未验证、遮挡或弹窗时，回复保留可用的页面证据。下一步还要判断页面内容时，使用默认回包。
 

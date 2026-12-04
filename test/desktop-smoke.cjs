@@ -141,6 +141,172 @@ async function checkBulkClose({ execute, shellRequest, windows, dispatch, create
   assert.equal(reopened.id, savedTab.id, 'global close preserves a Profile already closed with a saved session');
   return { profileCard: true, expandedProfile: true, allProfiles: true, protectedTab: true, savedSession: true };
 }
+async function checkOperationLogs({ execute, gateway, windows, shellRequest }) {
+  const fixture = createServer((_request, response) => {
+    response.setHeader('Content-Type', 'text/html; charset=utf-8');
+    response.end('<title>Activity log fixture</title><label>Private value<input id="private-value"></label>');
+  });
+  await new Promise(resolve => fixture.listen(0, '127.0.0.1', resolve));
+  const origin = 'http://127.0.0.1:' + fixture.address().port;
+  const privateValue = 'private-value-' + randomUUID();
+  const identity = { id: 'mcp-' + randomUUID(), name: 'Activity log test' };
+  const client = makeClient(gateway.endpointFile, { identity });
+  const taskId = 'activity-log-fixture';
+  const profile = await shellRequest('profileCreate', { name: '日志测试资料' });
+  const openLogFolder = shell.openPath;
+  let openedFolder;
+  try {
+    const tab = await client.send('open', { url: origin + '/?secret=' + privateValue, profile: profile.id, taskId });
+    const response = await client.send('find', { id: tab.id, query: 'Private value' });
+    const target = response.elements.find(element => element.name === 'Private value');
+    assert.ok(target, JSON.stringify(response));
+    const filled = await client.send('act', { id: tab.id, type: 'fill', ref: target.ref, revision: response.revision,
+      text: privateValue, receiptOnly: true });
+    assert.equal(filled.verified, true, JSON.stringify(filled));
+    assert.equal(await windows.get(tab.id).view.webContents.executeJavaScript('document.querySelector("input").value'), privateValue);
+    await assert.rejects(client.send('act', { id: tab.id, type: 'setChecked', ref: target.ref, checked: true,
+      waitFor: { text: privateValue } }), /named checkbox/);
+    await client.send('finishTask', { taskId });
+
+    const { entries, directory } = await shellRequest('activityLogRecent', { limit: 200 });
+    const mine = entries.filter(row => row.agentId === identity.id);
+    const completed = mine.find(row => row.action === 'act.fill' && row.phase === 'finished');
+    assert.ok(completed, JSON.stringify(mine));
+    const started = mine.find(row => row.requestId === completed.requestId && row.phase === 'started');
+    assert.ok(started && started.id < completed.id);
+    assert.equal(completed.status, 'completed');
+    assert.equal(completed.agent, identity.name);
+    assert.equal(completed.profileId, profile.id);
+    assert.equal(completed.windowId, tab.id);
+    assert.equal(completed.origin, origin);
+    assert.ok(Number.isInteger(completed.elapsedMs));
+    assert.ok(mine.some(row => row.action === 'act.setChecked' && row.code === 'invalid_arguments'));
+    assert.ok(entries.some(row => row.windowId === tab.id && row.action === 'tab.navigate' && row.status === 'completed'));
+    assert.ok(entries.some(row => row.windowId === tab.id && row.action === 'tab.closed'));
+    const persisted = await readFile(path.join(directory, 'activity.jsonl'), 'utf8');
+    assert.ok(!persisted.includes(privateValue));
+    assert.ok(JSON.parse(persisted.trimEnd().split('\n').at(-1)).id >= completed.id);
+
+    await execute('document.querySelector("#overviewLink").click()');
+    await execute('document.querySelector("#activityLogLink").click()');
+    await until(() => execute('!document.querySelector("#activityLogPanel").hidden && ' +
+      'document.querySelector("#activityLogEntries").textContent.includes("Activity log test")'), 'activity log on the homepage');
+    shell.openPath = async folder => { openedFolder = folder; return ''; };
+    await execute('document.querySelector("#activityLogFolder").click()');
+    await until(() => openedFolder, 'open activity log folder');
+    assert.equal(openedFolder, directory);
+    return { homepage: true, agentEvents: mine.length, privateDataOmitted: true, persisted: true };
+  } finally {
+    shell.openPath = openLogFolder;
+    await client.send('finishTask', { taskId }).catch(() => {});
+    client.close();
+    fixture.closeAllConnections();
+    await new Promise(resolve => fixture.close(resolve));
+  }
+}
+
+async function checkNativeDialogs({ gateway, windows, shellRequest, createWindow }) {
+  const profile = await shellRequest('profileCreate', { name: '网页弹窗验收' });
+  const fixture = createServer((request, response) => {
+    response.setHeader('Content-Type', 'text/html; charset=utf-8');
+    if (request.url === '/healthy') return response.end('<h1>Healthy sibling</h1>');
+    if (request.url === '/unsaved') return response.end(`<button onclick="window.onbeforeunload = e => { e.preventDefault(); e.returnValue = true }; this.nextElementSibling.textContent = 'Editing draft'">Edit</button><span>Ready</span>`);
+    response.end(`<title>Native JS fixture</title><main>
+      <button onclick="alert('Native alert'); document.body.dataset.alert = 'continued'">Trigger alert</button>
+      <button onclick="document.body.dataset.confirm = String(confirm('Native confirmation'))">Trigger confirm</button>
+      <button onclick="document.body.dataset.prompt = String(prompt('Native prompt', 'placeholder'))">Trigger prompt</button>
+      </main>`);
+  });
+  await new Promise(resolve => fixture.listen(0, '127.0.0.1', resolve));
+  const base = 'http://127.0.0.1:' + fixture.address().port;
+  const identity = { id: 'mcp-' + randomUUID(), name: 'Native dialog test' };
+  const client = makeClient(gateway.endpointFile, { identity });
+  const desktopDialogs = require('electron/main').dialog;
+  const originalBox = desktopDialogs.showMessageBox;
+  let shown = 0, cancelledUI = 0;
+  desktopDialogs.showMessageBox = (...args) => {
+    shown++;
+    const { signal } = args.at(-1);
+    return new Promise(resolve => signal.addEventListener('abort', () => {
+      cancelledUI++;
+      resolve({ response: 1, checkboxChecked: false });
+    }, { once: true }));
+  };
+  const open = (url, taskId) => client.send('open', { url: base + url, profile: profile.id, taskId });
+  const click = async (id, name, options = {}) => {
+    const observed = await client.send('observe', { id });
+    const target = observed.elements.find(item => item.role === 'button' && item.name === name);
+    assert.ok(target, name);
+    return client.send('act', { id, type: 'click', ref: target.ref, revision: observed.revision, ...options });
+  };
+  try {
+    const taskId = 'native-js-dialogs';
+    const tab = await open('/', taskId);
+    const sibling = await open('/healthy', taskId);
+    assert.equal(tab.offscreen, true);
+    const page = windows.get(tab.id).view.webContents;
+    const timings = {};
+    for (const [type, message, expected] of [
+      ['alert', 'Native alert', 'continued'],
+      ['confirm', 'Native confirmation', 'false'],
+      ['prompt', 'Native prompt', 'null'],
+    ]) {
+      const started = performance.now();
+      const receipt = await click(tab.id, 'Trigger ' + type, { waitFor: { text: 'Unreachable result', timeoutMs: 15000 } });
+      timings[type] = Math.round(performance.now() - started);
+      assert.ok(timings[type] < 5000, JSON.stringify({ type, timings, receipt }));
+      assert.equal(receipt.ok, false);
+      assert.equal(receipt.verified, false);
+      assert.equal(receipt.code, 'native_dialog');
+      assert.deepEqual(receipt.blocker, { kind: 'dialog', type, message, state: 'dismissed' });
+      const refreshStarted = performance.now();
+      const recovered = await client.send('observe', { id: tab.id });
+      assert.ok(performance.now() - refreshStarted < 2000, 'the interrupted result wait released the browser queue');
+      assert.ok(recovered.elements.some(item => item.name === 'Trigger confirm'));
+      assert.equal((await client.send('status', { id: tab.id })).status, 'dialog');
+      const listed = (await client.send('list', { profile: tab.profileId })).find(item => item.id === tab.id);
+      assert.deepEqual(listed.dialog, receipt.blocker);
+      assert.equal(await page.executeJavaScript('document.body.dataset.' + type), expected);
+    }
+    assert.equal(shown, 0, 'automation does not open an OS message box');
+    const closing = performance.now();
+    assert.deepEqual(await client.send('finishTask', { taskId }), { closed: 2, skipped: [] });
+    assert.ok(performance.now() - closing < 6000, 'task cleanup was not blocked by a dismissed dialog');
+    assert.ok(!windows.has(tab.id) && !windows.has(sibling.id));
+
+    const human = await createWindow({ url: base, profileId: tab.profileId });
+    await shellRequest('select', { id: human.id });
+    const humanPage = windows.get(human.id).view.webContents;
+    await humanPage.executeJavaScript("setTimeout(() => alert('Manual alert'), 0); void 0");
+    await until(() => shown === 1, 'a foreground human alert can still open');
+    assert.equal((await client.send('status', { id: human.id })).dialog.state, 'open');
+    const blocked = await client.send('act', { id: human.id, type: 'press', key: 'Enter' });
+    assert.equal(blocked.code, 'native_dialog');
+    assert.equal(blocked.blocker.state, 'open');
+    assert.equal(blocked.outcome.dispatched, false);
+    assert.equal(cancelledUI, 0, 'an agent action preserves the foreground dialog already open for a person');
+    assert.equal((await client.send('close', { id: human.id })).closed, true);
+    assert.equal(cancelledUI, 1, 'closing the tab also dismissed the native UI');
+
+    const draft = await open('/unsaved', 'guarded-draft');
+    const saved = await click(draft.id, 'Edit', { waitFor: { text: 'Editing draft', timeoutMs: 2500 } });
+    assert.equal(saved.verified, true, JSON.stringify(saved));
+    const guarded = await client.send('finishTask', { taskId: 'guarded-draft' });
+    assert.equal(guarded.closed, 0);
+    assert.match(guarded.skipped[0].reason, /未保存/);
+    assert.ok(windows.has(draft.id));
+    await windows.get(draft.id).view.webContents.executeJavaScript('window.onbeforeunload = null; void 0');
+    assert.deepEqual(await client.send('finishTask', { taskId: 'guarded-draft' }), { closed: 1, skipped: [] });
+    return { alert: true, confirmCancelled: true, promptCancelled: true, closeAfterDialog: true,
+      manualDialogsPreserved: true, unsavedPreserved: true, timings };
+  } finally {
+    desktopDialogs.showMessageBox = originalBox;
+    client.close();
+    fixture.closeAllConnections();
+    await new Promise(resolve => fixture.close(resolve));
+  }
+}
+
 async function checkAddressNavigation({ execute, shellRequest, createWindow, windows, dispatch }) {
   const fixture = createServer((request, response) => {
     if (request.url === '/broken') return request.socket.destroy();
@@ -554,6 +720,20 @@ async function smoke({ host, windows, dispatch, createWindow, shellRequest, demo
   const execute = expression => host.webContents.executeJavaScript(expression).catch(cause => {
     throw Error('Desktop expression failed: ' + expression.slice(0, 150), { cause });
   });
+  if (process.env.TASKMASTER_SMOKE_RELEASE_CHECKS === '1') {
+    const nativeDialogs = await checkNativeDialogs({ gateway, windows, shellRequest, createWindow });
+    const operationLog = await checkOperationLogs({ execute, gateway, windows, shellRequest });
+    console.log(JSON.stringify({ nativeDialogs, operationLog }));
+    return;
+  }
+  if (process.env.TASKMASTER_SMOKE_LOGS_ONLY === '1') {
+    console.log(JSON.stringify(await checkOperationLogs({ execute, gateway, windows, shellRequest })));
+    return;
+  }
+  if (process.env.TASKMASTER_SMOKE_DIALOGS_ONLY === '1') {
+    console.log(JSON.stringify(await checkNativeDialogs({ gateway, windows, shellRequest, createWindow })));
+    return;
+  }
   if (process.env.TASKMASTER_SMOKE_LINKS_ONLY === '1') {
     console.log(JSON.stringify(await checkForegroundLinks({ shellRequest, createWindow, windows, execute, dispatch, host })));
     return;
@@ -729,12 +909,19 @@ async function smoke({ host, windows, dispatch, createWindow, shellRequest, demo
   await first.view.webContents.executeJavaScript(`document.querySelector('[data-month="11"]').addEventListener('click',
     event => { window.agentClickTrust = event.isTrusted; }, { once: true }); void 0`);
   const downloadTarget = await dispatch('find', { id: first.id, query: '下载 11 月销售报表', role: 'button', limit: 1 });
-  const downloaded = await dispatch('act', { id: first.id, type: 'click', ref: downloadTarget.elements[0].ref,
-    revision: downloadTarget.revision, waitFor: { download: 'sales-11.csv', timeoutMs: 2500 } });
+  const downloadClient = makeClient(gateway.endpointFile);
+  const downloaded = await downloadClient.send('act', { id: first.id, type: 'click', ref: downloadTarget.elements[0].ref,
+    revision: downloadTarget.revision, receiptOnly: true,
+    waitFor: { download: 'sales-11.csv', timeoutMs: 2500 } }).finally(() => downloadClient.close());
   assert.equal(downloaded.verified, true, JSON.stringify(downloaded));
   assert.equal(await first.view.webContents.executeJavaScript('window.agentClickTrust'), true);
   await until(() => first.download, 'verified download');
-  assert.match(await readFile(first.download.path, 'utf8'), /11,Online,88000/);
+  assert.equal(downloaded.download.name, 'sales-11.csv');
+  assert.ok(path.isAbsolute(downloaded.download.path), JSON.stringify(downloaded.download));
+  assert.equal(downloaded.download.path, first.download.path);
+  const downloadedFile = await readFile(downloaded.download.path);
+  assert.equal(downloaded.download.bytes, downloadedFile.length);
+  assert.match(downloadedFile.toString('utf8'), /11,Online,88000/);
 
    const program = path.join(__dirname, '..', 'tools', 'taskmaster.cjs');
   const { stdout } = await promisify(execFile)(process.execPath, [program, '--agent', '验收 Agent', 'observe', second.id], {
@@ -952,12 +1139,15 @@ async function smoke({ host, windows, dispatch, createWindow, shellRequest, demo
   await assert.rejects(access(completed.resultFile), { code: 'ENOENT' });
   const bulkClose = await checkBulkClose({ execute, shellRequest, windows, dispatch, createWindow, demoBase });
   const taskReclamation = await checkTaskReclamation({ execute, shellRequest, windows, createWindow, demoBase, gateway, project });
+  const nativeDialogs = await checkNativeDialogs({ gateway, windows, shellRequest, createWindow });
+  const operationLog = await checkOperationLogs({ execute, gateway, windows, shellRequest });
   console.log(JSON.stringify({
     chromium: process.versions.chrome, desktopWindows: 2, sameLabelControls: candidates.length,
     snapshotMode: unchanged.mode, validatedDownloads: 2,
     backgroundScope: 'manual-per-profile', jobStatus: completed.status, quietTrustedClick: true, directPageInput: true,
     scriptVersions: true, handoffNotification: true, automaticCheckpointResume: true, agentMonitoring: true,
-    profileWorkspaces: true, addressNavigation, mcpHomepage: true, realtimeOutcomes, firstPass, library, linkNavigation, cleanup, bulkClose, taskReclamation,
+    profileWorkspaces: true, addressNavigation, mcpHomepage: true, realtimeOutcomes, firstPass, library, linkNavigation, cleanup,
+    bulkClose, taskReclamation, nativeDialogs, operationLog,
     snapshotBackend: original.source, rawAxBytes: original.metrics.rawAxBytes,
     compactSnapshotBytes: original.metrics.payloadBytes,
     unchangedSnapshotBytes: Buffer.byteLength(JSON.stringify(unchanged)), compactSnapshotMs: original.elapsedMs,

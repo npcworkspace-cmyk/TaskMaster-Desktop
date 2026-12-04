@@ -6,6 +6,7 @@ const os = require('node:os');
 const fs = require('node:fs/promises');
 const { randomBytes, timingSafeEqual } = require('node:crypto');
 const { SNAPSHOT_ACTIONS, RECEIPT_ACTIONS, projectBrowserResponse } = require('./browser-response.cjs');
+const { MAX_UPLOAD_FILES, validUploadPaths } = require('./file-upload.cjs');
 
 const HOST = '127.0.0.1';
 const ROUTE = '/command';
@@ -109,6 +110,18 @@ function validateServiceAction(action, args) {
       !nonemptyText(args.id) || args.id.length > 128 || !nonemptyText(args.reason) || args.reason.length > COLLECTION_REASON_LIMIT)) {
     return 'requestCollection expects a window ID and a reason of up to 400 characters';
   }
+  if (action === 'act' && args.type === 'upload') {
+    const { id, ref, revision, frameId, files, scope, operationId } = args;
+    if (Object.keys(args).some(key => !['id', 'type', 'ref', 'revision', 'frameId', 'files', 'scope', 'operationId'].includes(key)) ||
+        !nonemptyText(id) || id.length > 128 || !nonemptyText(ref) || ref.length > 128 ||
+        !nonemptyText(revision) || revision.length > 128 || !optionalText(frameId, 128) ||
+        !optionalText(scope, 150) || !optionalText(operationId, 120) ||
+        !validUploadPaths(files)) {
+      return `Use upload with a current ref and revision and 1–${MAX_UPLOAD_FILES} absolute local file paths.`;
+    }
+  } else if (Object.hasOwn(args, 'files')) {
+    return 'Use files with a single upload action.';
+  }
 }
 
 function validMatch(match, roles) {
@@ -127,7 +140,7 @@ function validClickMatch(args) {
       waitFor.download === true || nonemptyText(waitFor.download)));
 }
 
-async function startGateway({ dispatch, endpointFile = defaultEndpointFile(), onClientActivity }) {
+async function startGateway({ dispatch, endpointFile = defaultEndpointFile(), onClientActivity, onRejected }) {
   if (typeof dispatch !== 'function') throw new TypeError('dispatch must be a function');
   await fs.mkdir(path.dirname(endpointFile), { recursive: true, mode: 0o700 });
 
@@ -165,58 +178,78 @@ async function startGateway({ dispatch, endpointFile = defaultEndpointFile(), on
     });
     request.on('end', async () => {
       if (response.writableEnded || response.destroyed) return;
+      const client = headerClient(request.headers);
+      let rejectedAction = 'request', rejectedArgs = {};
+      const recordRejection = (code, message) => {
+        try { onRejected?.({ action: rejectedAction, args: rejectedArgs, client, code, message }); }
+        catch { /* Diagnostics may not change a command's response. */ }
+      };
+      const invalid = message => {
+        recordRejection('invalid_arguments', message);
+        reply(response, 400, { error: message });
+      };
       let command;
       try {
         command = JSON.parse(Buffer.concat(chunks).toString('utf8'));
       } catch {
-        reply(response, 400, { error: 'Expected a JSON command' });
+        invalid('Expected a JSON command');
         return;
       }
       const { action, args = {} } = command || {};
       if (!ACTIONS.has(action) || !args || typeof args !== 'object' || Array.isArray(args)) {
-        reply(response, 400, { error: 'Unknown or invalid browser command' });
+        invalid('Unknown or invalid browser command');
         return;
       }
+      rejectedAction = action;
+      rejectedArgs = args;
       const { geometry, receiptOnly, ...browserArgs } = args;
       if (geometry !== undefined && (typeof geometry !== 'boolean' || !SNAPSHOT_ACTIONS.has(action))) {
-        reply(response, 400, { error: 'geometry must be a boolean on observe, find, act, wait, or batch' });
+        invalid('geometry must be a boolean on observe, find, act, wait, or batch');
         return;
       }
       if (receiptOnly !== undefined && (typeof receiptOnly !== 'boolean' || !RECEIPT_ACTIONS.has(action))) {
-        reply(response, 400, { error: 'receiptOnly must be a boolean on act or wait' });
+        invalid('receiptOnly must be a boolean on act or wait');
         return;
       }
       const serviceError = validateServiceAction(action, browserArgs);
       if (serviceError) {
-        reply(response, 400, { error: serviceError });
+        invalid(serviceError);
         return;
       }
       if (action === 'find' && ((browserArgs.exact !== undefined && typeof browserArgs.exact !== 'boolean') ||
           (browserArgs.task !== undefined && typeof browserArgs.task !== 'boolean') ||
           (browserArgs.context !== undefined && (typeof browserArgs.context !== 'string' ||
             !browserArgs.context.trim() || browserArgs.context.length > 200)))) {
-        reply(response, 400, { error: 'find expects boolean exact and task flags and a nonempty context of up to 200 characters' });
+        invalid('find expects boolean exact and task flags and a nonempty context of up to 200 characters');
         return;
       }
       if (action === 'act' && browserArgs.type === 'setChecked') {
         if (!validMatch(browserArgs.match, ['checkbox']) || typeof browserArgs.checked !== 'boolean' ||
             Object.hasOwn(browserArgs, 'ref') || Object.hasOwn(browserArgs, 'waitFor')) {
-          reply(response, 400, { error: 'Use a named checkbox and a boolean checked value for setChecked. The action verifies its own outcome.' });
+          invalid('Use a named checkbox and a boolean checked value for setChecked. The action verifies its own outcome.');
           return;
         }
       } else if (Object.hasOwn(browserArgs, 'checked')) {
-        reply(response, 400, { error: 'Use checked with a single setChecked action' });
+        invalid('Use checked with a single setChecked action');
         return;
       } else if (Object.hasOwn(browserArgs, 'match') && (action !== 'act' || !validClickMatch(browserArgs))) {
-        reply(response, 400, { error: 'Use match with one named button, link, or disclosuretriangle and an explicit waitFor outcome. Supply exactly one target.' });
+        invalid('Use match with one named button, link, or disclosuretriangle and an explicit waitFor outcome. Supply exactly one target.');
         return;
       }
-      if (action === 'batch' && Array.isArray(browserArgs.steps) &&
-          browserArgs.steps.some(step => step && (Object.hasOwn(step, 'match') || Object.hasOwn(step, 'checked') || step.type === 'setChecked'))) {
-        reply(response, 400, { error: 'Use match with a single click or setChecked action' });
-        return;
+      if (action === 'batch' && Array.isArray(browserArgs.steps)) {
+        if (browserArgs.steps.some(step => step && (Object.hasOwn(step, 'files') || step.type === 'upload'))) {
+          invalid('Use browser_act for upload.');
+          return;
+        }
+        if (browserArgs.steps.some(step => step &&
+            (Object.hasOwn(step, 'match') || Object.hasOwn(step, 'checked') || step.type === 'setChecked'))) {
+          invalid('Use match with a single click or setChecked action');
+          return;
+        }
       }
-      const client = headerClient(request.headers);
+      response.once('close', () => {
+        if (!response.writableEnded) recordRejection('client_disconnected', 'The caller disconnected during the browser command.');
+      });
       const notify = (phase, openedId) => {
         if (!client || typeof onClientActivity !== 'function') return;
         const windowId = activityWindow(browserArgs.id) || activityWindow(openedId);
