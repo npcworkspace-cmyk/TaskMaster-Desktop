@@ -18,6 +18,7 @@ const { startGateway } = require('./gateway.cjs');
 const { loadProfiles } = require('./profiles.cjs');
 const { loadProfileProxies } = require('./profile-proxies.cjs');
 const { requestProfileExit } = require('./profile-proxy-transport.cjs');
+const { createUserAgentLab } = require('./user-agent-lab.cjs');
 const { historyUrl, loadBrowserHistory } = require('./browser-history.cjs');
 const { createTemporaryProfiles } = require('./temporary-profiles.cjs');
 const { createAgentProfileLeases, PROFILE_LEASE_ACTIONS } = require('./agent-profile-leases.cjs');
@@ -63,6 +64,7 @@ let extensionDebugger;
 let activityLog;
 const temporaryProfiles = createTemporaryProfiles(partition => session.fromPartition(partition, { cache: false }));
 const agentProfileLeases = createAgentProfileLeases();
+const userAgentLab = createUserAgentLab();
 const navigationAdmission = createNavigationAdmission();
 const mib = 1024 ** 2;
 const externalTabLimit = Math.min(64, Math.max(20, Math.floor(totalmem() / (420 * mib))));
@@ -1676,6 +1678,9 @@ async function handleShellRequest(action, args) {
     case 'init': return publicState();
     case 'defaultBrowserStatus': return defaultBrowserStatus();
     case 'openDefaultBrowserSettings': return openDefaultBrowserSettings();
+    case 'uaLabPrepare': return userAgentLab.prepare(args);
+    case 'uaLabVerify': return userAgentLab.verify(args);
+    case 'uaLabOpen': return userAgentLab.open(args);
     case 'activityLogRecent': return { entries: await activityLog.recent({ limit: args.limit }), directory: activityLog.directory };
     case 'activityLogFolder': {
       await mkdir(activityLog.directory, { recursive: true, mode: 0o700 });
@@ -2150,6 +2155,7 @@ app.on('before-quit', event => {
   activityLog?.record({ source: 'system', action: 'shutdown', phase: 'started', status: 'started' });
   updateSuspendBlocker();
   tray?.destroy();
+  userAgentLab.close();
   clearInterval(previewTimer);
   const feedStops = [];
   for (const entry of windows.values()) {

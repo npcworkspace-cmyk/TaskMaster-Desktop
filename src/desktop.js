@@ -26,6 +26,7 @@ let agentActivityVersion = 0, agentActivityTimer;
 let profileToDelete, librarySelection;
 let profileSettingsId, modeProfileId, extensionSettings, extensionRemoval;
 let profileProxyEditor;
+let uaLabProofOrigin;
 let libraryLoadVersion = 0;
 let libraryCatalog = [];
 const extensionWork = new Set();
@@ -1000,6 +1001,101 @@ function setNotice(scope, message, error = false) {
   notice.hidden = !message;
 }
 
+const uaLabPresets = {
+  chrome: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36',
+  iphone: 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_3 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.3 Mobile/15E148 Safari/604.1'
+};
+
+function paintUaLabProof(proof) {
+  uaLabProofOrigin = proof?.origin;
+  byId('uaLabProof').hidden = !proof;
+  byId('uaLabProofUrl').textContent = proof?.proofUrl || '';
+  byId('uaLabProofText').textContent = proof?.proofText || '';
+  byId('uaLabSubmit').textContent = proof ? '验证并预览' : '打开预览';
+}
+
+function uaLabNotice(message, error = false) {
+  const notice = byId('uaLabNotice');
+  notice.textContent = message;
+  notice.toggleAttribute('data-error', error);
+}
+
+function paintUaLabResult(result) {
+  const verdict = result.serverUserAgent == null ? '未收到网站回显，无法确认。' :
+    result.serverStatus === 'match' ? '服务器收到的 UA 与所选 UA 一致。' : '服务器收到的 UA 与所选 UA 不一致。';
+  byId('uaLabResultUrl').textContent = result.url;
+  byId('uaLabSelectedUserAgent').textContent = result.selectedUserAgent;
+  byId('uaLabRequestUserAgent').textContent = result.requestUserAgent ?? '未观察到';
+  byId('uaLabPageUserAgent').textContent = result.pageUserAgent ?? '未读取到';
+  byId('uaLabServerUserAgent').textContent = result.serverUserAgent ?? '未收到';
+  const hints = Object.entries(result.clientHints || {}).map(([name, value]) => `${name} ${value}`);
+  byId('uaLabClientHints').textContent = hints.join('\n') || '未观察到';
+  const status = byId('uaLabServerStatus');
+  status.textContent = verdict;
+  status.classList.toggle('form-error', result.serverStatus === 'mismatch');
+  byId('uaLabResult').hidden = false;
+  uaLabNotice('预览已打开。');
+}
+
+function editUaLabForm() {
+  const custom = byId('uaLabPreset').value === 'custom';
+  byId('uaLabCustom').hidden = !custom;
+  const input = byId('uaLabUserAgent');
+  input.disabled = !custom;
+  input.required = custom;
+  input.setCustomValidity('');
+  if (uaLabProofOrigin !== URL.parse(byId('uaLabUrl').value)?.origin) paintUaLabProof();
+  byId('uaLabUrl').setCustomValidity('');
+  byId('uaLabResult').hidden = true;
+  uaLabNotice('');
+}
+
+async function submitUaLab(event) {
+  event.preventDefault();
+  const button = byId('uaLabSubmit');
+  if (button.disabled) return;
+  const urlField = byId('uaLabUrl');
+  const url = urlField.value;
+  if (URL.parse(url)?.protocol !== 'https:') {
+    urlField.setCustomValidity('请输入线上 HTTPS 页面的网址。');
+    urlField.reportValidity();
+    return;
+  }
+  const preset = byId('uaLabPreset').value;
+  const input = byId('uaLabUserAgent');
+  const userAgent = preset === 'custom' ? input.value.trim() : uaLabPresets[preset] || '';
+  if (preset === 'custom' && !/^[\x20-\x7e]{1,512}$/.test(userAgent)) {
+    input.setCustomValidity('请输入 1 到 512 个可见 ASCII 字符，可包含普通空格。');
+    input.reportValidity();
+    return;
+  }
+  const fields = byId('uaLabFields');
+  fields.disabled = true;
+  button.disabled = true;
+  byId('uaLabResult').hidden = true;
+  uaLabNotice(uaLabProofOrigin ? '正在验证网站归属…' : '正在准备预览…');
+  try {
+    if (uaLabProofOrigin) await api.request('uaLabVerify', { url });
+    else {
+      const proof = await api.request('uaLabPrepare', { url });
+      if (!proof.approved) {
+        paintUaLabProof(proof);
+        uaLabNotice('');
+        if (currentSettings() === 'uaLabPage') byId('uaLabProofTitle').focus();
+        return;
+      }
+    }
+    paintUaLabProof();
+    uaLabNotice('正在加载预览…');
+    paintUaLabResult(await api.request('uaLabOpen', preset === 'chromium' ? { url, preset } : { url, userAgent }));
+  } catch (error) {
+    uaLabNotice(errorText(error), true);
+  } finally {
+    fields.disabled = false;
+    button.disabled = false;
+  }
+}
+
 function showProfileSettings(profileId) {
   if (!profileName(profileId)) return;
   profileSettingsId = profileId;
@@ -1868,6 +1964,15 @@ byId('setDefaultBrowser').addEventListener('click', async () => {
 window.addEventListener('focus', () => void paintDefaultBrowser());
 void paintDefaultBrowser();
 byId('browserImportLink').addEventListener('click', chooseBrowserImport);
+byId('uaLabLink').addEventListener('click', () => openSettings('uaLabPage'));
+byId('uaLabForm').addEventListener('submit', submitUaLab);
+byId('uaLabUrl').addEventListener('input', editUaLabForm);
+byId('uaLabUserAgent').addEventListener('input', editUaLabForm);
+byId('uaLabPreset').addEventListener('change', editUaLabForm);
+byId('uaLabRefreshProof').addEventListener('click', () => {
+  paintUaLabProof();
+  byId('uaLabForm').requestSubmit();
+});
 byId('browserImportFolder').addEventListener('click', async () => {
   const selected = await invoke('chooseBrowserImportFolder');
   if (!selected) return;

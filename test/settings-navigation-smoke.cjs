@@ -98,6 +98,16 @@ async function checkSettingsNavigation({ host, windows, createWindow, shellReque
       await expectOverview();
     }
 
+    await openPage('#uaLabLink', 'uaLabPage');
+    await fill({ uaLabUrl: 'https://ua-lab-acceptance.example/page', uaLabPreset: 'chromium' });
+    assert.equal(await execute('document.getElementById("uaLabPreset").value'), 'chromium');
+    await submit('#uaLabForm');
+    await eventually(() => execute(`!document.getElementById('uaLabProof').hidden &&
+      document.getElementById('uaLabProofUrl').textContent === 'https://ua-lab-acceptance.example/.well-known/taskmaster-ua.txt' &&
+      /^[0-9a-f]{48}$/.test(document.getElementById('uaLabProofText').textContent)`), 'UA Lab uses the real desktop ownership route');
+    await click('#settingsBack');
+    await expectOverview();
+
     assert.equal(await execute('!document.querySelector("#jobsPage, #collectionRecordsLink, #scriptHistory") && ' +
       '!document.querySelector(".top-actions").textContent.includes("后台任务")'), true);
     const storedJobs = await shellRequest('jobs', {});
@@ -326,7 +336,8 @@ async function checkSettingsNavigation({ host, windows, createWindow, shellReque
     return { dedicatedSettings: true, focusedBrowserRestored: true, explicitModeSave: true,
       explicitProfileRename: true, passwordBackDiscards: true, explicitPasswordSave,
       explicitProfileTargets: true, profileUninstall: true, globalUninstall: true, agentOnlyCollectionControls: true,
-      collectionVerificationNotices: true, profileExtensionToolbar: true, ...(supportsDefaultBrowser && { defaultBrowserAction: true }) };
+      collectionVerificationNotices: true, profileExtensionToolbar: true, uaLabOwnershipPrompt: true,
+      ...(supportsDefaultBrowser && { defaultBrowserAction: true }) };
   } finally {
     if (imported && await libraryItem(imported.id)) {
       await shellRequest('libraryRemoveExtension', { id: imported.id }).catch(() => {});

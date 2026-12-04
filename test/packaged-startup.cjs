@@ -116,6 +116,7 @@ async function verifyReleaseChecks(executable) {
       result.verificationObservation?.expiredWaitEnds && result.verificationObservation?.explicitChatConfirmation &&
       result.settingsNavigation?.dedicatedSettings && result.settingsNavigation?.explicitModeSave &&
       result.settingsNavigation?.defaultBrowserAction && result.settingsNavigation?.profileExtensionToolbar &&
+      result.settingsNavigation?.uaLabOwnershipPrompt &&
       result.settingsNavigation?.explicitProfileTargets && result.settingsNavigation?.profileUninstall &&
       result.settingsNavigation?.globalUninstall && result.concurrency?.parallel?.opened === 6 &&
       result.concurrency?.persistentProfileOwnership && result.concurrency?.temporaryScopeIsolated && result.concurrency?.temporarySlotScrubbed &&

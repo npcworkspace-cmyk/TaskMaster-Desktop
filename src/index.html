@@ -52,6 +52,7 @@
     <div class="home-actions">
       <button id="setDefaultBrowser" class="quiet" type="button" hidden>设为默认浏览器</button>
       <button id="browserImportLink" class="quiet" type="button" aria-controls="browserImportPage">导入浏览器数据</button>
+      <button id="uaLabLink" class="quiet" type="button" aria-controls="uaLabPage">UA 调试</button>
       <button id="libraryLink" class="quiet" type="button" aria-controls="libraryPanel">扩展和书签</button>
       <button id="cleanupLink" class="quiet" type="button" aria-controls="cleanupPanel">清理文件</button>
       <button id="activityLogLink" class="quiet" type="button" aria-controls="activityLogPanel">操作日志</button>
@@ -348,6 +349,60 @@
       <p class="helper">在选定的 Profile 里完成各站点登录，后续使用同一份会话。</p>
       <div class="dialog-tools"><label for="browserImportProfile">登录到</label><select id="browserImportProfile"></select></div>
       <div id="browserImportSites" class="records"></div>
+    </section>
+  </section>
+
+  <section id="uaLabPage" class="settings-page" data-settings-page hidden aria-labelledby="uaLabTitle">
+    <h1 id="uaLabTitle">UA 调试</h1>
+    <form id="uaLabForm" class="settings-form" aria-labelledby="uaLabTitle" method="post">
+      <fieldset id="uaLabFields" class="ua-lab-fields">
+        <legend class="sr">预览设置</legend>
+        <div class="ua-lab-field">
+          <label for="uaLabUrl">测试页面（必填）</label>
+          <p id="uaLabUrlHint" class="helper">输入你控制的线上 HTTPS 页面。首次使用时验证网站归属。</p>
+          <input id="uaLabUrl" name="url" type="url" maxlength="2048" required autocomplete="off" spellcheck="false"
+            aria-describedby="uaLabUrlHint" placeholder="https://your-site.example/page">
+        </div>
+        <div class="ua-lab-field">
+          <label for="uaLabPreset">User-Agent</label>
+          <select id="uaLabPreset" name="preset">
+            <option value="default">当前默认</option>
+            <option value="chromium">Chromium（内置版本）</option>
+            <option value="chrome">Chrome 桌面（样例）</option>
+            <option value="iphone">iPhone Safari（样例）</option>
+            <option value="custom">自定义</option>
+          </select>
+        </div>
+        <div id="uaLabCustom" class="ua-lab-field" hidden>
+          <label for="uaLabUserAgent">自定义 User-Agent（必填）</label>
+          <input id="uaLabUserAgent" name="userAgent" type="text" maxlength="512" autocomplete="off" spellcheck="false" disabled>
+        </div>
+        <p class="helper">预览使用独立窗口。样例用于检查网站怎样读取和处理 UA 字符串。</p>
+        <section id="uaLabProof" class="ua-lab-details" aria-labelledby="uaLabProofTitle" hidden>
+          <h2 id="uaLabProofTitle" tabindex="-1">验证网站归属</h2>
+          <p>把下方校验码发布为此地址的纯文本内容，再点击「验证并预览」。</p>
+          <dl>
+            <dt>验证文件地址</dt><dd id="uaLabProofUrl"></dd>
+            <dt>校验码</dt><dd id="uaLabProofText"></dd>
+          </dl>
+          <button id="uaLabRefreshProof" class="quiet" type="button">重新获取验证信息</button>
+        </section>
+      </fieldset>
+      <p id="uaLabNotice" class="feedback ua-lab-notice" role="status"></p>
+      <footer><button type="button" class="quiet" data-settings-back>返回</button><button id="uaLabSubmit" type="submit" class="solid">打开预览</button></footer>
+    </form>
+    <section id="uaLabResult" class="ua-lab-details" aria-labelledby="uaLabResultTitle" hidden>
+      <h2 id="uaLabResultTitle">本次 UA 结果</h2>
+      <p id="uaLabServerStatus"></p>
+      <dl>
+        <dt>预览页面</dt><dd id="uaLabResultUrl"></dd>
+        <dt>所选 UA</dt><dd id="uaLabSelectedUserAgent"></dd>
+        <dt>浏览器发出的 UA</dt><dd id="uaLabRequestUserAgent"></dd>
+        <dt>页面读取的 UA</dt><dd id="uaLabPageUserAgent"></dd>
+        <dt>网站服务器回显的 UA</dt><dd id="uaLabServerUserAgent"></dd>
+        <dt>浏览器发送的 Client Hints</dt><dd id="uaLabClientHints"></dd>
+      </dl>
+      <p class="helper">要确认服务器实际收到的 UA，请让该页面的后端在响应头中原样回传请求里的 <code>X-TaskMaster-UA-Test</code>，并将收到的 <code>User-Agent</code> 写入响应头 <code>X-TaskMaster-UA-Received</code>。</p>
     </section>
   </section>
 
