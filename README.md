@@ -31,7 +31,9 @@ Built by **NPC**, a global PR and brand communications team. We also make **NPC 
 
 Use the profile overview to see active jobs, reopen tabs, and find windows that need attention. Closing the main window keeps the service in the tray. The tray also offers a full exit that saves supported job checkpoints.
 
-The home screen can import extension packages and bookmark files, apply them to selected profiles, and clean up previews, caches and expired script copies. A new profile can inherit extensions, bookmarks and supported local extension settings from a configured profile. The extension support depends on the APIs available in Electron. [Electron extension support](https://www.electronjs.org/docs/latest/api/extensions)
+The home screen imports local extension packages and bookmark files. It also accepts public GitHub Release links and signed Chrome Web Store links or IDs. Downloads go into the library first, where you choose the profiles that will load them. Edge Add-ons, Greasy Fork, and OpenUserJS open their official sites.
+
+Open an extension's settings from the home screen, make and save your changes in the extension, then select **Save and sync**. The app sends changed settings to profiles that use the extension and remembers them as defaults when you apply the extension to another profile. Sync covers supported extension storage and extension-local storage. IndexedDB is outside that sync. Extensions can depend on APIs unavailable in Electron. [Electron extension support](https://www.electronjs.org/docs/latest/api/extensions)
 
 ## Develop and build
 

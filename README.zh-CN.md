@@ -50,7 +50,9 @@ Windows 的 `npm run dist` 和 macOS 的 `npm run dist:mac` 都把安装包输�
 
 主页可拖入扩展 ZIP、CRX、文件夹及书签 HTML 或 JSON，再选要应用的 Profile。新建 Profile 时可沿用另一份资料的扩展、书签及扩展的本地设置。设置同步覆盖 `chrome.storage.local`、本机的 `chrome.storage.sync` 和扩展页面的 `localStorage`。扩展自己的账号或单独管理的数据可能需要在扩展内重新设置。Profile 卡片支持打开、关闭、重启和展开设置。关闭和重启时保留可重新打开的标签页。[Electron 支持的扩展能力](https://www.electronjs.org/docs/latest/api/extensions)
 
-在主页的「扩展和书签」中点击「设置并同步」，可以打开已安装扩展自己的设置页。关闭后，本次改动会自动同步到其他安装了该扩展的 Profile。「调试」会同时打开设置页的开发者工具。扩展商店首批提供通过验收的 uBlacklist，下载后在同一页选择应用的 Profile。[官方扩展发布](https://github.com/iorate/ublacklist/releases/tag/v10.1.2)
+在主页的「扩展和书签」中点「打开设置」，先在扩展自己的页面保存，再回主页点「保存并同步」。设置窗口可以继续开着，正常关闭设置窗口或退出软件也会同步。软件会保存已同步的改动和删除项。下次把这个扩展应用到新的 Profile 时，会自动使用这份默认配置。「调试」会打开设置页的开发者工具。同步支持扩展的 `chrome.storage.local`、`chrome.storage.sync` 和 `localStorage`，IndexedDB 暂未纳入。
+
+扩展商店提供 uBlacklist，也支持粘贴公开的 GitHub 仓库、Release 或安装包链接，以及 Chrome 网上应用店链接或扩展 ID。扩展下载入库后，再选择应用到哪些 Profile。Edge Add-ons、Greasy Fork 和 OpenUserJS 可从主页打开官网。本地 ZIP、CRX 或扩展文件夹仍可导入。侧栏、临时站点授权和扩展账号登录依赖 Electron 支持情况。[扩展安装与兼容性](docs/extensions.md) · [Electron 扩展支持范围](https://www.electronjs.org/docs/latest/api/extensions)
 
 「清理文件」清理预览图、浏览缓存、过期脚本副本和任务临时文件。可以再勾选清理已完成任务的本地结果。恢复所需的脚本和断点会保留。
 

@@ -1,0 +1,15 @@
+{
+  "version": 1,
+  "extensions": [
+    {
+      "id": "ublacklist",
+      "name": "uBlacklist",
+      "version": "10.1.2",
+      "description": "按规则在 Google 搜索结果中隐藏指定网站。",
+      "sourceUrl": "https://github.com/iorate/ublacklist/releases/tag/v10.1.2",
+      "packageUrl": "https://github.com/iorate/ublacklist/releases/download/v10.1.2/chrome.zip",
+      "bytes": 2452848,
+      "sha256": "8b74f20d9fbb3662d3db0ded1e778b76d140409416019759ef005a2df8793c3d"
+    }
+  ]
+}

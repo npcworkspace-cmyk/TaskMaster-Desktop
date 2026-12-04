@@ -3,7 +3,7 @@ const { readFile, writeFile, mkdir, access } = require('node:fs/promises');
 const { execFile } = require('node:child_process');
 const { promisify } = require('node:util');
 const { createServer } = require('node:http');
-const { randomUUID } = require('node:crypto');
+const { generateKeyPairSync, randomUUID } = require('node:crypto');
 const { setTimeout: sleep } = require('node:timers/promises');
 const path = require('node:path');
 const { app, BrowserWindow, nativeImage, clipboard, shell } = require('electron');
@@ -740,6 +740,43 @@ async function checkCatalogHomepage({ shellRequest, createWindow, windows, execu
   return { catalogDownload: true, homepageInstalled: true, selectedProfile: true, version: item.version };
 }
 
+async function checkRemoteExtensionHomepage({ shellRequest, createWindow, windows, execute, source }) {
+  const chromeId = 'pncfbmialoiaghdehhbnbhkkgmjanfhe';
+  const profile = await shellRequest('profileCreate', { name: '扩展来源验收' });
+  const tab = await createWindow({ profileId: profile.id, url: 'about:blank' });
+  await execute('document.querySelector("#overviewLink").click()');
+  await execute('if (document.querySelector("#libraryPanel").hidden) document.querySelector("#libraryLink").click()');
+  await until(() => execute('!document.querySelector("#extensionCatalog").hidden'), 'remote extension tools visible');
+  if (source === 'github') {
+    const url = 'https://github.com/iorate/ublacklist/releases/download/v10.1.2/chrome.zip';
+    await execute(`document.querySelector("#githubExtensionUrl").value = ${JSON.stringify(url)};
+      document.querySelector("#githubExtensionForm").requestSubmit()`);
+    await until(() => execute('document.querySelectorAll("#githubExtensionAssets [data-github-asset]").length === 1'),
+      'exact release package found from the homepage', 40000);
+    assert.equal((await shellRequest('library')).extensions.length, 0);
+    await execute('document.querySelector("#githubExtensionAssets [data-github-asset]").click()');
+  } else {
+    const url = 'https://chromewebstore.google.com/detail/ublacklist/' + chromeId;
+    await execute(`document.querySelector("#officialExtensionId").value = ${JSON.stringify(url)};
+      document.querySelector("#officialExtensionForm").requestSubmit()`);
+  }
+  await until(() => execute('!document.querySelector("#applyLibraryPanel").hidden'), 'choose Profiles for the verified package', 45000);
+  const [installed] = (await shellRequest('library')).extensions;
+  assert.ok(installed);
+  assert.equal((await shellRequest('library')).extensions.length, 1);
+  if (source === 'github') assert.equal(installed.version, '10.1.2');
+  await execute(`(() => {
+    document.querySelector('#applyProfiles input[value="${profile.id}"]').checked = true;
+    document.querySelector('#applyLibraryForm').requestSubmit();
+  })()`);
+  const result = await until(() => windows.get(tab.id).view.webContents.session.extensions.getAllExtensions()
+    .find(extension => extension.manifest.version === installed.version), 'verified extension applied to selected Profile');
+  if (source === 'chrome') assert.equal(result.id, chromeId);
+  await until(() => execute(`Boolean(document.querySelector('[data-extension-configure="${installed.id}"]'))`),
+    'installed extension can be configured from the homepage');
+  return { source, homepageInstall: true, installedId: result.id, version: installed.version, selectedProfile: true };
+}
+
 async function checkBrowserLibrary({ shellRequest, createWindow, windows, demoBase, host, execute }) {
   const root = app.getPath('userData');
   const folder = path.join(root, 'extension-fixture');
@@ -784,6 +821,7 @@ async function checkBrowserLibrary({ shellRequest, createWindow, windows, demoBa
   assert.ok(popup);
   await popup.webContents.executeJavaScript(`(async () => {
     await chrome.storage.local.set({ theme: 'copied', nested: { count: 7 } });
+    await chrome.storage.local.set({ accessToken: 'fixture-source-auth' });
     await chrome.storage.sync.set({ layout: 'compact' });
     localStorage.setItem('local-setting', 'fixture');
   })()`);
@@ -820,15 +858,20 @@ async function checkBrowserLibrary({ shellRequest, createWindow, windows, demoBa
   assert.deepEqual(settings, [{ theme: 'copied', nested: { count: 7 } }, { layout: 'compact' }, 'fixture']);
   if (!process.env.TASKMASTER_SMOKE_EXTENSION_FILE) {
     await targetPopup.webContents.executeJavaScript(`(async () => {
-      await chrome.storage.local.set({ localOnly: 'target profile' });
+      await chrome.storage.local.set({ localOnly: 'target profile', accessToken: 'fixture-target-auth' });
       await chrome.storage.sync.set({ syncOnly: 'target profile' });
       localStorage.setItem('web-only', 'target profile');
     })()`);
   }
   targetPopup.close();
-  let centralConfiguration = false;
+  let centralConfiguration = false, missingStorageTolerated = false;
   if (!process.env.TASKMASTER_SMOKE_EXTENSION_FILE) {
+    await shellRequest('extensionPopup', { id: sourceTab.id, extensionId: imported.id });
+    const sourceBefore = BrowserWindow.getAllWindows().find(window => window.getTitle() === 'Settings fixture');
+    await sourceBefore.webContents.executeJavaScript("chrome.storage.local.set({sourceOnly:'untouched profile setting'})");
+    sourceBefore.close();
     await shellRequest('profileClose', { id: source.id });
+    await shellRequest('profileClose', { id: target.id });
     assert.ok(!windows.has(sourceTab.id), 'configuration can use a source Profile with all browser tabs closed');
     await execute(`(() => {
       globalThis.libraryConfigurationEvents = [];
@@ -855,31 +898,47 @@ async function checkBrowserLibrary({ shellRequest, createWindow, windows, demoBa
       await until(() => central.webContents.isDevToolsOpened(), 'native DevTools opened on the extension options');
       const inspector = central.webContents.devToolsWebContents;
       await central.webContents.executeJavaScript(`(async () => {
-        await chrome.storage.local.set({ theme: 'centrally updated' });
+        await chrome.storage.local.set({ theme: 'centrally updated', accessToken: 'fixture-replacement-auth',
+          policy: { refreshToken: 'fixture-nested-auth', option: true } });
         await chrome.storage.local.remove('nested');
         await chrome.storage.sync.set({ density: 'spacious' });
         await chrome.storage.sync.remove('layout');
         localStorage.setItem('homepage-setting', 'active');
         localStorage.removeItem('local-setting');
       })()`);
+      const saveSelector = JSON.stringify(`[data-extension-sync="${imported.id}"]`);
+      await until(() => execute(`Boolean(document.querySelector(${saveSelector}))`),
+        'homepage offers immediate sync while settings are open');
+      await execute(`document.querySelector(${saveSelector}).click()`);
+      await until(() => execute('document.querySelector("#libraryPanel [data-notice]").textContent.includes("已同步到 2 个其他 Profile")'),
+        'homepage completes immediate sync');
+      const unchanged = await shellRequest('librarySyncNow', { extensionId: imported.id });
+      assert.equal(unchanged.configurationId, setup.configurationId);
+      assert.equal(unchanged.updatedKeys, 0);
+      assert.deepEqual(unchanged.failures, []);
+      assert.equal(central.isDestroyed(), false);
+      assert.deepEqual(await execute('libraryConfigurationEvents'), []);
+      await until(async () => await clonePage.executeJavaScript("document.documentElement.dataset.extensionTheme") === 'centrally updated',
+        'immediate sync updates a page without closing options');
+      const publicLibrary = await shellRequest('library', {});
+      assert.ok(publicLibrary.extensions.find(extension => extension.id === imported.id)?.hasTemplate);
+      assert.doesNotMatch(JSON.stringify(publicLibrary), /centrally updated|fixture-.*-auth|untouched profile setting/);
+      await central.webContents.executeJavaScript("chrome.storage.local.set({theme:'updated on close'})");
       central.close();
       const completed = await until(() => execute(`libraryConfigurationEvents.find(event => event.configurationId === ${JSON.stringify(setup.configurationId)})`),
         'central extension sync completes');
       assert.equal(completed.sourceProfileId, source.id);
-      assert.equal(completed.updatedKeys, 6);
+      assert.equal(completed.updatedKeys, 1);
       assert.deepEqual([...completed.synced].sort(), [cloned.id, target.id].sort());
       assert.deepEqual(completed.failures, []);
       await until(() => execute('document.querySelector("#libraryPanel [data-notice]").textContent.includes("2 个其他 Profile")'),
         'homepage shows the settings sync result');
       assert.ok(!inspector || inspector.isDestroyed(), 'closing the settings also closed the detached inspector');
-      for (const page of [clonePage, targetPage]) {
-        await until(async () => await page.executeJavaScript("document.documentElement.dataset.extensionTheme") === 'centrally updated',
-          'extension settings reach an existing webpage');
-      }
-      await shellRequest('profileClose', { id: target.id });
+      await until(async () => await clonePage.executeJavaScript("document.documentElement.dataset.extensionTheme") === 'updated on close',
+        'remaining settings changes reach the existing webpage on close');
       const restored = await shellRequest('profileOpen', { id: target.id });
       const restoredPage = windows.get(restored.id).view.webContents;
-      await until(async () => await restoredPage.executeJavaScript("document.documentElement.dataset.extensionTheme") === 'centrally updated',
+      await until(async () => await restoredPage.executeJavaScript("document.documentElement.dataset.extensionTheme") === 'updated on close',
         'extension setting is persisted after profile restart');
       await shellRequest('extensionPopup', { id: restored.id, extensionId: imported.id });
       const restoredPopup = BrowserWindow.getAllWindows().find(window => window.getTitle() === 'Settings fixture');
@@ -888,18 +947,73 @@ async function checkBrowserLibrary({ shellRequest, createWindow, windows, demoBa
         await chrome.storage.local.get(null), await chrome.storage.sync.get(null), Object.fromEntries(Object.entries(localStorage))
       ])()`);
       assert.deepEqual(merged, [
-        { theme: 'centrally updated', localOnly: 'target profile' },
+        { theme: 'updated on close', localOnly: 'target profile', accessToken: 'fixture-target-auth' },
         { density: 'spacious', syncOnly: 'target profile' },
         { 'homepage-setting': 'active', 'web-only': 'target profile' },
       ]);
       restoredPopup.close();
+      const templated = await shellRequest('profileCreate', { name: '从主页模板应用扩展' });
+      assert.deepEqual((await shellRequest('libraryApply', { ...imported, targets: [...targets, templated.id] })).failures, []);
+      const templatedTab = await createWindow({ profileId: templated.id, url: demoBase });
+      await shellRequest('extensionPopup', { id: templatedTab.id, extensionId: imported.id });
+      const templatedPopup = BrowserWindow.getAllWindows().find(window => window.getTitle() === 'Settings fixture');
+      const templatedValues = await templatedPopup.webContents.executeJavaScript(`(async () => [
+        await chrome.storage.local.get(null), await chrome.storage.sync.get(null), Object.fromEntries(Object.entries(localStorage))
+      ])()`);
+      assert.deepEqual(templatedValues, [{ theme: 'updated on close' }, { density: 'spacious' }, { 'homepage-setting': 'active' }]);
+      templatedPopup.close();
+      const persisted = await readFile(path.join(root, 'browser-library.json'), 'utf8');
+      const stored = JSON.parse(persisted).extensions.find(extension => extension.id === imported.id).settingsTemplate;
+      assert.deepEqual(stored.chromeLocal, { set: { theme: 'updated on close' }, remove: ['nested'] });
+      assert.doesNotMatch(persisted, /fixture-(?:source|target|nested|replacement)-auth|untouched profile setting/);
+      const localOnlyFolder = path.join(root, 'local-only-extension-fixture');
+      await mkdir(localOnlyFolder);
+      const { publicKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
+      const localManifest = {
+        manifest_version: 3, name: 'Local settings fixture', version: '1.0.0', options_page: 'options.html',
+        key: publicKey.export({ type: 'spki', format: 'der' }).toString('base64'),
+      };
+      await writeFile(path.join(localOnlyFolder, 'manifest.json'), JSON.stringify(localManifest));
+      await writeFile(path.join(localOnlyFolder, 'options.html'), '<title>Local settings fixture</title>');
+      const localOnly = await shellRequest('libraryImport', { file: localOnlyFolder });
+      assert.deepEqual((await shellRequest('libraryApply', { ...localOnly, targets: [source.id, target.id] })).failures, []);
+      await shellRequest('libraryConfigure', { extensionId: localOnly.id, profileId: source.id });
+      const localOptions = BrowserWindow.getAllWindows().find(window => window.getTitle() === 'Local settings fixture');
+      assert.equal(await localOptions.webContents.executeJavaScript('Boolean(chrome.storage)'), false);
+      await localOptions.webContents.executeJavaScript("localStorage.setItem('font-size','large')");
+      const localResult = await shellRequest('librarySyncNow', { extensionId: localOnly.id });
+      assert.equal(localResult.updatedKeys, 1);
+      assert.deepEqual(localResult.synced, [target.id]);
+      assert.deepEqual(localResult.failures, []);
+      assert.deepEqual(localResult.skippedAreas, [
+        { profileId: source.id, area: 'chromeLocal', reason: 'unavailable' },
+        { profileId: source.id, area: 'chromeSync', reason: 'unavailable' },
+      ]);
+      localOptions.close();
+      await shellRequest('extensionPopup', { id: restored.id, extensionId: localOnly.id });
+      const localPeer = BrowserWindow.getAllWindows().find(window => window.getTitle() === 'Local settings fixture');
+      assert.equal(await localPeer.webContents.executeJavaScript("localStorage.getItem('font-size')"), 'large');
+      localPeer.close();
+      missingStorageTolerated = true;
+      await writeFile(path.join(localOnlyFolder, 'manifest.json'), JSON.stringify({ ...localManifest, version: '1.0.1' }));
+      const replacement = await shellRequest('libraryImport', { file: localOnlyFolder });
+      const collision = await shellRequest('libraryApply', { ...replacement, targets: [target.id] });
+      assert.deepEqual(collision.applied, []);
+      assert.match(collision.failures[0].error, /已应用同一个扩展/);
+      assert.ok(windows.get(restored.id).view.webContents.session.extensions.getAllExtensions()
+        .some(extension => extension.name === localManifest.name && extension.version === '1.0.0'));
+      if (process.env.TASKMASTER_SMOKE_LIBRARY_SHUTDOWN === '1') {
+        await shellRequest('libraryConfigure', { extensionId: imported.id, profileId: source.id });
+        const openOptions = BrowserWindow.getAllWindows().find(window => window.getTitle() === 'Central extension options');
+        await openOptions.webContents.executeJavaScript("chrome.storage.local.set({theme:'saved on app shutdown'})");
+      }
       centralConfiguration = true;
     } finally {
       await execute('stopLibraryConfigurationEvents(); delete globalThis.libraryConfigurationEvents; delete globalThis.stopLibraryConfigurationEvents;');
     }
   }
   return { targets: targets.length, copiedChromeStorage: true, copiedSyncStorage: true, copiedLocalStorage: true, inheritedBookmarks: true,
-    centralConfiguration, zipDrop: Boolean(process.env.TASKMASTER_SMOKE_EXTENSION_FILE) };
+    centralConfiguration, missingStorageTolerated, zipDrop: Boolean(process.env.TASKMASTER_SMOKE_EXTENSION_FILE) };
 }
 
 async function checkForegroundLinks({ shellRequest, createWindow, windows, execute, dispatch, host }) {
@@ -1124,6 +1238,12 @@ async function smoke({ host, windows, dispatch, createWindow, shellRequest, demo
     console.log(JSON.stringify(await checkCatalogHomepage({ shellRequest, createWindow, windows, execute })));
     return;
   }
+  if (['github', 'chrome'].includes(process.env.TASKMASTER_SMOKE_EXTENSION_SOURCE)) {
+    console.log(JSON.stringify(await checkRemoteExtensionHomepage({
+      shellRequest, createWindow, windows, execute, source: process.env.TASKMASTER_SMOKE_EXTENSION_SOURCE
+    })));
+    return;
+  }
   if (process.env.TASKMASTER_SMOKE_PREVIEW_CLOSE_ONLY === '1') {
     console.log(JSON.stringify(await checkVisibleOffscreenClose({ gateway, windows, shellRequest, demoBase })));
     return;
@@ -1138,7 +1258,8 @@ async function smoke({ host, windows, dispatch, createWindow, shellRequest, demo
     const gestures = await checkGestures({ gateway, windows });
     const focusInput = await checkFocusInput({ gateway, windows });
     const actionPopups = await checkActionPopups({ gateway, createWindow, windows });
-    console.log(JSON.stringify({ nativeDialogs, visibleOffscreenClose, operationLog, diagnostics, closeOutcomes, drafts, gestures, focusInput, actionPopups }));
+    const library = await checkBrowserLibrary({ shellRequest, createWindow, windows, demoBase, host, execute });
+    console.log(JSON.stringify({ nativeDialogs, visibleOffscreenClose, operationLog, diagnostics, closeOutcomes, drafts, gestures, focusInput, actionPopups, library }));
     return;
   }
   if (process.env.TASKMASTER_SMOKE_LOGS_ONLY === '1') {

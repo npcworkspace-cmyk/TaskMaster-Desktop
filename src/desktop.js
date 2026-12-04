@@ -22,6 +22,7 @@ let agentActivityVersion = 0, agentActivityTimer;
 let profileToDelete, librarySelection;
 let libraryCatalog = [];
 const extensionWork = new Set();
+const openExtensionSettings = new Set();
 let closingTabs = false;
 let observedAgents = [];
 const agentActionText = {
@@ -780,15 +781,26 @@ function renderLibrary(state) {
     const summary = node('div');
     summary.append(node('strong', '', item.name), node('small', '',
       (item.kind === 'extension' ? '插件 · ' + item.version : item.count + ' 条书签') + ' · ' + item.profiles.length + ' 个 Profile'));
+    const compatibility = {
+      sidePanel: '侧栏', optionalHostPermissions: '临时站点授权', identity: '扩展账号登录',
+    };
+    const restricted = (item.compatibility || []).map(key => compatibility[key]).filter(Boolean);
+    if (restricted.length) summary.append(node('small', 'helper', '兼容性待核验 · ' + restricted.join('、')));
+    if (item.hasTemplate) summary.append(node('small', 'helper', '已保存默认配置'));
     const actions = node('div', 'record-controls');
     if (item.kind === 'extension' && (item.options || item.popup) && item.profiles.length) {
-      const configure = control('设置并同步', () => configureLibraryExtension(item));
+      const configure = control('打开设置', () => configureLibraryExtension(item));
       configure.dataset.extensionConfigure = item.id;
       configure.disabled = extensionWork.has(item.id);
       const debug = control('调试', () => configureLibraryExtension(item, true));
       debug.dataset.extensionConfigure = item.id;
       debug.disabled = configure.disabled;
       actions.append(configure, debug);
+      if (openExtensionSettings.has(item.id)) {
+        const sync = control('保存并同步', () => syncLibraryExtension(item));
+        sync.dataset.extensionSync = item.id;
+        actions.append(sync);
+      }
     }
     actions.append(control('应用到 Profile', () => chooseLibraryTargets(item)));
     row.append(summary, actions);
@@ -827,7 +839,9 @@ async function configureLibraryExtension(item, debug = false) {
   for (const button of buttons) button.disabled = true;
   try {
     await api.request('libraryConfigure', { extensionId: item.id, debug });
-    showLibraryNotice('修改设置后关闭扩展窗口，软件会同步到安装了这个扩展的其他 Profile。');
+    openExtensionSettings.add(item.id);
+    renderLibrary(await invoke('library'));
+    showLibraryNotice('在扩展中保存设置后，可以立即同步。关闭设置窗口时也会同步。');
   } catch (error) {
     extensionWork.delete(item.id);
     for (const button of buttons) button.disabled = false;
@@ -835,12 +849,87 @@ async function configureLibraryExtension(item, debug = false) {
   }
 }
 
-async function libraryConfigured({ extensionId, synced, failures, updatedKeys }) {
-  extensionWork.delete(extensionId);
+function showLibrarySync({ synced, failures, updatedKeys, skippedAreas }) {
   const problems = (failures || []).map(item => (profileName(item.profileId) || '当前资料') + ' · ' + item.error);
   const message = synced?.length ? `设置已同步到 ${synced.length} 个其他 Profile。` : updatedKeys ? '设置已保存。' : '设置没有变化。';
-  showLibraryNotice(problems.length ? message + ' 同步遇到问题。' + problems.join('。') : message, Boolean(problems.length));
+  const skipped = [
+    ...(skippedAreas?.some(item => item.reason === 'unavailable') ? ['部分存储区域无法同步。'] : []),
+    ...(skippedAreas?.some(item => item.reason === 'private') ? ['目标 Profile 的私密设置已保留。'] : []),
+  ].join('');
+  showLibraryNotice(message + skipped + (problems.length ? '同步遇到问题。' + problems.join('。') : ''), Boolean(problems.length));
+}
+
+async function syncLibraryExtension(item) {
+  const button = byId('libraryItems').querySelector(`[data-extension-sync="${CSS.escape(item.id)}"]`);
+  if (!button || button.disabled) return;
+  button.disabled = true;
+  try {
+    const result = await api.request('librarySyncNow', { extensionId: item.id });
+    showLibrarySync(result);
+    renderLibrary(await invoke('library'));
+  } catch (error) { showLibraryNotice(errorText(error), true); }
+  finally { button.disabled = false; }
+}
+
+async function libraryConfigured(result) {
+  extensionWork.delete(result.extensionId);
+  openExtensionSettings.delete(result.extensionId);
+  showLibrarySync(result);
   if (!byId('libraryPanel').hidden) renderLibrary(await invoke('library'));
+}
+
+function githubExtensionStatus(message, error = false) {
+  const status = byId('githubExtensionStatus');
+  status.hidden = !message;
+  status.textContent = message;
+  status.classList.toggle('form-error', error);
+}
+
+async function inspectGitHubExtension(event) {
+  event.preventDefault();
+  const button = byId('githubExtensionResolve');
+  const assets = byId('githubExtensionAssets');
+  button.disabled = true;
+  assets.replaceChildren();
+  githubExtensionStatus('正在读取 GitHub 发布信息…');
+  try {
+    const resolved = await api.request('libraryGitHubResolve', { url: byId('githubExtensionUrl').value.trim() });
+    githubExtensionStatus(resolved.assets.length ? [resolved.repository, resolved.tag, resolved.prerelease ? '预发行版' : ''].filter(Boolean).join(' · ') :
+      '这个版本没有可安装并校验的 ZIP 或 CRX。');
+    assets.replaceChildren(...resolved.assets.map(asset => {
+      const row = node('article', 'record library-record');
+      const summary = node('div');
+      const size = new Intl.NumberFormat('zh-CN', { style: 'unit', unit: 'megabyte', maximumFractionDigits: 2 }).format(asset.bytes / 1048576);
+      summary.append(node('strong', '', asset.name), node('small', '', size));
+      const install = control(asset.installedId ? '查看已下载项' : '下载安装', async () => {
+        install.disabled = true;
+        try { await importLibrary('libraryGitHubInstall', { url: resolved.sourceUrl, assetId: asset.id }); }
+        finally { install.disabled = false; }
+      });
+      install.dataset.githubAsset = String(asset.id);
+      row.append(summary, install);
+      return row;
+    }));
+  } catch (error) { githubExtensionStatus(errorText(error), true); }
+  finally { button.disabled = false; }
+}
+
+async function installOfficialExtension(event) {
+  event.preventDefault();
+  const button = event.currentTarget.querySelector('button[type=submit]');
+  const status = byId('officialExtensionStatus');
+  button.disabled = true;
+  status.hidden = false;
+  status.classList.remove('form-error');
+  status.textContent = '正在下载并校验扩展签名…';
+  try {
+    const imported = await api.request('libraryStoreInstall', { source: 'chrome', value: byId('officialExtensionId').value.trim() });
+    await showImportedLibraryItem(imported);
+    status.textContent = '安装包已校验，请选择应用到哪些 Profile。';
+  } catch (error) {
+    status.textContent = errorText(error);
+    status.classList.add('form-error');
+  } finally { button.disabled = false; }
 }
 
 function chooseLibraryTargets(item) {
@@ -859,7 +948,7 @@ function chooseLibraryTargets(item) {
   byId('applyProfiles').replaceChildren(...choices);
   const sources = profiles.filter(profile => item.profiles.includes(profile.id));
   byId('extensionSourceField').hidden = item.kind !== 'extension' || !sources.length;
-  byId('extensionSource').replaceChildren(profileOption('', '保留各 Profile 当前设置'),
+  byId('extensionSource').replaceChildren(profileOption('', item.hasTemplate ? '新应用的 Profile 使用默认配置' : '保留各 Profile 当前设置'),
     ...sources.map(profile => profileOption(profile.id, profile.name)));
   byId('applyLibraryForm').querySelector('[data-notice]').hidden = true;
   byId('applyLibraryPanel').hidden = false;
@@ -868,7 +957,10 @@ function chooseLibraryTargets(item) {
 
 async function importLibrary(action, args) {
   const imported = await invoke(action, args);
-  if (!imported) return;
+  if (imported) await showImportedLibraryItem(imported);
+}
+
+async function showImportedLibraryItem(imported) {
   const state = await invoke('library');
   renderLibrary(state);
   const entries = imported.kind === 'extension' ? state?.extensions : state?.collections;
@@ -1118,6 +1210,11 @@ byId('libraryLink').addEventListener('click', async () => {
 });
 byId('libraryFile').addEventListener('click', () => importLibrary('chooseLibraryFile'));
 byId('libraryFolder').addEventListener('click', () => importLibrary('chooseLibraryFile', { folder: true }));
+byId('githubExtensionForm').addEventListener('submit', inspectGitHubExtension);
+byId('officialExtensionForm').addEventListener('submit', installOfficialExtension);
+for (const button of document.querySelectorAll('[data-extension-source]')) {
+  button.addEventListener('click', () => invoke('openExtensionSource', { source: button.dataset.extensionSource }));
+}
 byId('overview').addEventListener('dragover', event => {
   if (!event.dataTransfer?.types.includes('Files')) return;
   event.preventDefault();
@@ -1196,6 +1293,10 @@ api.subscribe(({ topic, data }) => {
   else if (topic === 'profiles') applyProfiles(data);
   else if (topic === 'jobs') paintJobs(data);
   else if (topic === 'agents') updateObservedAgents(data);
+  else if (topic === 'libraryCatalogChanged') {
+    libraryCatalog = data.extensions || [];
+    if (!byId('libraryPanel').hidden) void invoke('library').then(renderLibrary);
+  }
   else if (topic === 'libraryConfigured') void libraryConfigured(data);
   else if (topic === 'error') showError(data);
 });

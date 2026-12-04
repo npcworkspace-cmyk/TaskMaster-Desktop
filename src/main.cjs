@@ -19,6 +19,7 @@ const { Handoff } = require('./handoff.cjs');
 const { addressUrl, navigationFailure, webUrl } = require('./navigation.cjs');
 const { openBrowserLibrary } = require('./browser-library.cjs');
 const { createExtensionCatalog } = require('./extension-catalog.cjs');
+const { createChromeStore } = require('./chrome-store.cjs');
 const { removeManagedFile } = require('./managed-cleanup.cjs');
 const { NativeDialogs } = require('./native-dialogs.cjs');
 const { createActivityLog } = require('./activity-log.cjs');
@@ -44,6 +45,7 @@ let host, jobs, crawls, crawlBrowser, gateway, demo, demoBase, activeId, layout,
 let profiles, vault, tray;
 let library, cleaning, previewGeneration = 0, previewsPaused = false;
 let extensionCatalog;
+let chromeStore;
 let activityLog;
 const failureDiagnostics = createFailureDiagnostics();
 const diagnosticInputTabs = new WeakSet();
@@ -1196,8 +1198,16 @@ async function handleShellRequest(action, args) {
     case 'profileDelete': return changeProfile(args.id, () => deleteProfile(args.id));
     case 'cleanup': return cleanFiles(args.includeResults === true);
     case 'library': return library.state();
-    case 'libraryCatalog': return extensionCatalog.list();
+    case 'libraryCatalog': {
+      void extensionCatalog.refresh().then(changed => {
+        if (changed && !quitting) emit('libraryCatalogChanged', extensionCatalog.list());
+      });
+      return extensionCatalog.list();
+    }
     case 'libraryInstallCatalog': return extensionCatalog.install(args.id);
+    case 'libraryStoreInstall': return chromeStore.install(args);
+    case 'libraryGitHubResolve': return extensionCatalog.resolveGitHub(args.url);
+    case 'libraryGitHubInstall': return extensionCatalog.installGitHub(args.url, args.assetId);
     case 'chooseLibraryFile': {
       const result = await dialog.showOpenDialog(host, {
         title: args.folder ? '选择扩展文件夹' : '选择扩展包或书签文件',
@@ -1226,6 +1236,13 @@ async function handleShellRequest(action, args) {
         if (!quitting) emit('libraryConfigured', result);
       });
     }
+    case 'librarySyncNow': {
+      const result = await library.syncNow({ extensionId: args.extensionId });
+      activityLog?.record({ source: 'desktop', action: 'librarySync', phase: 'finished',
+        status: result.failures.length ? 'partial' : 'completed', profileId: result.sourceProfileId,
+        detail: 'settings=' + result.updatedKeys + ' · profiles=' + result.synced.length + ' · failed=' + result.failures.length });
+      return result;
+    }
     case 'activeExtensions': return library.active(entryFor(args.id).profileId);
     case 'extensionPopup': return library.popup(args.extensionId, entryFor(args.id).profileId, profile => extensionWindow(profile, true));
     case 'bookmarks': return library.bookmarks(entryFor(args.id).profileId);
@@ -1236,6 +1253,16 @@ async function handleShellRequest(action, args) {
     }
     case 'bookmarkRemove': return library.removeBookmark(entryFor(args.id).profileId, args.bookmarkId);
     case 'openNpcWebsite': return shell.openExternal('https://www.npctech.site/');
+    case 'openExtensionSource': {
+      const sources = {
+        edge: 'https://microsoftedge.microsoft.com/addons/',
+        chrome: 'https://chromewebstore.google.com/',
+        greasyfork: 'https://greasyfork.org/zh-CN/scripts',
+        openuserjs: 'https://openuserjs.org/',
+      };
+      if (!Object.hasOwn(sources, args.source)) throw Error('请选择有效的扩展来源。');
+      return shell.openExternal(sources[args.source]);
+    }
     case 'openAgentGuide':
       return shell.openExternal('https://github.com/npcworkspace-cmyk/TaskMaster-Desktop/blob/main/docs/connect-agent.md');
     case 'profileCreate':
@@ -1355,6 +1382,7 @@ async function start() {
     profileSession, isProfileOpen: id => [...windows.values()].some(entry => entry.profileId === id),
     createSettingsWindow: extensionWindow });
   extensionCatalog = createExtensionCatalog(library);
+  chromeStore = createChromeStore(library);
   const saved = isSmoke ? undefined : await readJson(dataPath('windows.json'));
   const existing = (saved || []).filter(record => typeof record?.id === 'string' && /^[a-f\d-]{36}$/i.test(record.id));
   await profiles.ensureLegacy(existing);
@@ -1438,7 +1466,7 @@ app.on('before-quit', event => {
     entry.collectionGate.close();
     if (entry.feed) feedStops.push(entry.feed.stop());
   }
-  Promise.allSettled([jobs?.close(), crawls?.close(), gateway?.close(), library?.flush(), stateWrite, ...feedStops]).finally(async () => {
+  Promise.allSettled([jobs?.close(), crawls?.close(), gateway?.close(), library?.flush({ syncOpen: true }), stateWrite, ...feedStops]).finally(async () => {
     crawlBrowser?.close();
     demo?.close();
     for (const entry of windows.values()) {

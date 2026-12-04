@@ -1,11 +1,12 @@
 'use strict';
 
 const path = require('node:path');
-const { randomUUID } = require('node:crypto');
+const { createHash, randomUUID } = require('node:crypto');
 const { createWriteStream } = require('node:fs');
 const files = require('node:fs/promises');
 const { pipeline } = require('node:stream/promises');
 const { isDeepStrictEqual } = require('node:util');
+const { setTimeout: delay } = require('node:timers/promises');
 const { Parser } = require('htmlparser2');
 const { fromBufferPromise, validateFileName } = require('yauzl');
 const { isProfileId, openProfileData } = require('./profile-data.cjs');
@@ -14,17 +15,110 @@ const PACKAGE_LIMIT = 128 * 1024 * 1024;
 const FILE_LIMIT = 5000;
 const BOOKMARK_LIMIT = 10000;
 const storagePage = id => 'taskmaster-settings-' + id + '.html';
+const SETTING_AREAS = ['chromeLocal', 'chromeSync', 'local'];
+const IDLE_STORAGE_GRACE_MS = 350;
 
-function settingsChanges(before, after) {
-  return Object.fromEntries(['chromeLocal', 'chromeSync', 'local'].map(area => {
+async function extensionName(directory, manifest) {
+  const key = manifest.name.match(/^__MSG_([\w@-]+)__$/i)?.[1]?.toLowerCase();
+  if (!key || typeof manifest.default_locale !== 'string' || !/^[A-Za-z0-9_-]{1,40}$/.test(manifest.default_locale)) return manifest.name;
+  const filename = path.join(directory, '_locales', manifest.default_locale, 'messages.json');
+  try {
+    const info = await files.lstat(filename);
+    if (!info.isFile() || info.size > 1024 * 1024) return manifest.name;
+    const entries = Object.entries(JSON.parse(await files.readFile(filename, 'utf8')));
+    const message = entries.find(([id]) => id.toLowerCase() === key)?.[1]?.message;
+    return typeof message === 'string' && message.trim() ? message : manifest.name;
+  } catch { return manifest.name; }
+}
+
+function settingsChanges(before, after, excluded = {}) {
+  return Object.fromEntries(Object.keys(after).flatMap(area => {
     const previous = before[area] || {};
-    const current = after[area] || {};
-    return [area, {
-      set: Object.fromEntries(Object.entries(current).filter(([key, value]) =>
-        !Object.hasOwn(previous, key) || !isDeepStrictEqual(previous[key], value))),
-      remove: Object.keys(previous).filter(key => !Object.hasOwn(current, key)),
-    }];
+    const current = after[area];
+    const set = Object.entries(current).filter(([key, value]) =>
+      !Object.hasOwn(previous, key) || !isDeepStrictEqual(previous[key], value));
+    const remove = Object.keys(previous).filter(key => !Object.hasOwn(current, key) && !excluded[area]?.has(key));
+    return set.length || remove.length ? [[area, { set: Object.fromEntries(set), remove }]] : [];
   }));
+}
+
+function mergeSettingsChanges(before = {}, changes = {}) {
+  return Object.fromEntries(SETTING_AREAS.flatMap(area => {
+    const previous = before[area], next = changes[area];
+    if (!next) return previous ? [[area, previous]] : [];
+    const set = new Map([...Object.entries(previous?.set || {}), ...Object.entries(next.set)]);
+    const remove = new Set(previous?.remove || []);
+    for (const key of Object.keys(next.set)) remove.delete(key);
+    for (const key of next.remove) { set.delete(key); remove.add(key); }
+    return [[area, { set: Object.fromEntries(set), remove: [...remove] }]];
+  }));
+}
+
+function credentialKey(key) {
+  return /^(?:auth|authentication|authorization|identity|login|loggedin|oauth|oauthstate|credentials?|secrets?|password|passwd|passphrase|cookie(?:s|jar|store)?|(?:access|refresh|id|auth|csrf|session|bearer)?tokens?|sessions?(?:id|key|data|state)?|api(?:key|secret)|privatekey|clientsecret)$/i
+    .test(key.replace(/[^a-z\d]/gi, ''));
+}
+
+function containsCredential(value, depth = 0) {
+  if (depth > 32) return true;
+  if (typeof value === 'string') {
+    const text = value.trim();
+    if (/^(?:Bearer |Basic |eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.|(?:session(?:id)?|(?:access|refresh)_token|authorization)=|https?:\/\/[^/@\s]+:[^/@\s]+@)/i.test(text)) return true;
+    if (/^[{[]/.test(text)) {
+      try { return containsCredential(JSON.parse(text), depth + 1); } catch { return false; }
+    }
+    return false;
+  }
+  return value !== null && typeof value === 'object' && Object.entries(value).some(([key, content]) =>
+    credentialKey(key) || containsCredential(content, depth + 1));
+}
+
+function safeSettings(values) {
+  const accepted = {}, excluded = {};
+  for (const [area, fields] of Object.entries(values)) {
+    const safe = [];
+    const ignored = new Set();
+    for (const [key, value] of Object.entries(fields || {})) {
+      if (credentialKey(key) || containsCredential(value)) ignored.add(key);
+      else safe.push([key, value]);
+    }
+    accepted[area] = Object.fromEntries(safe);
+    if (ignored.size) excluded[area] = ignored;
+  }
+  return { values: accepted, excluded };
+}
+
+// This runs in our own extension-origin bridge page, never in a visited website.
+async function extensionStorage({ writes, reads }) {
+  const browserStorage = globalThis.chrome?.storage;
+  const areas = {
+    chromeLocal: browserStorage?.local,
+    chromeSync: browserStorage?.sync,
+    local: {
+      get: keys => Object.fromEntries(Object.entries(localStorage).filter(([key]) => !keys || keys.includes(key))),
+      set: values => { for (const [key, value] of Object.entries(values)) localStorage.setItem(key, value); },
+      remove: keys => { for (const key of keys) localStorage.removeItem(key); },
+    },
+  };
+  const result = { values: {}, applied: [], issues: [] };
+  for (const [area, storage] of Object.entries(areas)) {
+    const change = writes?.[area];
+    if ((writes && !change) || (reads && !Object.hasOwn(reads, area))) continue;
+    if (!storage?.get || (change && (!storage.set || !storage.remove))) {
+      result.issues.push({ area, reason: 'unavailable' });
+      continue;
+    }
+    try {
+      if (change) {
+        if (Object.keys(change.set).length) await storage.set(change.set);
+        if (change.remove.length) await storage.remove(change.remove);
+        result.applied.push(area);
+      } else result.values[area] = await storage.get(reads?.[area] ?? null);
+    } catch {
+      result.issues.push({ area, reason: change ? 'write_failed' : 'read_failed' });
+    }
+  }
+  return result;
 }
 
 function checkedPath(root, relative) {
@@ -111,6 +205,23 @@ async function extensionManifest(root) {
   return candidates[0];
 }
 
+function extensionCompatibility(manifest) {
+  const permissions = [manifest.permissions, manifest.optional_permissions].filter(Array.isArray).flat();
+  return [
+    ...(manifest.side_panel || permissions.includes('sidePanel') ? ['sidePanel'] : []),
+    ...(Array.isArray(manifest.optional_host_permissions) && manifest.optional_host_permissions.length ? ['optionalHostPermissions'] : []),
+    ...(permissions.some(permission => typeof permission === 'string' && /^identity(?:\.|$)/.test(permission)) ? ['identity'] : []),
+  ];
+}
+
+function keyedExtensionId(manifest) {
+  if (typeof manifest.key !== 'string' || manifest.key.length > 16384) return null;
+  const key = Buffer.from(manifest.key, 'base64');
+  if (!key.length) return null;
+  return Array.from(createHash('sha256').update(key).digest('hex').slice(0, 32),
+    digit => String.fromCharCode(97 + Number.parseInt(digit, 16))).join('');
+}
+
 function bookmark(title, url) {
   const address = typeof url === 'string' && url.length <= 4096 ? URL.parse(url) : null;
   if (!address || !['http:', 'https:'].includes(address.protocol) || address.username || address.password) return null;
@@ -154,6 +265,20 @@ async function openBrowserLibrary({ filename, root, profileSession, isProfileOpe
     state.extensions.every(item => isProfileId(item.id) && Array.isArray(item.profiles)) &&
     state.collections.every(item => isProfileId(item.id) && Array.isArray(item.profiles) && Array.isArray(item.links)));
   const extensionPath = item => path.join(root, item.id, 'package');
+  const oldEntries = store.get().extensions.filter(item =>
+    !Array.isArray(item.compatibility) || !Object.hasOwn(item, 'extensionId'));
+  if (oldEntries.length) {
+    const records = new Map(await Promise.all(oldEntries.map(async item => {
+      const manifest = await files.readFile(path.join(extensionPath(item), 'manifest.json'), 'utf8').then(JSON.parse).catch(() => null);
+      return [item.id, {
+        compatibility: manifest ? extensionCompatibility(manifest) : [],
+        extensionId: manifest ? keyedExtensionId(manifest) : null,
+      }];
+    })));
+    await store.update(data => {
+      for (const item of data.extensions) if (records.has(item.id)) Object.assign(item, records.get(item.id));
+    });
+  }
   const configurations = new Map();
   let pending = Promise.resolve();
   const serialize = change => {
@@ -164,7 +289,14 @@ async function openBrowserLibrary({ filename, root, profileSession, isProfileOpe
   const loaded = (item, profileId) => profileSession(profileId).extensions.getAllExtensions()
     .find(extension => extension.path === extensionPath(item));
   async function load(item, profileId) {
-    return loaded(item, profileId) || profileSession(profileId).extensions.loadExtension(extensionPath(item));
+    const existing = loaded(item, profileId);
+    if (existing) return existing;
+    const activePackage = item.extensionId && store.get().extensions.find(other =>
+      other.extensionId === item.extensionId && other.profiles.includes(profileId));
+    if (activePackage && activePackage.id !== item.id) {
+      throw Error('此 Profile 已应用同一个扩展的其他安装包，请先取消应用。');
+    }
+    return profileSession(profileId).extensions.loadExtension(extensionPath(item));
   }
   function unload(item, profileId) {
     const extension = loaded(item, profileId);
@@ -178,32 +310,70 @@ async function openBrowserLibrary({ filename, root, profileSession, isProfileOpe
     const window = createSettingsWindow(profileSession(profileId));
     try {
       await window.loadURL(new URL(storagePage(item.id), extension.url).href);
+      const bridge = async args => {
+        const timeout = new AbortController();
+        try {
+          return await Promise.race([
+            window.webContents.executeJavaScript(
+              `(${extensionStorage.toString()})(JSON.parse(${JSON.stringify(JSON.stringify(args))}))`),
+            delay(2000, undefined, { signal: timeout.signal, ref: false }).then(() => {
+              throw Error('等待扩展保存设置超时。');
+            }),
+          ]);
+        } finally { timeout.abort(); }
+      };
       if (changes === undefined) {
-        return await window.webContents.executeJavaScript(`(async () => ({
-          chromeLocal: await globalThis.chrome?.storage?.local?.get(null) ?? {},
-          chromeSync: await globalThis.chrome?.storage?.sync?.get(null) ?? {},
-          local: Object.fromEntries(Object.entries(localStorage))
-        }))()`);
+        const { values, issues } = await bridge({});
+        return { ...safeSettings(values), issues };
       }
-      await window.webContents.executeJavaScript(`(async ({ chromeLocal, chromeSync, local }) => {
-        for (const [area, change] of [['local', chromeLocal], ['sync', chromeSync]]) {
-          if (Object.keys(change.set).length) await chrome.storage[area].set(change.set);
-          if (change.remove.length) await chrome.storage[area].remove(change.remove);
-        }
-        for (const [key, value] of Object.entries(local.set)) localStorage.setItem(key, value);
-        for (const key of local.remove) localStorage.removeItem(key);
-      })(JSON.parse(${JSON.stringify(JSON.stringify(changes))}))`);
-      profileSession(profileId).flushStorageData();
+      const relevantKeys = patch => Object.fromEntries(Object.entries(patch).map(([area, change]) =>
+        [area, [...Object.keys(change.set), ...change.remove]]));
+      const target = await bridge({ reads: relevantKeys(changes) });
+      const { excluded } = safeSettings(target.values);
+      const issues = [...target.issues];
+      let writes = Object.fromEntries(Object.entries(changes).flatMap(([area, change]) => {
+        if (!Object.hasOwn(target.values, area)) return [];
+        if (excluded[area]) issues.push({ area, reason: 'private' });
+        const eligible = key => !credentialKey(key) && !excluded[area]?.has(key);
+        const set = Object.entries(change.set).filter(([key, value]) => eligible(key) && !containsCredential(value));
+        const remove = change.remove.filter(eligible);
+        return set.length || remove.length ? [[area, { set: Object.fromEntries(set), remove }]] : [];
+      }));
+      const applied = new Set();
+      for (let attempt = 0; Object.keys(writes).length && attempt < 2; attempt++) {
+        const written = await bridge({ writes });
+        issues.push(...written.issues);
+        if (!written.applied.length) break;
+        profileSession(profileId).flushStorageData();
+        if (!isProfileOpen(profileId)) await delay(IDLE_STORAGE_GRACE_MS);
+        const attempted = Object.fromEntries(written.applied.map(area => [area, writes[area]]));
+        const verified = await bridge({ reads: relevantKeys(attempted) });
+        issues.push(...verified.issues);
+        writes = Object.fromEntries(Object.entries(attempted).filter(([area, change]) => {
+          const values = verified.values[area];
+          if (!values) return false;
+          if (Object.entries(change.set).some(([key, value]) => !Object.hasOwn(values, key) || !isDeepStrictEqual(values[key], value)) ||
+              change.remove.some(key => Object.hasOwn(values, key))) return true;
+          applied.add(area);
+          return false;
+        }));
+        if (attempt) issues.push(...Object.keys(writes).map(area => ({ area, reason: 'unconfirmed' })));
+      }
+      return { applied: applied.size > 0, issues };
     } finally {
-      window.destroy();
+      if (!window.isDestroyed()) window.destroy();
       unloadIfIdle(item, profileId);
     }
   }
   function state() {
     const { extensions, collections } = store.get();
-    return { extensions: structuredClone(extensions), collections: collections.map(({ links, ...item }) =>
+    return { extensions: extensions.map(publicExtension), collections: collections.map(({ links, ...item }) =>
       ({ ...item, count: links.length })) };
   }
+  function publicExtension({ settingsTemplate, ...item }) {
+    return { ...structuredClone(item), hasTemplate: Boolean(settingsTemplate && Object.keys(settingsTemplate).length) };
+  }
+  const activeItems = profileId => store.get().extensions.filter(item => item.profiles.includes(profileId));
   const requireItem = (items, id) => {
     const item = items.find(entry => entry.id === id);
     if (!item) throw Error('找不到这项扩展或书签。');
@@ -215,21 +385,48 @@ async function openBrowserLibrary({ filename, root, profileSession, isProfileOpe
     if (url.protocol !== 'chrome-extension:' || url.hostname !== extension.id) throw Error('无效的扩展页面。');
     return url.href;
   }
-  async function syncSettings(item, sourceProfileId, previous) {
-    const result = { updatedKeys: 0, synced: [], failures: [] };
+  function reportAreas(result, profileId, issues) {
+    const skipped = issues.filter(({ reason }) => reason === 'unavailable' || reason === 'private');
+    const failed = issues.filter(issue => !skipped.includes(issue));
+    if (skipped.length) {
+      result.skippedAreas ||= [];
+      result.skippedAreas.push(...skipped.map(issue => ({ profileId, ...issue })));
+    }
+    if (failed.length) {
+      result.failures.push({ profileId, error: '无法确认部分扩展设置已保存。', areas: failed });
+    }
+    return failed.length === 0;
+  }
+  async function syncSettings(configuration) {
+    const { extensionId, sourceProfileId, configurationId } = configuration.receipt;
+    const result = { configurationId, extensionId, sourceProfileId, updatedKeys: 0, synced: [], failures: [] };
     try {
-      const current = requireItem(store.get().extensions, item.id);
+      const current = requireItem(store.get().extensions, extensionId);
       if (!current.profiles.includes(sourceProfileId)) throw Error('设置来源已移除此扩展。');
       profileSession(sourceProfileId).flushStorageData();
-      const changes = settingsChanges(previous, await storage(current, sourceProfileId));
+      const source = await storage(current, sourceProfileId);
+      reportAreas(result, sourceProfileId, source.issues);
+      const changes = settingsChanges(configuration.previous, source.values, source.excluded);
       result.updatedKeys = Object.values(changes).reduce((sum, area) => sum + Object.keys(area.set).length + area.remove.length, 0);
       if (result.updatedKeys) {
-        for (const profileId of current.profiles.filter(id => id !== sourceProfileId)) {
+        await store.update(draft => {
+          const item = requireItem(draft.extensions, extensionId);
+          item.settingsTemplate = mergeSettingsChanges(item.settingsTemplate, changes);
+        });
+      }
+      configuration.previous = { ...configuration.previous, ...source.values };
+      const targets = current.profiles.filter(profileId => profileId !== sourceProfileId &&
+        (result.updatedKeys || configuration.pending.has(profileId)));
+      for (let offset = 0; offset < targets.length; offset += 4) {
+        await Promise.all(targets.slice(offset, offset + 4).map(async profileId => {
+          const patch = mergeSettingsChanges(configuration.pending.get(profileId), changes);
+          configuration.pending.set(profileId, patch);
           try {
-            await storage(current, profileId, changes);
-            result.synced.push(profileId);
+            const written = await storage(current, profileId, patch);
+            if (reportAreas(result, profileId, written.issues)) configuration.pending.delete(profileId);
+            if (written.applied) result.synced.push(profileId);
           } catch (error) { result.failures.push({ profileId, error: error.message }); }
-        }
+        }));
       }
     } catch (error) {
       result.failures.push({ profileId: sourceProfileId, error: error.message });
@@ -238,8 +435,17 @@ async function openBrowserLibrary({ filename, root, profileSession, isProfileOpe
   }
   return {
     state,
-    flush: () => pending,
-    import(filename, { catalogId, catalogName } = {}) {
+    async flush({ syncOpen = false } = {}) {
+      if (syncOpen) {
+        await serialize(async () => {
+          for (const configuration of configurations.values()) {
+            if (configuration.window && !configuration.window.isDestroyed()) await syncSettings(configuration);
+          }
+        });
+      }
+      await pending;
+    },
+    import(filename, { catalogId, catalogName, chromeStore } = {}) {
       return serialize(async () => {
         if (catalogId) {
           const installed = store.get().extensions.find(item => item.catalogId === catalogId);
@@ -263,8 +469,15 @@ async function openBrowserLibrary({ filename, root, profileSession, isProfileOpe
           const { directory, manifest } = await extensionManifest(staging);
           if (![2, 3].includes(manifest.manifest_version) || typeof manifest.name !== 'string' ||
               typeof manifest.version !== 'string') throw Error('扩展的 manifest.json 无效。');
-          const item = { id, name: (catalogId && catalogName) || manifest.name, version: manifest.version, profiles: [],
+          if (chromeStore) {
+            // Preserve the authenticated CRX identity when Electron loads the archive unpacked.
+            manifest.key = chromeStore.developerKey;
+            await files.writeFile(path.join(directory, 'manifest.json'), JSON.stringify(manifest, null, 2), 'utf8');
+          }
+          const item = { id, name: (catalogId && catalogName) || await extensionName(directory, manifest), version: manifest.version, profiles: [],
+            compatibility: extensionCompatibility(manifest), extensionId: keyedExtensionId(manifest),
             ...(catalogId ? { catalogId } : {}),
+            ...(chromeStore ? { chromeStoreId: chromeStore.id } : {}),
             popup: manifest.action?.default_popup || manifest.browser_action?.default_popup ||
               manifest.options_ui?.page || manifest.options_page || '' };
           await files.writeFile(path.join(directory, storagePage(item.id)), '<!doctype html><meta charset="utf-8">', { flag: 'wx' });
@@ -286,35 +499,55 @@ async function openBrowserLibrary({ filename, root, profileSession, isProfileOpe
         }
         const item = requireItem(store.get().extensions, id);
         if (source && !item.profiles.includes(source)) throw Error('请从已应用该扩展的 Profile 复制设置。');
-        const snapshot = source ? settingsChanges({}, await storage(item, source)) : undefined;
-        const applied = [], failures = [];
+        const result = { applied: [], failures: [] };
+        let snapshot;
+        if (source) {
+          const captured = await storage(item, source);
+          reportAreas(result, source, captured.issues);
+          snapshot = settingsChanges({}, captured.values);
+        }
         for (const target of targets) {
           try {
             await load(item, target);
-            if (snapshot && target !== source) await storage(item, target, snapshot);
-            applied.push(target);
+            const changes = source ? (target !== source ? snapshot : undefined)
+              : !item.profiles.includes(target) ? item.settingsTemplate : undefined;
+            if (changes && Object.keys(changes).length) {
+              const written = await storage(item, target, changes);
+              if (!reportAreas(result, target, written.issues)) {
+                if (item.profiles.includes(target)) result.applied.push(target);
+                else unload(item, target);
+                continue;
+              }
+            }
+            result.applied.push(target);
           } catch (error) {
             if (!item.profiles.includes(target)) unload(item, target);
-            else applied.push(target);
-            failures.push({ profileId: target, error: error.message });
+            else result.applied.push(target);
+            result.failures.push({ profileId: target, error: error.message });
           } finally { unloadIfIdle(item, target); }
         }
-        await store.update(data => { requireItem(data.extensions, id).profiles = applied; });
+        await store.update(data => { requireItem(data.extensions, id).profiles = result.applied; });
         for (const target of item.profiles) if (!targets.includes(target)) unload(item, target);
-        return { applied, failures };
+        return result;
       });
     },
     inherit(source, target) {
       return serialize(async () => {
         for (const item of store.get().extensions.filter(entry => entry.profiles.includes(source))) {
-          const snapshot = settingsChanges({}, await storage(item, source));
+          const captured = await storage(item, source);
+          const outcome = { failures: [] };
+          if (!reportAreas(outcome, source, captured.issues)) throw Error(outcome.failures[0].error);
+          const snapshot = settingsChanges({}, captured.values);
           try {
-            await storage(item, target, snapshot);
+            if (Object.keys(snapshot).length) {
+              const written = await storage(item, target, snapshot);
+              if (!reportAreas(outcome, target, written.issues)) throw Error(outcome.failures[0].error);
+            } else await load(item, target);
             await store.update(data => requireItem(data.extensions, item.id).profiles.push(target));
           } catch (error) {
             unload(item, target);
             throw error;
-          }
+          } finally { unloadIfIdle(item, target); }
         }
         await store.update(data => {
           data.personal.push(...data.personal.filter(item => item.profileId === source)
@@ -324,14 +557,14 @@ async function openBrowserLibrary({ filename, root, profileSession, isProfileOpe
       });
     },
     active(profileId) {
-      return store.get().extensions.filter(item => item.profiles.includes(profileId));
+      return activeItems(profileId).map(publicExtension);
     },
     activate(profileId) {
-      const missing = this.active(profileId).filter(item => !loaded(item, profileId));
+      const missing = activeItems(profileId).filter(item => !loaded(item, profileId));
       if (missing.length) return serialize(() => Promise.allSettled(missing.map(item => load(item, profileId))));
     },
     deactivate(profileId) {
-      for (const item of this.active(profileId)) {
+      for (const item of activeItems(profileId)) {
         if (configurations.get(item.id)?.sourceProfileId !== profileId) unload(item, profileId);
       }
     },
@@ -345,7 +578,7 @@ async function openBrowserLibrary({ filename, root, profileSession, isProfileOpe
       });
     },
     async popup(id, profileId, createWindow) {
-      const item = requireItem(this.active(profileId), id);
+      const item = requireItem(activeItems(profileId), id);
       if (!item.popup) throw Error('此扩展没有独立的设置页面。');
       const extension = await load(item, profileId);
       const url = settingsUrl(extension, item.popup);
@@ -366,11 +599,11 @@ async function openBrowserLibrary({ filename, root, profileSession, isProfileOpe
         if (!item.profiles.includes(sourceProfileId)) throw Error('请先把扩展应用到可用的 Profile。');
         const configurationId = randomUUID();
         const receipt = { configurationId, extensionId, sourceProfileId, configuring: true };
-        const configuration = { sourceProfileId, receipt, window: undefined };
+        const configuration = { sourceProfileId, receipt, window: undefined, pending: new Map() };
         configurations.set(extensionId, configuration);
-        let previous, window;
+        let window;
         try {
-          previous = await storage(item, sourceProfileId);
+          configuration.previous = (await storage(item, sourceProfileId)).values;
           const extension = await load(item, sourceProfileId);
           const page = extension.manifest.options_ui?.page || extension.manifest.options_page || item.popup;
           const url = settingsUrl(extension, page);
@@ -386,16 +619,22 @@ async function openBrowserLibrary({ filename, root, profileSession, isProfileOpe
         window.once('closed', () => {
           void serialize(async () => {
             try {
-              const result = await syncSettings(item, sourceProfileId, previous);
-              onComplete({ configurationId, extensionId, sourceProfileId, ...result });
+              onComplete(await syncSettings(configuration));
             } finally {
-              configurations.delete(extensionId);
+              if (configurations.get(extensionId) === configuration) configurations.delete(extensionId);
               unloadIfIdle(item, sourceProfileId);
             }
           }).catch(() => {});
         });
         if (debug === true) window.webContents.openDevTools({ mode: 'detach' });
         return receipt;
+      });
+    },
+    syncNow({ extensionId }) {
+      return serialize(() => {
+        const configuration = configurations.get(extensionId);
+        if (!configuration?.window || configuration.window.isDestroyed()) throw Error('请先打开此扩展的设置窗口。');
+        return syncSettings(configuration);
       });
     },
     bookmarks(profileId) {

@@ -79,6 +79,27 @@
     <section id="extensionCatalog" class="library-apply" aria-labelledby="extensionCatalogTitle" hidden>
       <h2 id="extensionCatalogTitle">扩展商店</h2>
       <div id="catalogItems" class="records"></div>
+      <form id="githubExtensionForm" class="library-apply">
+        <label class="field" for="githubExtensionUrl">从 GitHub 安装
+          <input id="githubExtensionUrl" type="text" placeholder="GitHub 仓库、Release 或安装包链接" maxlength="2048" required>
+        </label>
+        <button id="githubExtensionResolve" class="quiet" type="submit">查找安装包</button>
+        <p id="githubExtensionStatus" class="feedback" role="status" hidden></p>
+        <div id="githubExtensionAssets" class="records"></div>
+      </form>
+      <form id="officialExtensionForm" class="library-apply">
+        <label class="field" for="officialExtensionId">从 Chrome 应用商店安装
+          <input id="officialExtensionId" type="text" placeholder="Chrome 应用商店链接或扩展 ID" maxlength="2048" required>
+        </label>
+        <button class="quiet" type="submit">下载安装</button>
+        <p id="officialExtensionStatus" class="feedback" role="status" hidden></p>
+      </form>
+      <div class="record-controls library-apply">
+        <button type="button" class="text-action" data-extension-source="edge">浏览 Edge 扩展</button>
+        <button type="button" class="text-action" data-extension-source="chrome">浏览 Chrome 扩展</button>
+        <button type="button" class="text-action" data-extension-source="greasyfork">浏览 Greasy Fork 脚本</button>
+        <button type="button" class="text-action" data-extension-source="openuserjs">浏览 OpenUserJS 脚本</button>
+      </div>
     </section>
       <section id="applyLibraryPanel" class="library-apply" aria-labelledby="applyLibraryTitle" hidden>
     <form id="applyLibraryForm">
