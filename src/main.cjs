@@ -1,4 +1,4 @@
-const { app, BrowserWindow, WebContentsView, Menu, Tray, clipboard, ipcMain, nativeImage, powerSaveBlocker, safeStorage, session, shell } = require('electron');
+const { app, BrowserWindow, WebContentsView, Menu, Tray, clipboard, dialog, ipcMain, nativeImage, powerSaveBlocker, safeStorage, session, shell } = require('electron');
 const { randomUUID } = require('node:crypto');
 const { createServer } = require('node:http');
 const { once } = require('node:events');
@@ -10,15 +10,15 @@ const { CrawlManager, crawlSummary } = require('./crawl.cjs');
 const { CrawlBrowserPool } = require('./crawl-browser.cjs');
 const { captureRegion } = require('./visual.cjs');
 const { NetworkJsonTap } = require('./network-json.cjs');
-const { agentName, startGateway } = require('./gateway.cjs');
-const { runAgent } = require('./agent.cjs');
+const { startGateway } = require('./gateway.cjs');
 const { loadProfiles } = require('./profiles.cjs');
 const { loadPasswordVault } = require('./password-vault.cjs');
 const { fillSavedLogin } = require('./login-fill.cjs');
 const { forwardSurfaceInput } = require('./surface-input.cjs');
 const { Handoff } = require('./handoff.cjs');
 const { addressUrl, navigationFailure, webUrl } = require('./navigation.cjs');
-const defaultModel = { endpoint: 'https://api.deepseek.com/v1', model: 'deepseek-flash' };
+const { openBrowserLibrary } = require('./browser-library.cjs');
+const { removeManagedFile } = require('./managed-cleanup.cjs');
 
 app.setName('TaskMaster Desktop');
 const isSmoke = process.argv.includes('--smoke') && !!process.env.TASKMASTER_DATA_DIR;
@@ -28,12 +28,15 @@ if (process.argv.includes('--smoke') && !isSmoke) {
 }
 if (process.env.TASKMASTER_DATA_DIR) app.setPath('userData', process.env.TASKMASTER_DATA_DIR);
 const windows = new Map();
+const closedTabs = new Map();
+const profileChanges = new Set();
+const jobWaiters = new Map();
 const collectionProfiles = new Set();
 const agentActivity = new Map();
 const demoStats = { crawlerMediaRequests: 0 };
 let host, jobs, crawls, crawlBrowser, gateway, demo, demoBase, activeId, layout, previewTimer;
 let profiles, vault, tray;
-let settings = {};
+let library, cleaning, previewGeneration = 0, previewsPaused = false;
 let stateWrite = Promise.resolve();
 let previewIndex = 0;
 let quitting = false;
@@ -80,23 +83,18 @@ function recordAgentActivity(event) {
   emit('agents', listAgentActivity());
 }
 
-function agentConnection(name) {
+function agentConnection() {
   const serverName = 'taskmaster';
   if (!app.isPackaged) return { available: false, serverName, message: '请从安装版复制可自动唤醒应用的配置。' };
-  const selected = agentName(name);
-  const windowsPlatform = process.platform === 'win32';
-  const args = [path.join(process.resourcesPath, 'app.asar', 'tools', 'taskmaster.cjs'), 'mcp',
-    ...(selected ? ['--agent', selected] : [])];
+  const args = [path.join(process.resourcesPath, 'app.asar', 'tools', 'taskmaster.cjs'), 'mcp'];
   const spec = { command: process.execPath, args, env: { ELECTRON_RUN_AS_NODE: '1' } };
-  const quote = value => `'${value.replace(/'/g, windowsPlatform ? "''" : "'\\''")}'`;
-  const codexCommand = `codex mcp add --env ELECTRON_RUN_AS_NODE=1 ${serverName} -- ${[spec.command, ...args].map(quote).join(' ')}`;
-  return { available: true, serverName, spec, codexCommand,
-    ...(windowsPlatform ? { launcher: path.join(process.resourcesPath, 'taskmaster.cmd') } : {}) };
+  return { available: true, serverName, spec };
+}
+function storedWindow({ id, title, url, profileId, offscreen }) {
+  return { id, title, profileId, offscreen, url: url.startsWith(demoBase) ? '@demo' : url };
 }
 function saveWindows() {
-  const state = [...windows.values()].map(({ id, title, url, profileId, offscreen }) => ({
-    id, title, profileId, offscreen, url: url.startsWith(demoBase) ? '@demo' : url
-  }));
+  const state = [...windows.values()].map(storedWindow).concat([...closedTabs.values()]);
   stateWrite = stateWrite.catch(() => {}).then(() => saveJson(dataPath('windows.json'), state));
   stateWrite.catch(error => emit('error', error.message));
 }
@@ -106,13 +104,15 @@ function entryFor(id) {
   return entry;
 }
 function publicWindow(entry) {
-  const { id, title, url, profileId, offscreen, batchEnabled, collectionEnabled, collectionRequest, realtimeActive, status, task, manual, download, performance, navigation } = entry;
+  const { id, title, url, profileId, offscreen, batchEnabled, collectionEnabled, collectionRequest, realtimeActive, status, task, download, navigation } = entry;
   return { id, title, url, profileId, profileName: profiles.get(profileId)?.name, batchEnabled, collectionEnabled,
+    mode: collectionEnabled ? 'collection' : 'realtime',
     offscreen, collectionRequest, realtimeActive, verification: entry.handoff.verification, handoffRevision: entry.handoff.revision,
-    agentRunning: Boolean(entry.agent), status, task, manual, download, performance, navigation };
+    status, task, download, navigation };
 }
 function report(entry, change = {}) {
   Object.assign(entry, change);
+  if (windows.get(entry.id) !== entry || quitting) return;
   emit('window', publicWindow(entry));
 }
 
@@ -228,13 +228,16 @@ function selectWindow(id) {
   return activeId;
 }
 async function refreshPreview(entry) {
-  const page = entry?.view.webContents;
-  if (!page || page.isDestroyed() || !host?.isVisible() || host.isMinimized() || entry.previewing || entry.url === 'about:blank') return;
-  if (entry.agent || backgroundOwns(entry.id)) return;
+  if (quitting || !entry || windows.get(entry.id) !== entry || !host || host.isDestroyed() ||
+      !host.isVisible() || host.isMinimized() || entry.previewing || entry.url === 'about:blank') return;
+  const page = entry.view.webContents;
+  if (page.isDestroyed()) return;
+  if (previewsPaused || backgroundOwns(entry.id)) return;
+  const generation = previewGeneration;
   entry.previewing = true;
   try {
     const image = await entry.engine.preview();
-    if (image) {
+    if (image && generation === previewGeneration && windows.get(entry.id) === entry) {
       const source = nativeImage.createFromDataURL(image);
       if (source.isEmpty()) return;
       const resized = source.resize({ width: Math.min(420, source.getSize().width), quality: 'good' });
@@ -250,6 +253,19 @@ async function refreshPreview(entry) {
   }
 }
 function profilePartition(id) { return 'persist:taskmaster-' + id; }
+function profileSession(id) { return session.fromPartition(profilePartition(id)); }
+
+function extensionWindow(profile, show = false) {
+  const window = new BrowserWindow({ width: 520, height: 660, show, parent: show ? host : undefined,
+    webPreferences: { session: profile, sandbox: true, contextIsolation: true, nodeIntegration: false } });
+  window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+  window.webContents.on('will-navigate', (event, url) => {
+    const current = URL.parse(window.webContents.getURL());
+    const next = URL.parse(event.url ?? url ?? '');
+    if (!current || next?.protocol !== 'chrome-extension:' || next.hostname !== current.hostname) event.preventDefault();
+  });
+  return window;
+}
 
 async function loadBrowserPage(entry, url) {
   try {
@@ -266,22 +282,38 @@ async function loadBrowserPage(entry, url) {
   }
 }
 
-async function createWindow({ id = randomUUID(), title = '新标签页', url = 'about:blank', profileId, restore = false, offscreen = false } = {}) {
+async function createWindow({ url = 'about:blank', profileId, restore = false, ...options } = {}) {
   const profile = profiles.get(profileId);
   if (!profile) throw Error('找不到此 Profile。');
-  if (windows.has(id)) throw Error('此窗口已存在。');
   const destination = url === '@demo' ? demoBase : webUrl(url);
+  const extensions = library?.activate(profile.id);
+  if (extensions) {
+    for (const result of await extensions) if (result.status === 'rejected') emit('error', result.reason.message);
+  }
+  const entry = mountWindow({ ...options, profileId: profile.id });
+  if (restore) entry.url = destination;
+  const loaded = loadBrowserPage(entry, destination);
+  if (!restore) await loaded;
+  saveWindows();
+  return publicWindow(entry);
+}
+
+function mountWindow({ id = randomUUID(), title = '新标签页', profileId, offscreen = false, guest } = {}) {
+  if (windows.has(id)) throw Error('此窗口已存在。');
+  previewsPaused = false;
   const view = new WebContentsView({
+    ...(guest ? { webContents: guest } : {}),
     webPreferences: {
-      partition: profilePartition(profile.id),
+      partition: profilePartition(profileId),
       sandbox: true, contextIsolation: true, nodeIntegration: false, backgroundThrottling: false, offscreen: offscreen === true
     }
   });
   view.setBounds({ x: 0, y: 0, width: 1120, height: 690 });
   const entry = {
-    id, view, title, profileId: profile.id, url: 'about:blank', engine: new BrowserEngine({ view, id }), offscreen: offscreen === true,
-    batchEnabled: collectionProfiles.has(profile.id), collectionEnabled: collectionProfiles.has(profile.id),
-    status: 'ready', task: '', manual: false, queue: Promise.resolve(), handoff: new Handoff(), collectionGate: new Handoff()
+    id, view, title, profileId, url: 'about:blank', engine: new BrowserEngine({ view, id }), offscreen: offscreen === true,
+    batchEnabled: collectionProfiles.has(profileId), collectionEnabled: collectionProfiles.has(profileId),
+    status: 'ready', task: '', queue: Promise.resolve(), handoff: new Handoff(), collectionGate: new Handoff(),
+    downloads: 0
   };
   entry.engine.nativeSurface = () => useParkedSurface(entry);
   parkView(entry);
@@ -312,20 +344,31 @@ async function createWindow({ id = randomUUID(), title = '新标签页', url = '
     if (error) report(entry, { navigation: { url, error } });
     else if (entry.navigation?.loading && entry.navigation.url === url) report(entry, { navigation: undefined });
   });
-  page.setWindowOpenHandler(({ url: target }) => {
+  page.setWindowOpenHandler(({ url: target, disposition }) => {
+    let url;
     try {
-      const id = randomUUID();
-      const url = webUrl(target);
-      const loaded = createWindow({ id, url, profileId: profile.id, offscreen: entry.offscreen });
-      loaded.catch(error => emit('error', error.message));
-      const child = windows.get(id);
-      if (child) {
-        child.navigationReady = Promise.race([loaded, once(child.view.webContents, 'dom-ready',
-          { signal: AbortSignal.timeout(1700) })]).catch(() => undefined);
-        entry.engine.openedWindow({ id, url });
-      }
-    } catch {}
-    return { action: 'deny' };
+      url = webUrl(target || 'about:blank');
+    } catch { return { action: 'deny' }; }
+    if (quitting || entry.closingTab || profileChanges.has(entry.profileId)) return { action: 'deny' };
+    const front = activeId === entry.id && !entry.externalInput && !backgroundOwns(entry.id) &&
+      disposition !== 'background-tab' && host.isVisible() && !host.isMinimized();
+    return {
+      action: 'allow', outlivesOpener: true,
+      overrideBrowserWindowOptions: { webPreferences: {
+        sandbox: true, contextIsolation: true, nodeIntegration: false, backgroundThrottling: false, offscreen: entry.offscreen,
+      } },
+      createWindow(options) {
+        const child = mountWindow({ profileId, offscreen: entry.offscreen, guest: options.webContents });
+        child.navigationReady = once(child.view.webContents, 'dom-ready', { signal: AbortSignal.timeout(1700) }).catch(() => undefined);
+        entry.engine.openedWindow({ id: child.id, url });
+        saveWindows();
+        if (front) {
+          selectWindow(child.id);
+          emit('focusWindow', { id: child.id });
+        }
+        return child.view.webContents;
+      },
+    };
   });
   page.on('page-title-updated', (_event, value) => {
     report(entry, { title: page.getURL() === 'about:blank' ? '新标签页' : value || '浏览器窗口' });
@@ -335,6 +378,7 @@ async function createWindow({ id = randomUUID(), title = '新标签页', url = '
   page.on('did-navigate', updated);
   page.on('did-navigate-in-page', updated);
   page.on('did-finish-load', () => {
+    previewsPaused = false;
     if (entry.navigation?.loading) report(entry, { navigation: undefined });
     updated();
     setTimeout(() => refreshPreview(entry), 180);
@@ -342,41 +386,75 @@ async function createWindow({ id = randomUUID(), title = '新标签页', url = '
   partitionSession.setPermissionRequestHandler((_contents, _permission, callback) => callback(false));
   const onDownload = (_event, item, contents) => {
     if (contents !== page) return;
+    entry.downloads += 1;
     const name = item.getFilename().replace(/[^\p{L}\p{N}._ -]/gu, '_').slice(0, 115).replace(/[ .]+$/, '') || 'download';
     const target = path.join(app.getPath('downloads'), 'TaskMaster', randomUUID().slice(0, 8), name);
     item.setSavePath(target);
     item.once('done', (_finished, state) => {
+      entry.downloads -= 1;
       if (state === 'completed') report(entry, { download: { name, path: target } });
       else report(entry, { task: '下载未完成' });
     });
   };
   partitionSession.on('will-download', onDownload);
-  page.once('destroyed', () => partitionSession.off('will-download', onDownload));
-  report(entry);
-  if (restore) entry.url = destination;
-  const loaded = loadBrowserPage(entry, destination);
-  if (!restore) await loaded;
-  saveWindows();
-  return publicWindow(entry);
-}
-async function closeWindow(id) {
-  const entry = entryFor(id);
-  return withWindow(entry, async () => {
-    if (entry.agent || backgroundOwns(id)) throw Error('请先停止此窗口正在运行的任务。');
-    if (allJobs(id).some(job => job.hasCheckpoint && ['stopped', 'interrupted', 'failed'].includes(job.status))) {
-      throw Error('此窗口有可恢复的断点，请先在「后台任务」处理它。');
+  page.once('destroyed', () => {
+    partitionSession.off('will-download', onDownload);
+    if (quitting || windows.get(id) !== entry) return;
+    if (activeId === id) {
+      stopScreen(entry);
+      activeId = undefined;
+      layout = undefined;
     }
-    if (activeId === id) selectWindow();
     windows.delete(id);
     clearTimeout(entry.activityTimer);
     entry.handoff.close();
     entry.collectionGate.close();
-    await entry.feed?.stop();
-    host.contentView.removeChildView(entry.view);
-    entry.view.webContents.close();
-    entry.quietHost?.destroy();
+    entry.feed?.stop().catch(() => {});
+    if (host && !host.isDestroyed()) host.contentView.removeChildView(entry.view);
+    if (entry.quietHost && !entry.quietHost.isDestroyed()) entry.quietHost.destroy();
     saveWindows();
-    emit('state', publicState());
+    if (!quitting) emit('state', publicState());
+  });
+  report(entry);
+  return entry;
+}
+function canClose(entry, keepTabs) {
+  if (backgroundOwns(entry.id) || entry.downloads) throw Error('请先等此窗口的任务或下载结束。');
+  if (entry.handoff.verification) throw Error('此窗口正在等待人工验证。');
+  if (!keepTabs && allJobs(entry.id).some(job => job.hasCheckpoint && ['stopped', 'interrupted', 'failed'].includes(job.status))) {
+    throw Error('此窗口有可恢复的断点，请先在「后台任务」处理它。');
+  }
+}
+
+async function closeWindow(id, keepTabs = false) {
+  const entry = entryFor(id);
+  return withWindow(entry, async () => {
+    canClose(entry, keepTabs);
+    const page = entry.view.webContents;
+    if (page.isDestroyed()) return { id, closed: true };
+    if (keepTabs) closedTabs.set(id, { ...storedWindow(entry), closed: true });
+    entry.closingTab = true;
+    const closed = await new Promise(resolve => {
+      const finish = value => {
+        clearTimeout(timer);
+        page.off('destroyed', destroyed);
+        page.off('will-prevent-unload', blocked);
+        resolve(value);
+      };
+      const destroyed = () => finish(true);
+      const blocked = () => finish(false);
+      const timer = setTimeout(blocked, 4000);
+      page.once('destroyed', destroyed);
+      page.once('will-prevent-unload', blocked);
+      page.close({ waitForBeforeUnload: true });
+    });
+    entry.closingTab = false;
+    if (!closed) {
+      closedTabs.delete(id);
+      saveWindows();
+      throw Error('网页请求保留未保存的内容，请处理后再关闭。');
+    }
+    return { id, closed: true };
   });
 }
 function withWindow(entry, callback) {
@@ -384,9 +462,114 @@ function withWindow(entry, callback) {
   entry.queue = result.catch(() => {});
   return result;
 }
+
+async function changeProfile(id, work) {
+  if (!id || !profiles.get(id)) throw Error('请选择有效的 Profile。');
+  if (profileChanges.has(id)) throw Error('此 Profile 正在打开或关闭。');
+  profileChanges.add(id);
+  try { return await work(); }
+  finally {
+    profileChanges.delete(id);
+    saveWindows();
+    emit('state', publicState());
+  }
+}
+
+async function openProfile(id) {
+  let selected = [...windows.values()].find(entry => entry.profileId === id);
+  for (const record of [...closedTabs.values()].filter(entry => entry.profileId === id)) {
+    closedTabs.delete(record.id);
+    try { selected = await createWindow({ ...record, restore: true }); }
+    catch (error) { closedTabs.set(record.id, record); throw error; }
+  }
+  return selected ? publicWindow(windows.get(selected.id)) : createWindow({ profileId: id });
+}
+
+async function closeProfile(id) {
+  const entries = [...windows.values()].filter(entry => entry.profileId === id);
+  for (const entry of entries) canClose(entry, true);
+  try {
+    for (const entry of entries) await closeWindow(entry.id, true);
+  } catch (error) {
+    if (entries.some(entry => closedTabs.has(entry.id))) await openProfile(id);
+    throw error;
+  }
+  library.deactivate(id);
+  return { closed: entries.length };
+}
+
+async function deleteProfile(id) {
+  const affected = [...windows.values(), ...closedTabs.values()].filter(entry => entry.profileId === id);
+  if (affected.some(entry => allJobs(entry.id).some(job =>
+    job.hasCheckpoint && ['stopped', 'interrupted', 'failed'].includes(job.status)))) {
+    throw Error('此 Profile 有可恢复的任务，请先在后台任务中处理。');
+  }
+  await closeProfile(id);
+  const local = profileSession(id);
+  await local.clearStorageData();
+  await local.clearCache();
+  await local.clearCodeCaches({});
+  await vault.removeProfile(id);
+  await library.removeProfile(id);
+  collectionProfiles.delete(id);
+  for (const record of affected) closedTabs.delete(record.id);
+  saveWindows();
+  await stateWrite;
+  await profiles.remove(id);
+  return { deleted: true };
+}
+
+function cleanFiles(includeResults) {
+  if (cleaning) return cleaning;
+  cleaning = (async () => {
+    previewsPaused = true;
+    previewGeneration++;
+    let screenshots = 0;
+    for (const entry of windows.values()) {
+      if (entry.thumbnail) screenshots++;
+      entry.thumbnail = undefined;
+    }
+    emit('previewsCleared');
+    let caches = 0, skipped = 0;
+    for (const profile of profiles.list().profiles) {
+      if ([...windows.values()].some(entry => entry.profileId === profile.id && backgroundOwns(entry.id))) { skipped++; continue; }
+      try {
+        await profileSession(profile.id).clearCache();
+        await profileSession(profile.id).clearCodeCaches({});
+        caches++;
+      } catch { skipped++; }
+    }
+    const scripted = await jobs.cleanup(includeResults);
+    const crawled = await crawls.cleanup(includeResults);
+    const legacy = await removeManagedFile(dataPath(''), 'settings.json');
+    emit('jobs', allJobs());
+    return { screenshots, caches, skipped, scripts: scripted.scripts,
+      temporary: scripted.temporary + crawled.temporary + Number(legacy), outputs: scripted.outputs + crawled.outputs };
+  })().finally(() => { cleaning = undefined; });
+  return cleaning;
+}
 function allJobs(id) {
   return [...(jobs?.list(id) || []), ...(crawls?.summaries(id) || [])]
     .sort((left, right) => String(right.createdAt).localeCompare(String(left.createdAt)));
+}
+function waitJob({ jobId, timeoutMs = 25000 }) {
+  const job = allJobs().find(item => item.id === jobId);
+  if (!job) throw Error('找不到此后台任务。');
+  if (!['queued', 'running', 'stopping'].includes(job.status)) return { ready: true, job };
+  if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 50 || timeoutMs > 30000) throw Error('等待时限应为 50 至 30000 毫秒。');
+  const waiters = jobWaiters.get(jobId) || new Set();
+  if (waiters.size >= 16) throw Error('此任务的等待连接已满。');
+  jobWaiters.set(jobId, waiters);
+  return new Promise(resolve => {
+    const finish = (ready, settled) => {
+      clearTimeout(timer);
+      waiters.delete(finish);
+      if (!waiters.size) jobWaiters.delete(jobId);
+      resolve({ ready, job: settled });
+    };
+    const timer = setTimeout(() => finish(false, allJobs().find(item => item.id === jobId)), timeoutMs);
+    waiters.add(finish);
+  });
 }
 function backgroundOwns(id) {
   return jobs?.owns(id) || crawls?.owns(id);
@@ -395,8 +578,7 @@ function isCrawl(jobId) {
   return crawls?.has(jobId);
 }
 function updateSuspendBlocker() {
-  const working = !quitting && [...windows.values()].some(entry =>
-    (entry.agent && !entry.waitingForCollection && !entry.handoff.verification) || backgroundOwns(entry.id));
+  const working = !quitting && [...windows.values()].some(entry => backgroundOwns(entry.id));
   if (working && suspendBlocker === undefined) suspendBlocker = powerSaveBlocker.start('prevent-app-suspension');
   if (!working && suspendBlocker !== undefined) {
     powerSaveBlocker.stop(suspendBlocker);
@@ -404,6 +586,10 @@ function updateSuspendBlocker() {
   }
 }
 function backgroundChanged(job) {
+  if (!['queued', 'running', 'stopping'].includes(job.status)) {
+    const waiters = jobWaiters.get(job.id);
+    if (waiters) for (const finish of waiters) finish(true, isCrawl(job.id) ? crawlSummary(job) : job);
+  }
   emit('jobs', allJobs());
   const entry = windows.get(job.windowId);
   if (entry) report(entry);
@@ -414,13 +600,15 @@ function publicState() {
   const { profiles: items, defaultId } = publicProfiles();
   return {
     windows: [...windows.values()].map(publicWindow), jobs: allJobs(),
-    configured: modelConfigured(), demoUrl: demoBase,
+    demoUrl: demoBase,
     chromium: process.versions.chrome, activeId, profiles: items, defaultProfileId: defaultId
   };
 }
 function publicProfiles() {
   const { profiles: items, defaultId } = profiles.list();
   return { defaultId, profiles: items.map(profile => ({ ...profile,
+    open: [...windows.values()].some(entry => entry.profileId === profile.id),
+    savedTabs: [...closedTabs.values()].filter(entry => entry.profileId === profile.id).length,
     mode: collectionProfiles.has(profile.id) ? 'collection' : 'realtime' })) };
 }
 
@@ -428,7 +616,7 @@ function setProfileMode(id, mode) {
   if (!id || !profiles.get(id) || !['realtime', 'collection'].includes(mode)) throw Error('请选择 Profile 和使用模式。');
   const collecting = mode === 'collection';
   const affected = [...windows.values()].filter(entry => entry.profileId === id);
-  if (affected.some(entry => (entry.agent && !entry.waitingForCollection) || backgroundOwns(entry.id))) {
+  if (affected.some(entry => backgroundOwns(entry.id))) {
     throw Error('请先等此 Profile 的任务结束。');
   }
   if (collecting) collectionProfiles.add(id);
@@ -442,7 +630,16 @@ function setProfileMode(id, mode) {
 }
 
 async function dispatch(action, args = {}, source = 'external') {
-  if (action === 'list') return [...windows.values()].map(publicWindow);
+  if (action === 'list') {
+    const { profile, offset = 0, limit } = args;
+    if (!Number.isSafeInteger(offset) || offset < 0 || (limit !== undefined && (!Number.isSafeInteger(limit) || limit < 1 || limit > 100))) {
+      throw Error('无效的窗口分页参数。');
+    }
+    const selected = profile === undefined ? undefined : profiles.resolve(profile);
+    if (profile !== undefined && !selected) throw Error('找不到此 Profile。');
+    return [...windows.values()].filter(entry => !selected || selected.id === entry.profileId)
+      .slice(offset, limit === undefined ? undefined : offset + limit).map(publicWindow);
+  }
   if (action === 'profiles') return publicProfiles();
   if (action === 'service') return { running: true, visible: host.isVisible() && !host.isMinimized(),
     version: app.getVersion(), browser: 'chromium', chromium: process.versions.chrome };
@@ -450,10 +647,15 @@ async function dispatch(action, args = {}, source = 'external') {
     const url = args.url === undefined ? 'about:blank' : webUrl(args.url);
     const profile = args.newProfile === undefined ? profiles.resolve(args.profile) : await profiles.create(args.newProfile);
     if (!profile) throw Error('找不到此 Profile。');
+    if (profileChanges.has(profile.id)) throw Error('此 Profile 正在打开或关闭。');
     if (args.newProfile !== undefined) emit('state', publicState());
     return createWindow({ url, profileId: profile.id, offscreen: true });
   }
-  if (action === 'jobs') return allJobs(args.id);
+  if (action === 'close') return closeWindow(args.id);
+  if (action === 'jobs') return allJobs(args.id).filter(job => !args.jobId || args.jobId === job.id);
+  if (action === 'waitJob') return waitJob(args);
+  if (action === 'jobResult') return jobs.result(args);
+  if (action === 'crawlRows') return crawls.rows(args);
   if (action === 'stopJob') return isCrawl(args.jobId) ? crawls.stop(args.jobId).then(crawlSummary) : jobs.stop(args.jobId);
   const entry = entryFor(args.id);
   if (action === 'status') return { ...publicWindow(entry), jobs: allJobs(args.id) };
@@ -468,16 +670,12 @@ async function dispatch(action, args = {}, source = 'external') {
     report(entry, { status: 'waiting', realtimeActive: false });
     return state;
   }
-  if (action === 'waitHandoff') return entry.handoff.wait(args.after, args.timeoutMs, source === 'agent' ? args.signal : undefined);
+  if (action === 'waitHandoff') return entry.handoff.wait(args.after, args.timeoutMs);
   if (action === 'requestCollection') {
     const profileName = profiles.get(entry.profileId)?.name || '当前资料';
     const instruction = `请在「${profileName}」的模式滑块上选择「批量采集」。`;
     if (!entry.collectionEnabled) {
       if (typeof args.reason !== 'string' || !args.reason.trim() || args.reason.length > 400) throw Error('请简要说明采集范围。');
-      if (source === 'agent') {
-        entry.waitingForCollection = true;
-        updateSuspendBlocker();
-      }
       if (!entry.collectionGate.verification) entry.collectionGate.request('批量采集');
       report(entry, { collectionRequest: { reason: args.reason.trim(), instruction, requestedAt: new Date().toISOString() } });
     }
@@ -487,24 +685,18 @@ async function dispatch(action, args = {}, source = 'external') {
   }
   if (action === 'waitCollection') {
     if (entry.collectionEnabled) {
-      if (source === 'agent') { entry.waitingForCollection = false; updateSuspendBlocker(); }
       return { ready: true, collectionEnabled: true, after: entry.collectionGate.revision };
     }
     if (!entry.collectionGate.verification) entry.collectionGate.request('批量采集');
-    const pending = await entry.collectionGate.wait(args.after, args.timeoutMs, source === 'agent' ? args.signal : undefined);
+    const pending = await entry.collectionGate.wait(args.after, args.timeoutMs);
     if (pending.ready && !entry.collectionEnabled) return { ready: false, after: entry.collectionGate.revision };
-    if (pending.ready && source === 'agent') {
-      entry.waitingForCollection = false;
-      updateSuspendBlocker();
-    }
     return pending;
   }
-  if (action === 'crawlRows') return crawls.rows(args);
   if (source === 'external' && LIVE_FEEDBACK.has(action)) markRealtimeActivity(entry);
   if (action === 'submitJob' || action === 'resumeJob' || action === 'rerunScript' || action === 'crawl') {
     return withWindow(entry, async () => {
-      if ((entry.agent && source !== 'agent') || entry.manual || backgroundOwns(entry.id)) {
-        throw Error('请等当前操作结束，或交回 Agent 控制。');
+      if (backgroundOwns(entry.id) || (entry.handoff.verification && source !== 'human')) {
+        throw Error('请等当前任务结束，或先完成人工验证。');
       }
       if (action === 'crawl' && !entry.collectionEnabled) {
         const purpose = typeof args.project?.purpose === 'string' ? args.project.purpose.slice(0, 250) : '';
@@ -518,13 +710,9 @@ async function dispatch(action, args = {}, source = 'external') {
     });
   }
   if (action === 'observe') return withWindow(entry, () => entry.engine.observe(args));
-  if (action === 'checkActionOutcome' && source === 'agent') {
-    return withWindow(entry, () => entry.engine.checkActionOutcome(args.operationId, args.timeoutMs, args.expectedText, args.expectedField));
-  }
-  if (action === 'find') return withWindow(entry, () => entry.engine.find(args, source === 'agent' ? args.emptyOverviewLimit : undefined));
+  if (action === 'find') return withWindow(entry, () => entry.engine.find(args));
   if (action === 'extract') return withWindow(entry, () => entry.engine.extract(args));
   if (action === 'wait') return entry.engine.wait(args);
-  if (action === 'watch' && source === 'agent') return entry.engine.wait(args, { watch: true, signal: args.signal });
   if (action === 'feed') {
     entry.feed ||= new NetworkJsonTap({ engine: entry.engine });
     return withWindow(entry, () => entry.feed.request(args));
@@ -534,25 +722,24 @@ async function dispatch(action, args = {}, source = 'external') {
     try { return await captureRegion({ engine: entry.engine, options: args }); }
     finally { release?.(); }
   }));
-  if (action === 'image' && source === 'agent') return withWindow(entry, () => entry.engine.preview());
   if (action !== 'act' && action !== 'batch') throw Error('未知浏览器指令。');
   return withWindow(entry, async () => {
     if (backgroundOwns(entry.id)) throw Error('当前窗口有后台任务在运行。');
-    if (entry.agent && source !== 'agent') throw Error('当前窗口有 Agent 正在操作。');
-    if (entry.manual && source !== 'human') throw Error('当前窗口由用户接管。');
     if (entry.handoff.verification && source !== 'human') throw Error('需要人工验证。请等待用户交还，再读取最新页面。');
     if (entry.collectionEnabled && source !== 'human') throw Error('此 Profile 处于批量采集模式，请手动切换到实时看屏后再操作网页。');
     const group = action === 'batch' ? args.steps : [args];
     if (!Array.isArray(group) || group.length !== 1) throw Error('实时控制每次执行一个动作。请先读取当前动作的结果。');
     const act = { ...group[0] };
     if (act.type === 'navigate') act.url = webUrl(act.url);
-    const result = source === 'human' && act.type === 'navigate'
-      ? { ...await loadBrowserPage(entry, act.url), type: act.type }
-      : await entry.engine.act(act);
-    if (source !== 'agent') {
-      report(entry, { status: result?.ok === false ? 'failed' : 'ready',
-        task: result?.error || (typeof result?.feedback === 'string' ? result.feedback : '') });
-    }
+    let result;
+    entry.externalInput = source !== 'human';
+    try {
+      result = source === 'human' && act.type === 'navigate'
+        ? { ...await loadBrowserPage(entry, act.url), type: act.type }
+        : await entry.engine.act(act);
+    } finally { entry.externalInput = false; }
+    report(entry, { status: result?.ok === false ? 'failed' : 'ready',
+      task: result?.error || (typeof result?.feedback === 'string' ? result.feedback : '') });
     return action === 'batch' ? { results: [result] } : result;
   });
 }
@@ -587,113 +774,42 @@ async function serveDemo() {
   await new Promise(resolve => demo.listen(0, '127.0.0.1', resolve));
   demoBase = `http://127.0.0.1:${demo.address().port}/`;
 }
-function modelEndpoint(raw) {
-  if (!raw) return '';
-  const endpoint = new URL(raw);
-  if (endpoint.username || endpoint.password || (endpoint.protocol !== 'https:' &&
-      !(endpoint.protocol === 'http:' && ['localhost', '127.0.0.1', '[::1]'].includes(endpoint.hostname)))) {
-    throw Error('模型服务请使用 HTTPS，或同机 HTTP 地址。');
-  }
-  return endpoint.href.replace(/\/$/, '');
-}
-function modelConfigured() {
-  return Boolean(settings.endpoint && settings.model &&
-    (new URL(settings.endpoint).hostname !== 'api.deepseek.com' || settings.secret));
-}
-async function agentStart(entry, task) {
-  if (entry.agent || backgroundOwns(entry.id) || entry.manual) throw Error('请先结束当前操作。');
-  if (typeof task !== 'string' || !task.trim() || task.length > 1200) throw Error('请输入有效指令，最多 1200 个字符。');
-  const demo = entry.url === demoBase;
-  const configured = modelConfigured();
-  if (!demo && !configured) throw Error('请先在「模型设置」填写 API Key。');
-  const controller = new AbortController();
-  const owned = new Set([entry]);
-  let active = entry;
-  entry.agent = controller;
-  updateSuspendBlocker();
-  report(entry, { task, status: 'thinking', performance: undefined });
-  try {
-    return await runAgent({
-      task, signal: controller.signal, demo,
-      settings: { ...(configured ? settings : {}), collectionMode: entry.collectionEnabled,
-        key: configured && settings.secret ? safeStorage.decryptString(Buffer.from(settings.secret, 'base64')) : '' },
-      dispatch: async (action, params) => {
-        const result = await dispatch(action, { ...params, id: active.id }, 'agent');
-        const next = result?.outcome?.state === 'opened_window' && windows.get(result.openedWindowId);
-        if (next && next.profileId === entry.profileId && !next.agent && !next.manual && !backgroundOwns(next.id)) {
-          active = next;
-          active.agent = controller;
-          owned.add(active);
-          await next.navigationReady;
-          return { ...result, followedWindow: true };
-        }
-        return result;
-      },
-      update: change => {
-        report(entry, change);
-        if (active !== entry) report(active, change);
-        updateSuspendBlocker();
-      }
-    });
-  } catch (error) {
-    report(entry, { status: entry.manual ? 'manual' : controller.signal.aborted ? 'ready' : 'failed',
-      task: entry.manual ? '当前窗口由你操作。' : controller.signal.aborted ? '已停止 Agent' : error.message });
-    return { ok: false, error: error.message };
-  } finally {
-    for (const window of owned) {
-      if (window.agent !== controller) continue;
-      window.agent = undefined;
-      window.waitingForCollection = false;
-      report(window);
-    }
-    updateSuspendBlocker();
-  }
-}
 async function surfaceInput(entry, input) {
   if (!entry.offscreen || !entry.screenLease || activeId !== entry.id || shellObscured ||
       !host.isVisible() || host.isMinimized()) return false;
   return forwardSurfaceInput(entry.engine, entry.view.getBounds(), input);
 }
 
-async function toggleManual(entry) {
-  if (backgroundOwns(entry.id)) throw Error('请先停止该窗口的后台任务。');
-  if (!entry.manual && !entry.handoff.verification) {
-    entry.agent?.abort();
-    report(entry, { manual: true, status: 'manual' });
-  } else {
-    const pendingJobId = entry.handoff.verification?.jobId;
-    report(entry, { manual: false, status: 'ready' });
+async function completeVerification(entry) {
+  if (!entry.handoff.verification || entry.finishingVerification) return false;
+  entry.finishingVerification = true;
+  try {
+    const pendingJobId = entry.handoff.verification.jobId;
     let resumedJobId, resumeError;
     if (pendingJobId) {
-      try {
-        const job = await dispatch('resumeJob', { id: entry.id, jobId: pendingJobId }, entry.agent ? 'agent' : 'human');
-        resumedJobId = job.id;
-      } catch (error) { resumeError = error.message; }
+      try { resumedJobId = (await dispatch('resumeJob', { id: entry.id, jobId: pendingJobId }, 'human')).id; }
+      catch (error) { resumeError = error.message; }
     }
     entry.handoff.complete({ ...(resumedJobId ? { resumedJobId } : {}), ...(resumeError ? { resumeError } : {}) });
-    report(entry, resumeError ? { status: 'waiting', task: resumeError } : {});
-  }
-  if (activeId === entry.id) {
-    updateView();
-    if (entry.manual && !entry.offscreen && !shellObscured) entry.view.webContents.focus();
-    else host.webContents.focus();
-  }
-  return entry.manual;
+    report(entry, { status: resumeError ? 'failed' : 'ready', task: resumeError || '' });
+    return true;
+  } finally { entry.finishingVerification = false; }
 }
+
 async function shellRequest(action, args) {
   switch (action) {
     case 'init': return publicState();
-    case 'agentConnection': return agentConnection(args.name);
+    case 'agentConnection': return agentConnection();
     case 'agentConnections': return listAgentActivity();
     case 'copyAgentConnection': {
-      const connection = agentConnection(args.name);
+      const connection = agentConnection();
       if (!connection.available) throw Error(connection.message);
-      if (args.format === 'mcp') clipboard.writeText(JSON.stringify({ mcpServers: { [connection.serverName]: connection.spec } }, null, 2));
-      else if (args.format === 'codex') clipboard.writeText(connection.codexCommand);
-      else throw Error('请选择要复制的 Agent 配置。');
+      clipboard.writeText(JSON.stringify({ mcpServers: { [connection.serverName]: connection.spec } }, null, 2));
       return true;
     }
-    case 'new': return createWindow(args);
+    case 'new':
+      if (profileChanges.has(args.profileId)) throw Error('此 Profile 正在打开或关闭。');
+      return createWindow(args);
     case 'closeWindow': return closeWindow(args.id);
     case 'select': return selectWindow(args.id);
     case 'layout':
@@ -706,17 +822,63 @@ async function shellRequest(action, args) {
     }
     case 'profiles': return publicProfiles();
     case 'profileMode': return setProfileMode(args.id, args.mode);
+    case 'profileOpen': return changeProfile(args.id, () => openProfile(args.id));
+    case 'profileClose': return changeProfile(args.id, () => closeProfile(args.id));
+    case 'profileRestart': return changeProfile(args.id, async () => {
+      await closeProfile(args.id);
+      return openProfile(args.id);
+    });
+    case 'profileDelete': return changeProfile(args.id, () => deleteProfile(args.id));
+    case 'cleanup': return cleanFiles(args.includeResults === true);
+    case 'library': return library.state();
+    case 'chooseLibraryFile': {
+      const result = await dialog.showOpenDialog(host, {
+        title: args.folder ? '选择扩展文件夹' : '选择扩展包或书签文件',
+        properties: [args.folder ? 'openDirectory' : 'openFile'],
+        ...(args.folder ? {} : { filters: [{ name: '扩展和书签', extensions: ['zip', 'crx', 'html', 'htm', 'json'] }] }),
+      });
+      return result.canceled ? null : library.import(result.filePaths[0]);
+    }
+    case 'libraryImport': return library.import(args.file);
+    case 'libraryApply': {
+      if (!['extension', 'bookmarks'].includes(args.kind) || !Array.isArray(args.targets) ||
+          args.targets.some(id => !id || !profiles.get(id) || profileChanges.has(id)) ||
+          (args.source && (!profiles.get(args.source) || profileChanges.has(args.source)))) {
+        throw Error('请选择可用的 Profile。');
+      }
+      return library.apply({ ...args, targets: [...new Set(args.targets)] });
+    }
+    case 'activeExtensions': return library.active(entryFor(args.id).profileId);
+    case 'extensionPopup': return library.popup(args.extensionId, entryFor(args.id).profileId, profile => extensionWindow(profile, true));
+    case 'bookmarks': return library.bookmarks(entryFor(args.id).profileId);
+    case 'bookmarkAdd': {
+      const entry = entryFor(args.id);
+      await library.addBookmark(entry.profileId, entry.title, entry.url);
+      return true;
+    }
+    case 'bookmarkRemove': return library.removeBookmark(entryFor(args.id).profileId, args.bookmarkId);
+    case 'openAgentGuide':
+      return shell.openExternal('https://github.com/npcworkspace-cmyk/TaskMaster-Desktop/blob/main/docs/connect-agent.md');
     case 'profileCreate':
     case 'profileRename':
     case 'profileDefault': {
+      if (args.source && (!profiles.get(args.source) || profileChanges.has(args.source))) throw Error('找不到可用的来源 Profile。');
       const profile = action === 'profileCreate' ? await profiles.create(args.name)
         : action === 'profileRename' ? await profiles.rename(args.id, args.name) : await profiles.setDefault(args.id);
+      if (action === 'profileCreate' && args.source) {
+        try { await library.inherit(args.source, profile.id); }
+        catch (error) {
+          await library.removeProfile(profile.id);
+          await profiles.remove(profile.id);
+          throw error;
+        }
+      }
       emit('state', publicState());
       return profile;
     }
     case 'clearProfileCache': {
       if (!profiles.get(args.id) || !args.id) throw Error('请选择有效的 Profile。');
-      if ([...windows.values()].some(entry => entry.profileId === args.id && (entry.agent || backgroundOwns(entry.id)))) {
+      if ([...windows.values()].some(entry => entry.profileId === args.id && backgroundOwns(entry.id))) {
         throw Error('此 Profile 正在运行任务，请等任务结束后清除缓存。');
       }
       const profileSession = session.fromPartition(profilePartition(args.id));
@@ -738,7 +900,7 @@ async function shellRequest(action, args) {
     case 'passwordFill': {
       const entry = entryFor(args.id);
       return withWindow(entry, async () => {
-        if (activeId !== entry.id || entry.agent || backgroundOwns(entry.id)) throw Error('请先打开对应网页并结束当前任务。');
+        if (activeId !== entry.id || backgroundOwns(entry.id)) throw Error('请先打开对应网页并结束当前任务。');
         const page = entry.view.webContents;
         const credential = await vault.read(entry.profileId, args.passwordId, page.getURL());
         if (!credential) throw Error('当前网站或 Profile 与这条登录资料不匹配。');
@@ -751,27 +913,8 @@ async function shellRequest(action, args) {
       const entry = entryFor(args.id);
       return setProfileMode(entry.profileId, entry.collectionEnabled ? 'realtime' : 'collection');
     }
-    case 'manual': return toggleManual(entryFor(args.id));
-    case 'agent': return agentStart(entryFor(args.id), args.task);
+    case 'manual': return completeVerification(entryFor(args.id));
     case 'surfaceInput': return surfaceInput(entryFor(args.id), args.event);
-    case 'abort': entryFor(args.id).agent?.abort(); return;
-    case 'settings': return { endpoint: settings.endpoint || defaultModel.endpoint,
-      model: settings.model || defaultModel.model, hasKey: Boolean(settings.secret) };
-    case 'saveSettings': {
-      const endpoint = modelEndpoint(String(args.endpoint || '').trim());
-      const model = String(args.model || '').trim().slice(0, 200);
-      if (Boolean(endpoint) !== Boolean(model)) throw Error('请同时填写模型地址和模型名称。');
-      const key = String(args.key || '').trim();
-      if (key && !safeStorage.isEncryptionAvailable()) throw Error('系统密钥加密不可用。');
-      const secret = key ? safeStorage.encryptString(key).toString('base64')
-        : endpoint === settings.endpoint ? settings.secret : undefined;
-      if (endpoint && new URL(endpoint).hostname === 'api.deepseek.com' && !secret) throw Error('请填写 DeepSeek API Key。');
-      const next = { endpoint, model, secret: endpoint ? secret : undefined };
-      await saveJson(dataPath('settings.json'), next);
-      settings = next;
-      emit('state', publicState());
-      return;
-    }
     case 'openDownload': {
       const download = entryFor(args.id).download;
       if (download) shell.showItemInFolder(download.path);
@@ -817,15 +960,17 @@ async function start() {
     app.setPath('downloads', testDownloads);
   }
   await serveDemo();
-  settings = await readJson(dataPath('settings.json'), {});
   profiles = await loadProfiles(dataPath('profiles.json'));
   vault = await loadPasswordVault(dataPath('passwords.json'), safeStorage);
+  library = await openBrowserLibrary({ filename: dataPath('browser-library.json'), root: dataPath('extensions'),
+    profileSession, isProfileOpen: id => [...windows.values()].some(entry => entry.profileId === id),
+    createSettingsWindow: extensionWindow });
   const saved = isSmoke ? [] : await readJson(dataPath('windows.json'), []);
   const existing = saved.filter(record => typeof record?.id === 'string' && /^[a-f\d-]{36}$/i.test(record.id));
   await profiles.ensureLegacy(existing);
   Menu.setApplicationMenu(null);
   host = new BrowserWindow({
-    width: 1370, height: 900, minWidth: 900, minHeight: 640, show: false, backgroundColor: '#08090c',
+    width: 1370, height: 900, minWidth: 900, minHeight: 640, show: false, backgroundColor: '#f2f0e9',
     paintWhenInitiallyHidden: true, icon: path.join(__dirname, 'app-icon.png'),
     webPreferences: { preload: path.join(__dirname, 'preload.cjs'), sandbox: true, contextIsolation: true, nodeIntegration: false,
       backgroundThrottling: false }
@@ -857,7 +1002,13 @@ async function start() {
   });
   await host.loadFile(path.join(__dirname, 'index.html'));
   if (!existing.length) await createWindow({ title: '销售报表演示', url: '@demo' });
-  else await Promise.all(existing.map(record => createWindow({ ...record, profileId: record.profileId || record.id, restore: true })));
+  else {
+    for (const record of existing) {
+      const tab = { ...record, profileId: record.profileId || record.id };
+      if (tab.closed) closedTabs.set(tab.id, tab);
+      else await createWindow({ ...tab, restore: true });
+    }
+  }
   gateway = await startGateway({ dispatch, onClientActivity: recordAgentActivity,
     endpointFile: process.env.TASKMASTER_ENDPOINT_FILE || dataPath('endpoint.json') });
   emit('state', publicState());
@@ -885,7 +1036,6 @@ app.on('before-quit', event => {
   clearInterval(previewTimer);
   const feedStops = [];
   for (const entry of windows.values()) {
-    entry.agent?.abort();
     clearTimeout(entry.activityTimer);
     entry.handoff.close();
     entry.collectionGate.close();

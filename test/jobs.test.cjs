@@ -130,13 +130,16 @@ test('resumes the accepted script from a durable checkpoint in its original wind
   assert.deepEqual(JSON.parse(await fs.readFile(done.resultFile)), { next: 71 });
 });
 
-test('fails jobs that try to import Node modules', async (t) => {
+test('rejects invalid MJS before accepting a job', async (t) => {
   const { jobs, windows, filename } = await fixture(t, { observe() {}, act() {} });
   await fs.writeFile(filename, "import fs from 'node:fs'; export async function run() { return fs.constants; }");
   windows.a.batchEnabled = true;
-  await jobs.submit({ id: 'a', filename, project });
-  const failed = await until(() => jobs.list()[0].status === 'failed' && jobs.list()[0]);
-  assert.match(failed.error, /不能导入外部模块/);
+  await assert.rejects(jobs.submit({ id: 'a', filename, project }), /不能导入模块/);
+  await fs.writeFile(filename, 'export default async function () {}');
+  await assert.rejects(jobs.submit({ id: 'a', filename, project }), /命名导出 run/);
+  await fs.writeFile(filename, 'export function run({');
+  await assert.rejects(jobs.submit({ id: 'a', filename, project }), /MJS 语法错误/);
+  assert.deepEqual(jobs.list(), []);
 });
 
 test('retains the five newest distinct versions for the same Profile and workflow and rolls back with its original plan', async (t) => {

@@ -67,7 +67,7 @@ test('MCP and short CLI share authenticated dispatch, including the job gate', a
   const denied = await runCli(endpoint, ['submit-job', 'w2', 'report.mjs', '--project', JSON.stringify(project)]);
   assert.equal(denied.code, 1);
   assert.match(denied.stderr, /BATCH_MODE_REQUIRED/);
-  assert.deepEqual(calls.at(-1), ['submitJob', { id: 'w2', filename: 'report.mjs', project }]);
+  assert.deepEqual(calls.at(-1), ['submitJob', { id: 'w2', filename: path.resolve('report.mjs'), project }]);
 
   const requests = [
     { id: 1, method: 'initialize', params: { protocolVersion: '2025-11-25' } },
@@ -517,17 +517,18 @@ test('MCP toolsets advertise and accept only their own tools, with a full defaul
     load('interactive', 'browser_submit_job'), load('crawl', 'browser_act'), load('full'), load(),
   ]);
   const prefix = names => names.split(' ').map(name => `browser_${name}`);
-  const service = 'list profiles open service request_collection wait_collection';
+  const service = 'list profiles open close service request_collection wait_collection';
   const handoff = ' status request_verification wait_handoff';
   assert.deepEqual(interactive.names, prefix(service + ' observe find wait capture extract feed act batch' + handoff));
-  assert.deepEqual(crawl.names, prefix(service + ' feed' + handoff + ' crawl crawl_rows jobs resume_job stop_job'));
+  assert.deepEqual(crawl.names, prefix(service + ' feed' + handoff + ' crawl crawl_rows jobs wait_job resume_job stop_job'));
   assert.deepEqual(full.names, prefix(service + ' observe find wait capture extract feed act batch' + handoff +
-    ' crawl crawl_rows jobs submit_job resume_job script_versions rerun_script stop_job'));
+    ' crawl crawl_rows jobs wait_job job_result submit_job resume_job script_versions rerun_script stop_job'));
   const byName = new Map(JSON.parse(interactive.line).result.tools.map(entry => [entry.name, entry.inputSchema.properties]));
   for (const name of ['browser_observe', 'browser_find', 'browser_wait', 'browser_capture', 'browser_extract']) {
     assert.equal(byName.get(name).frameId.type, 'string');
   }
   assert.equal(byName.get('browser_wait').condition.anyOf[1].properties.frameId.type, 'string');
+  assert.equal(byName.get('browser_extract').offset.minimum, 0);
   assert.equal(byName.get('browser_act').frameId.type, 'string');
   assert.deepEqual(byName.get('browser_act').key.enum, ['Enter', 'Escape']);
   assert.ok(byName.get('browser_act').type.enum.includes('selectOption'));
@@ -548,6 +549,30 @@ test('MCP toolsets advertise and accept only their own tools, with a full defaul
   const invalid = await runCli(endpoint, ['mcp', '--toolset', 'typo'], input(requests));
   assert.equal(invalid.code, 1);
   assert.match(invalid.stderr, /--toolset must be interactive, crawl or full/);
+});
+
+test('MCP sends workflow directions and exposes the runnable job contract without launching the app', async () => {
+  const endpoint = path.join(os.tmpdir(), 'taskmaster-unused-workflow-test-endpoint.json');
+  const uri = 'taskmaster://docs/job-contract';
+  const messages = [
+    { method: 'initialize', params: { protocolVersion: '2025-11-25' } },
+    { method: 'resources/list' },
+    { method: 'resources/read', params: { uri } },
+    { method: 'resources/read', params: { uri: 'file:///README.md' } },
+  ].map((request, id) => JSON.stringify({ jsonrpc: '2.0', id, ...request })).join('\n') + '\n';
+  const run = await runCli(endpoint, ['mcp'], messages);
+  assert.equal(run.code, 0, run.stderr);
+  const [initialize, list, read, missing] = run.stdout.trim().split('\n').map(JSON.parse);
+  assert.ok(initialize.result.capabilities.resources);
+  for (const name of ['browser_extract', 'browser_feed', 'browser_crawl', 'browser_submit_job']) {
+    assert.ok(initialize.result.instructions.includes(name));
+  }
+  assert.ok(list.result.resources.some(resource => resource.uri === uri));
+  const document = read.result.contents[0];
+  assert.equal(document.uri, uri);
+  assert.match(document.text, /export async function run/);
+  assert.match(document.text, /browser_job_result/);
+  assert.ok(missing.error);
 });
 
 test('short CLI provisions windows and sends only a collection advisory', async t => {

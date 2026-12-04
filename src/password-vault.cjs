@@ -91,6 +91,13 @@ async function loadPasswordVault(filename, safeStorage) {
         records.splice(records.indexOf(record), 1);
         return true;
       });
+    },
+    removeProfile(profileId) {
+      return store.update(records => {
+        for (let index = records.length - 1; index >= 0; index--) {
+          if (records[index].profileId === profileId) records.splice(index, 1);
+        }
+      });
     }
   };
 }

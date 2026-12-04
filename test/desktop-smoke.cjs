@@ -1,11 +1,11 @@
 const assert = require('node:assert/strict');
-const { readFile, writeFile } = require('node:fs/promises');
+const { readFile, writeFile, mkdir, access } = require('node:fs/promises');
 const { execFile } = require('node:child_process');
 const { promisify } = require('node:util');
 const { createServer } = require('node:http');
 const { setTimeout: sleep } = require('node:timers/promises');
 const path = require('node:path');
-const { app, nativeImage } = require('electron');
+const { app, BrowserWindow, nativeImage, clipboard } = require('electron');
 const { checkRealtimeOutcomes } = require('./realtime-smoke.cjs');
 const { checkFirstPass } = require('./first-pass-smoke.cjs');
 
@@ -79,8 +79,7 @@ async function checkProfileWorkspaces({ execute, shellRequest, windows, dispatch
   await execute(`document.querySelector(${JSON.stringify(card + ' .open-card')}).click()`);
   await until(async () => (await shellRequest('init', {})).activeId === created.window.id, 'card opens the tab awaiting verification');
   await shellRequest('manual', { id: created.window.id });
-  await shellRequest('closeWindow', { id: created.window.id });
-  await shellRequest('closeWindow', { id: tab.id });
+  await shellRequest('profileClose', { id: profile.id });
   await until(() => execute(`document.querySelector(${JSON.stringify(card)})?.dataset.status === "closed"`),
     'Profile card stays when its last tab closes');
   await execute(`document.querySelector(${JSON.stringify(card + ' .open-card')}).click()`);
@@ -88,9 +87,18 @@ async function checkProfileWorkspaces({ execute, shellRequest, windows, dispatch
     const state = await shellRequest('init', {});
     return state.windows.find(item => item.id === state.activeId && item.profileId === profile.id);
   }, 'closed workspace reopens under the same Profile');
+  assert.equal((await dispatch('list', { profile: profile.id })).length, 2);
   const reopenedPage = windows.get(reopened.id).view.webContents;
-  await reopenedPage.loadURL(demoBase);
+  await until(() => reopenedPage.getURL() === demoBase && !reopenedPage.isLoading(), 'reopened tab restores its saved page');
   assert.equal(await reopenedPage.executeJavaScript('document.cookie.includes("taskmasterWorkspace=isolated")'), true);
+  await shellRequest('profileRestart', { id: profile.id });
+  const restarted = windows.get(reopened.id);
+  assert.ok(restarted && restarted.view.webContents !== reopenedPage);
+  await until(() => restarted.view.webContents.getURL() === demoBase && !restarted.view.webContents.isLoading(), 'restart restores the same tab');
+  assert.equal(await restarted.view.webContents.executeJavaScript('document.cookie.includes("taskmasterWorkspace=isolated")'), true);
+  assert.equal((await dispatch('close', { id: tab.id })).closed, true);
+  await shellRequest('profileDelete', { id: profile.id });
+  assert.equal((await dispatch('profiles')).profiles.some(item => item.id === profile.id), false);
 }
 async function checkAddressNavigation({ execute, shellRequest, createWindow, windows, dispatch }) {
   const fixture = createServer((request, response) => {
@@ -140,7 +148,7 @@ async function checkAddressNavigation({ execute, shellRequest, createWindow, win
       await landed(base + '/search-result');
       assert.equal(receivedQuery, query);
     } finally { page.session.webRequest.onBeforeRequest(null); }
-    assert.equal((await shellRequest('init', {})).windows.find(item => item.id === entry.id).manual, false);
+    assert.equal(await execute('document.querySelector("#manual").hidden'), true);
 
     const blank = await dispatch('open', { newProfile: 'Agent 首次导航验收' });
     const result = await dispatch('act', { id: blank.id, type: 'navigate', url: base + '/agent' });
@@ -161,6 +169,167 @@ async function checkAddressNavigation({ execute, shellRequest, createWindow, win
     const resultsVisible = await page.executeJavaScript('Boolean(document.querySelector("#search, #rso"))');
     assert.equal(resultsVisible, true, 'The public search page should contain results');
     return { localAddressNavigation: true, publicDomain: 'example.com', publicSearch: 'Google' };
+  } finally {
+    fixture.closeAllConnections();
+    fixture.close();
+  }
+}
+
+async function checkBrowserLibrary({ shellRequest, createWindow, windows, demoBase, host, execute }) {
+  const root = app.getPath('userData');
+  const folder = path.join(root, 'extension-fixture');
+  await mkdir(folder);
+  await writeFile(path.join(folder, 'manifest.json'), JSON.stringify({
+    manifest_version: 3, name: 'Settings fixture', version: '1.0.0', permissions: ['storage'],
+    options_ui: { page: 'options.html' },
+    content_scripts: [{ matches: ['http://127.0.0.1/*'], js: ['mark.js'] }],
+  }));
+  await writeFile(path.join(folder, 'options.html'), '<title>Settings fixture</title>');
+  await writeFile(path.join(folder, 'mark.js'), "chrome.storage.local.get('theme').then(({theme}) => document.documentElement.dataset.extensionTheme = theme || 'empty')");
+  let imported;
+  if (process.env.TASKMASTER_SMOKE_EXTENSION_FILE) {
+    await execute('document.querySelector("#overviewLink").click()');
+    await until(() => execute('!document.querySelector("#overview").hidden'), 'homepage accepts a plugin drop');
+    const protocol = host.webContents.debugger;
+    protocol.attach('1.3');
+    try {
+      const data = { items: [], files: [process.env.TASKMASTER_SMOKE_EXTENSION_FILE], dragOperationsMask: 1 };
+      for (const type of ['dragEnter', 'dragOver', 'drop']) {
+        await protocol.sendCommand('Input.dispatchDragEvent', { type, x: 200, y: 260, data });
+      }
+      const entry = await until(async () => (await shellRequest('library', {})).extensions.find(item => item.name === 'Settings fixture'),
+        'ZIP dropped into the homepage');
+      imported = { id: entry.id, kind: 'extension' };
+      await until(() => execute('!document.querySelector("#applyLibraryPanel").hidden'), 'Profile choices appear on the same page');
+    } finally { protocol.detach(); }
+  } else imported = await shellRequest('libraryImport', { file: folder });
+  const source = await shellRequest('profileCreate', { name: '插件样板' });
+  const sourceTab = await createWindow({ profileId: source.id, url: demoBase });
+  assert.deepEqual((await shellRequest('libraryApply', { ...imported, targets: [source.id] })).failures, []);
+  await shellRequest('extensionPopup', { id: sourceTab.id, extensionId: imported.id });
+  const popup = BrowserWindow.getAllWindows().find(window => window.getTitle() === 'Settings fixture');
+  assert.ok(popup);
+  await popup.webContents.executeJavaScript("chrome.storage.local.set({theme:'copied', nested:{count:7}}).then(() => localStorage.setItem('local-setting','fixture'))");
+  popup.close();
+
+  const bookmarkFile = path.join(root, 'fixture-bookmarks.html');
+  await writeFile(bookmarkFile, '<!DOCTYPE NETSCAPE-Bookmark-file-1><DL><DT><A HREF="https://example.com/saved">Example &amp; saved</A></DL>');
+  const bookmark = await shellRequest('libraryImport', { file: bookmarkFile });
+  await shellRequest('libraryApply', { ...bookmark, targets: [source.id] });
+  const cloned = await shellRequest('profileCreate', { name: '沿用扩展和书签', source: source.id });
+  const cloneTab = await createWindow({ profileId: cloned.id, url: demoBase });
+  const clonePage = windows.get(cloneTab.id).view.webContents;
+  await until(async () => await clonePage.executeJavaScript("document.documentElement.dataset.extensionTheme") === 'copied', 'extension setting is inherited');
+  assert.deepEqual(await shellRequest('bookmarks', { id: cloneTab.id }), [
+    { title: 'Example & saved', url: 'https://example.com/saved' },
+  ]);
+  assert.equal(await shellRequest('bookmarkAdd', { id: cloneTab.id }), true);
+  const local = (await shellRequest('bookmarks', { id: cloneTab.id })).find(item => item.personal);
+  assert.ok(local);
+  await shellRequest('bookmarkRemove', { id: cloneTab.id, bookmarkId: local.id });
+  assert.equal((await shellRequest('bookmarks', { id: cloneTab.id })).length, 1);
+
+  const target = await shellRequest('profileCreate', { name: '插件复用目的' });
+  const targets = [source.id, cloned.id, target.id];
+  assert.deepEqual((await shellRequest('libraryApply', { ...imported, targets, source: source.id })).failures, []);
+  const targetTab = await createWindow({ profileId: target.id, url: demoBase });
+  const targetPage = windows.get(targetTab.id).view.webContents;
+  await until(async () => await targetPage.executeJavaScript("document.documentElement.dataset.extensionTheme") === 'copied', 'extension applies to a selected Profile');
+  await shellRequest('extensionPopup', { id: targetTab.id, extensionId: imported.id });
+  const targetPopup = BrowserWindow.getAllWindows().find(window => window.getTitle() === 'Settings fixture');
+  const settings = await targetPopup.webContents.executeJavaScript("chrome.storage.local.get(null).then(settings => [settings, localStorage.getItem('local-setting')])");
+  assert.deepEqual(settings, [{ theme: 'copied', nested: { count: 7 } }, 'fixture']);
+  targetPopup.close();
+  return { targets: targets.length, copiedChromeStorage: true, copiedLocalStorage: true, inheritedBookmarks: true,
+    zipDrop: Boolean(process.env.TASKMASTER_SMOKE_EXTENSION_FILE) };
+}
+
+async function checkForegroundLinks({ shellRequest, createWindow, windows, execute, dispatch }) {
+  const fixture = createServer((request, response) => {
+    response.setHeader('content-type', 'text/html; charset=utf-8');
+    if (request.url === '/redirect') return response.writeHead(302, { location: '/readable' }).end();
+    if (request.url === '/guard') return response.end('<button id="keep">Edit draft</button><script>window.onbeforeunload=e=>{e.preventDefault();e.returnValue=true;}</script>');
+    return response.end(request.url === '/' ?
+      '<a id="result" href="/redirect" target="_blank">Open result</a><p><button id="scripted" onclick="const w=window.open(); if(w) w.location=\'/scripted-page\'">Open scripted page</button>' :
+      '<title>Opened link fixture</title><h1>Opened link fixture</h1>');
+  });
+  await new Promise(resolve => fixture.listen(0, '127.0.0.1', resolve));
+  try {
+    const base = 'http://127.0.0.1:' + fixture.address().port;
+    const open = async url => {
+      const profile = await shellRequest('profileCreate', { name: '链接跳转验收' });
+      const entry = await createWindow({ url, profileId: profile.id });
+      await execute('document.querySelector("#overviewLink").click()');
+      await until(() => execute(`Boolean(document.querySelector('[data-window-id="${entry.id}"] .open-card'))`), 'test link card available');
+      await execute(`document.querySelector('[data-window-id="${entry.id}"] .open-card').click()`);
+      await until(() => windows.get(entry.id)?.engine.presented, 'test link visible');
+      return entry;
+    };
+    const click = async (entry, selector) => {
+      const page = windows.get(entry.id).view.webContents;
+      const center = await page.executeJavaScript(`(async () => {
+        for (const link of document.querySelectorAll(${JSON.stringify(selector)})) {
+          if (!link.getClientRects().length) continue;
+          link.scrollIntoView({ block: 'center', behavior: 'instant' });
+          await new Promise(resolve => requestAnimationFrame(resolve));
+          const box = link.getBoundingClientRect();
+          if (!(box.width > 4 && box.height > 4)) continue;
+          const x = Math.floor(box.x + box.width / 2), y = Math.floor(box.y + box.height / 2);
+          if (link.contains(document.elementFromPoint(x, y))) return { x, y };
+        }
+        return null;
+      })()`);
+      if (!center) return false;
+      page.sendInputEvent({ type: 'mouseMove', ...center });
+      for (const type of ['mouseDown', 'mouseUp']) page.sendInputEvent({ type, ...center, button: 'left', clickCount: 1 });
+      return true;
+    };
+    const expectOpen = async (entry, selector, target) => {
+      assert.equal(await click(entry, selector), true);
+      return until(async () => {
+        const state = await shellRequest('init', {});
+        return state.windows.find(item => item.id === state.activeId && item.id !== entry.id && item.url === target);
+      }, 'foreground link opens its target');
+    };
+    const entry = await open(base + '/');
+    await expectOpen(entry, '#result', base + '/readable');
+    const scriptEntry = await open(base + '/');
+    await expectOpen(scriptEntry, '#scripted', base + '/scripted-page');
+    const draft = await open(base + '/guard');
+    assert.equal(await click(draft, '#keep'), true);
+    await assert.rejects(dispatch('close', { id: draft.id }), /未保存/);
+    assert.ok(windows.has(draft.id));
+    await windows.get(draft.id).view.webContents.executeJavaScript('window.onbeforeunload=null');
+    assert.equal((await dispatch('close', { id: draft.id })).closed, true);
+    const result = { foregroundRedirect: true, scriptedNewTab: true, unsavedDraftProtected: true };
+    if (process.env.TASKMASTER_SMOKE_BING === '1') {
+      const bing = await open('https://cn.bing.com/search?q=Microsoft%20Learn%20documentation');
+      const bingPage = windows.get(bing.id).view.webContents;
+      const selector = '.b_algo h2 a[href^="http"], .b_algo h2 a[href*="/ck/a"]';
+      try {
+        await until(() => bingPage.executeJavaScript(`Boolean(document.querySelector(${JSON.stringify(selector)}))`), 'live Bing results', 12000);
+      } catch (error) {
+        const page = await bingPage.executeJavaScript('({title:document.title, results:document.querySelectorAll("#b_results a").length, text:document.body?.innerText?.slice(0,140)})');
+        throw Error('Live Bing results unavailable: ' + JSON.stringify(page), { cause: error });
+      }
+      assert.equal(await click(bing, selector), true, 'a visible Bing result must accept pointer input');
+      let opened;
+      try {
+        opened = await until(async () => {
+          const state = await shellRequest('init', {});
+          const active = state.windows.find(item => item.id === state.activeId);
+          return active?.url.startsWith('https:') && !new URL(active.url).hostname.endsWith('bing.com') && active;
+        }, 'live Bing result landing', 15000);
+      } catch (error) {
+        const state = await shellRequest('init', {});
+        const neighbors = state.windows.filter(item => item.profileId === bing.profileId).map(item => ({
+          title: item.title, active: item.id === state.activeId, url: new URL(item.url).origin, navigation: item.navigation?.error,
+        }));
+        throw Error('Bing click did not reach an external result: ' + JSON.stringify(neighbors), { cause: error });
+      }
+      result.bingLandingHost = new URL(opened.url).hostname;
+    }
+    return result;
   } finally {
     fixture.closeAllConnections();
     fixture.close();
@@ -201,17 +370,26 @@ async function smoke({ host, windows, dispatch, createWindow, shellRequest, demo
   const first = windows.values().next().value;
   const secondProfile = await shellRequest('profileCreate', { name: '隔离测试资料' });
   const second = await createWindow({ url: demoBase, profileId: secondProfile.id });
-  const execute = expression => host.webContents.executeJavaScript(expression);
+  const execute = expression => host.webContents.executeJavaScript(expression).catch(cause => {
+    throw Error('Desktop expression failed: ' + expression.slice(0, 150), { cause });
+  });
+  if (process.env.TASKMASTER_SMOKE_LINKS_ONLY === '1') {
+    console.log(JSON.stringify(await checkForegroundLinks({ shellRequest, createWindow, windows, execute, dispatch })));
+    return;
+  }
   await until(() => execute('document.querySelectorAll(".card").length === 2'), 'two cards');
+  const dimensions = await execute(`(() => {
+    const card = document.querySelector('.card');
+    const preview = card.querySelector('.preview').getBoundingClientRect();
+    return [preview.width / preview.height, card.getBoundingClientRect().height - preview.height];
+  })()`);
+  assert.ok(Math.abs(dimensions[0] - 16 / 9) < 0.02);
+  assert.ok(dimensions[1] < 115, 'Profile card controls use a compact lower area');
   await execute('document.querySelector(".open-card").click()');
   await until(() => execute('!document.querySelector("#focused").hidden'), 'expanded browser');
   await until(() => first.view.getBounds().x === 0 && first.view.getBounds().y > 90, 'native browser bounds');
-  const sidebarLeft = await execute('document.querySelector("#agentSidebar").getBoundingClientRect().left');
-  assert.ok(sidebarLeft > 0 && first.view.getBounds().width <= Math.ceil(sidebarLeft), 'sidebar sits beside the native page');
-  await execute('document.querySelector("#closeAgentSidebar").click()');
-  await until(() => first.view.getBounds().width > sidebarLeft + 100, 'closing the sidebar restores page width');
-  await execute('document.querySelector("#agentLink").click()');
-  await until(() => first.view.getBounds().width <= Math.ceil(sidebarLeft), 'reopening reserves space for the sidebar');
+  assert.equal(first.view.getBounds().width, host.getContentBounds().width);
+  assert.equal(await execute('Boolean(document.querySelector("#agentSidebar"))'), false);
   await execute('document.querySelector("#minimize").click()');
   await until(() => execute('!document.querySelector("#overview").hidden'), 'returned to grid');
   const parked = [...windows.values()];
@@ -288,6 +466,12 @@ async function smoke({ host, windows, dispatch, createWindow, shellRequest, demo
     fields: { month: { selector: 'th', type: 'text' }, button: { selector: 'button', type: 'boolean' } } });
   assert.deepEqual(extracted.rows.map(row => row.month), ['10 月销售报表', '11 月销售报表', '12 月销售报表']);
   assert.ok(extracted.rows.every(row => row.button));
+  const extraction = { id: first.id, selector: 'tbody tr', revision: selected.revision,
+    fields: { month: { selector: 'th', type: 'text' } }, limit: 1 };
+  const firstRows = await dispatch('extract', extraction);
+  const nextRows = await dispatch('extract', { ...extraction, offset: firstRows.next, limit: 2 });
+  assert.deepEqual(nextRows.rows.map(row => row.month), ['11 月销售报表', '12 月销售报表']);
+  assert.equal(nextRows.next, null);
   await first.view.webContents.executeJavaScript(`setTimeout(() => {
     const signal = document.createElement('strong'); signal.id = 'ready-for-agent'; signal.textContent = 'Ready';
     document.querySelector('main').append(signal);
@@ -342,17 +526,15 @@ async function smoke({ host, windows, dispatch, createWindow, shellRequest, demo
   const percentile = (field, fraction) => quick.map(item => item[field]).sort((a, b) => a - b)[Math.ceil(quick.length * fraction) - 1];
   await first.view.webContents.executeJavaScript(`document.querySelector('[data-month="11"]').addEventListener('click',
     event => { window.agentClickTrust = event.isTrusted; }, { once: true }); void 0`);
-  let reply = await shellRequest('agent', { id: first.id, task: '下载 11 月销售报表' });
-  assert.equal(reply.ok, true, JSON.stringify(reply));
-  assert.equal(reply.performance.firstActionMs >= 0, true);
-  assert.equal(reply.performance.turns, 1);
-  assert.equal(await first.view.webContents.executeJavaScript('window.agentClickTrust'), true,
-    'minimized in-app window receives a trusted browser event');
-  const localInteraction = reply.performance;
+  const downloadTarget = await dispatch('find', { id: first.id, query: '下载 11 月销售报表', role: 'button', limit: 1 });
+  const downloaded = await dispatch('act', { id: first.id, type: 'click', ref: downloadTarget.elements[0].ref,
+    revision: downloadTarget.revision, waitFor: { download: 'sales-11.csv', timeoutMs: 2500 } });
+  assert.equal(downloaded.verified, true, JSON.stringify(downloaded));
+  assert.equal(await first.view.webContents.executeJavaScript('window.agentClickTrust'), true);
   await until(() => first.download, 'verified download');
-  assert.match(first.download.name, /sales-11\.csv$/);
   assert.match(await readFile(first.download.path, 'utf8'), /11,Online,88000/);
-  const program = path.join(__dirname, '..', 'tools', 'taskmaster.cjs');
+
+   const program = path.join(__dirname, '..', 'tools', 'taskmaster.cjs');
   const { stdout } = await promisify(execFile)(process.execPath, [program, '--agent', '验收 Agent', 'observe', second.id], {
     env: { ...process.env, ELECTRON_RUN_AS_NODE: '1', TASKMASTER_ENDPOINT_FILE: gateway.endpointFile }
   });
@@ -363,62 +545,34 @@ async function smoke({ host, windows, dispatch, createWindow, shellRequest, demo
     const connection = await shellRequest('agentConnection', { name: '验收 Agent' });
     assert.equal(connection.available, true);
     assert.equal(connection.spec.command, process.execPath);
-    assert.deepEqual(connection.spec.args.slice(-3), ['mcp', '--agent', '验收 Agent']);
+    assert.deepEqual(connection.spec.args.slice(1), ['mcp']);
+    const writeClipboard = clipboard.writeText;
+    let copied;
+    try {
+      clipboard.writeText = value => { copied = value; };
+      await execute('document.querySelector("#copyAgentMcp").click()');
+      await until(() => copied, 'one-copy button produced the MCP config');
+      assert.deepEqual(JSON.parse(copied), { mcpServers: { taskmaster: connection.spec } });
+    } finally { clipboard.writeText = writeClipboard; }
   }
 
-  let modelRequests = 0, modelAuthorization = false;
-  const fake = createServer(async (req, res) => {
-    modelAuthorization ||= Boolean(req.headers.authorization);
-    let body = '';
-    for await (const chunk of req) body += chunk;
-    const payload = JSON.parse(body);
-    const snapshot = JSON.parse(payload.messages.at(-1).content).snapshot;
-    modelRequests += 1;
-    const button = snapshot.elements.find(element => element.name === '下载' && /12 月销售报表/.test(element.context));
-    const content = modelRequests === 1
-      ? { action: 'click', ref: button.ref, waitFor: { text: '已请求 12 月销售报表' } }
-      : { action: 'finish', message: '已下载 12 月销售报表' };
-    res.setHeader('content-type', 'application/json');
-    res.end(JSON.stringify({ choices: [{ message: { content: JSON.stringify(content) } }], usage: { prompt_tokens: 123 } }));
-  });
-  await new Promise(resolve => fake.listen(0, '127.0.0.1', resolve));
-  try {
-    assert.deepEqual(await shellRequest('settings', {}), {
-      endpoint: 'https://api.deepseek.com/v1', model: 'deepseek-flash', hasKey: false
-    });
-    await execute('document.querySelector("#settingsLink").click()');
-    await until(() => execute(`document.querySelector('#settingsDialog').open &&
-      !document.querySelector('#modelAdvanced').open && document.activeElement.id === 'modelKey' &&
-      document.querySelector('#modelEndpoint').value === 'https://api.deepseek.com/v1' &&
-      document.querySelector('#modelName').value === 'deepseek-flash'`), 'DeepSeek is prefilled and the key field is focused');
-    await execute(`document.querySelector('#modelKey').value = 'desktop-smoke-settings-only';
-      document.querySelector('#settingsForm').requestSubmit()`);
-    await until(async () => (await shellRequest('settings', {})).hasKey &&
-      await execute('!document.querySelector("#settingsDialog").open'), 'only the key is needed to configure DeepSeek');
-    await shellRequest('saveSettings', { endpoint: `http://127.0.0.1:${fake.address().port}/v1`, model: 'desktop-smoke' });
-    await execute('document.querySelector("#overviewLink").click()');
-    await until(() => execute('!document.querySelector("#overview").hidden'), 'overview before selecting Agent target');
-    await execute(`document.querySelector('[data-window-id="${second.id}"] .open-card').click()`);
-    await until(() => execute('!document.querySelector("#agentSidebar").hidden && !document.querySelector("#runAgent").disabled'),
-      'sidebar ready for model task');
-    await execute(`document.querySelector('#task').value = '下载 12 月销售报表';
-      document.querySelector('#agentForm').requestSubmit()`);
-    await until(() => execute(`!document.querySelector('#focused').hidden &&
-      document.querySelector('#agentQuestion').textContent === '下载 12 月销售报表' &&
-      document.querySelector('#currentTask').textContent === '已下载 12 月销售报表'`), 'sidebar renders the task and its confirmed outcome');
-    assert.equal(windows.get(second.id).performance.tokens, 246);
-    assert.equal(modelAuthorization, false);
-    if (process.env.TASKMASTER_SMOKE_AGENT_SCREENSHOT) {
-      await writeFile(process.env.TASKMASTER_SMOKE_AGENT_SCREENSHOT, (await host.capturePage()).toPNG());
-    }
-    await until(() => windows.get(second.id).download, 'model-controlled download');
-    assert.match(windows.get(second.id).download.name, /sales-12\.csv$/);
-  } finally { fake.close(); }
+  await execute('document.querySelector("#overviewLink").click()');
+  await until(() => execute('!document.querySelector("#overview").hidden'), 'homepage for MCP setup');
+  await execute('document.querySelector("#connectAgentLink").click()');
+  await until(() => execute('!document.querySelector("#agentGuidePanel").hidden && !document.querySelector("dialog:modal")'), 'in-page MCP guide');
+  await execute('document.querySelector("#connectAgentLink").click()');
+  assert.ok(await execute('document.querySelector("#copyAgentMcp").getBoundingClientRect().height > 0 && !document.querySelector("#agentSidebar")'));
+  const secondHit = await dispatch('find', { id: second.id, query: '下载 12 月销售报表', role: 'button', limit: 1 });
+  const secondDownload = await dispatch('act', { id: second.id, type: 'click', ref: secondHit.elements[0].ref,
+    revision: secondHit.revision, waitFor: { download: 'sales-12.csv', timeoutMs: 2500 } });
+  assert.equal(secondDownload.verified, true, JSON.stringify(secondDownload));
 
-  const project = { background: true, customLogic: true, purpose: '核对演示报表',
-    range: '本地演示页面', stop: '记下窗口标题即停止', output: '保存核对结果', recovery: '按上一结果继续' };
+   const project = { background: true, customLogic: true, purpose: '核对演示报表',
+    range: '本地演示页面', stop: '读取前十个控件即停止', output: '返回控件名称和角色', recovery: '优先读取断点中的控件' };
   const jobFile = path.join(app.getPath('userData'), 'smoke-job.mjs');
-  await writeFile(jobFile, 'export async function run({observe, checkpoint}) { const snap = await observe(); await checkpoint({title:snap.title}); return {title:snap.title}; }');
+  const guide = require('../tools/mcp-guides.cjs').mcpGuides('full').resources.get('taskmaster://docs/job-contract').text;
+  const template = guide.match(/```js\n([\s\S]*?)\n```/)[1];
+  await writeFile(jobFile, template);
   await assert.rejects(dispatch('submitJob', { id: first.id, filename: jobFile, project }));
   const request = await dispatch('requestCollection', { id: first.id, reason: '需要采集多页样本' });
   assert.equal(request.requested, true);
@@ -433,11 +587,14 @@ async function smoke({ host, windows, dispatch, createWindow, shellRequest, demo
   assert.equal(windows.get(second.id).batchEnabled, false);
   await assert.rejects(dispatch('submitJob', { id: second.id, filename: jobFile, project }));
   const job = await dispatch('submitJob', { id: first.id, filename: jobFile, project });
-  const completed = await until(async () => {
-    const found = (await dispatch('jobs', { id: first.id })).find(item => (item.id || item.jobId) === (job.id || job.jobId));
-    if (['completed', 'failed'].includes(found?.status)) return found;
-  }, 'sandboxed background job', 17000);
+  const settled = await dispatch('waitJob', { jobId: job.id, timeoutMs: 17000 });
+  assert.equal(settled.ready, true);
+  const completed = settled.job;
   assert.equal(completed.status, 'completed', JSON.stringify(completed));
+  const part = await dispatch('jobResult', { jobId: job.id, limit: 8 });
+  const last = await dispatch('jobResult', { jobId: job.id, offset: part.next });
+  assert.equal(last.done, true);
+  assert.deepEqual(JSON.parse(part.text + last.text), JSON.parse(await readFile(completed.resultFile, 'utf8')));
   const scripts = await dispatch('scriptVersions', { id: first.id });
   assert.ok(scripts.workflows.some(workflow => workflow.versions.some(version => version.jobId === job.id)));
   const resumableFile = path.join(app.getPath('userData'), 'smoke-resumable.mjs');
@@ -489,13 +646,14 @@ async function smoke({ host, windows, dispatch, createWindow, shellRequest, demo
   host.showInactive();
   await execute(`document.querySelector('[data-window-id="${quiet.id}"] .open-card').click()`);
   await until(() => execute('document.querySelector("#browserPanel .surface-frame")?.naturalWidth > 0'), 'offscreen pixels in the visible browser panel');
-  assert.equal(windows.get(quiet.id).manual, false);
+  assert.equal(await execute('document.querySelector("#manual").hidden'), true);
   await checkVisibleBrowserInput(host, windows.get(quiet.id).view.webContents, execute);
   const verification = await dispatch('requestVerification', { id: quiet.id, reason: '需要人工验证' });
+  await assert.rejects(dispatch('close', { id: quiet.id }), /人工验证/);
   await until(() => execute(`document.querySelector('[data-window-id="${quiet.id}"] .preview-verification')?.textContent === '需要人工验证'`),
     'red verification overlay');
   await until(() => execute('!document.querySelector("#verificationNotice").hidden && ' +
-    'document.querySelector("#manual").textContent === "交还 Agent"'), 'verification prompt above the page');
+    'document.querySelector("#manual").textContent === "验证完成，继续"'), 'verification prompt above the page');
   const handoff = dispatch('waitHandoff', { id: quiet.id, after: verification.after, timeoutMs: 2000 });
   await execute('document.querySelector("#manual").click()');
   const returned = await handoff;
@@ -504,16 +662,29 @@ async function smoke({ host, windows, dispatch, createWindow, shellRequest, demo
   const addressNavigation = await checkAddressNavigation({ execute, shellRequest, createWindow, windows, dispatch });
   const realtimeOutcomes = await checkRealtimeOutcomes({ dispatch, windows, shellRequest });
   const firstPass = await checkFirstPass({ dispatch, windows, shellRequest });
+  const library = await checkBrowserLibrary({ shellRequest, createWindow, windows, demoBase, host, execute });
+  const linkNavigation = await checkForegroundLinks({ shellRequest, createWindow, windows, execute, dispatch });
+  await execute('document.querySelector("#overviewLink").click()');
+  const leftover = path.join(path.dirname(completed.resultFile), 'job.json.tmp');
+  await writeFile(leftover, 'temporary fixture');
+  const cleanup = await shellRequest('cleanup', {});
+  assert.ok(cleanup.temporary >= 1);
+  await assert.rejects(access(leftover), { code: 'ENOENT' });
+  await access(completed.resultFile);
+  const clearedOutputs = await shellRequest('cleanup', { includeResults: true });
+  assert.ok(clearedOutputs.outputs >= 2);
+  await access(jobFile);
+  await assert.rejects(access(completed.resultFile), { code: 'ENOENT' });
   console.log(JSON.stringify({
     chromium: process.versions.chrome, desktopWindows: 2, sameLabelControls: candidates.length,
-    snapshotMode: unchanged.mode, validatedDownloads: 2, mockedModelRequests: modelRequests,
+    snapshotMode: unchanged.mode, validatedDownloads: 2,
     backgroundScope: 'manual-per-profile', jobStatus: completed.status, quietTrustedClick: true, directPageInput: true,
     scriptVersions: true, handoffNotification: true, automaticCheckpointResume: true, agentMonitoring: true,
-    profileWorkspaces: true, addressNavigation, deepSeekPreset: true, agentSidebar: true, realtimeOutcomes, firstPass,
+    profileWorkspaces: true, addressNavigation, mcpHomepage: true, realtimeOutcomes, firstPass, library, linkNavigation, cleanup,
     snapshotBackend: original.source, rawAxBytes: original.metrics.rawAxBytes,
     compactSnapshotBytes: original.metrics.payloadBytes,
     unchangedSnapshotBytes: Buffer.byteLength(JSON.stringify(unchanged)), compactSnapshotMs: original.elapsedMs,
-    localInteraction, candidateBytes: Buffer.byteLength(JSON.stringify(selected)),
+    candidateBytes: Buffer.byteLength(JSON.stringify(selected)),
     scopedCropBytes: crop.bytes, eventWaitMs: reactive.elapsedMs, parkedViewsStayedOffscreen: true,
     trustedParkedClick: true, crawlPaths: ['http', 'chromium'],
     observedJsonBytes: Buffer.byteLength(JSON.stringify(liveFeed)), browserCrawler: {

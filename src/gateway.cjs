@@ -16,9 +16,9 @@ const CLICK_MATCH_ROLES = ['button', 'link', 'disclosuretriangle'];
 const PROFILE_VALUE_LIMIT = 80;
 const COLLECTION_REASON_LIMIT = 400;
 const AGENT_NAME_LIMIT = 64;
-const ACTIONS = new Set(['list', 'profiles', 'open', 'service', 'requestCollection', 'waitCollection',
+const ACTIONS = new Set(['list', 'profiles', 'open', 'close', 'service', 'requestCollection', 'waitCollection',
   'observe', 'find', 'wait', 'capture', 'extract', 'feed', 'act', 'batch', 'status', 'requestVerification', 'waitHandoff',
-  'crawl', 'crawlRows', 'jobs', 'submitJob', 'resumeJob', 'stopJob', 'scriptVersions', 'rerunScript']);
+  'crawl', 'crawlRows', 'jobs', 'waitJob', 'jobResult', 'submitJob', 'resumeJob', 'stopJob', 'scriptVersions', 'rerunScript']);
 
 function defaultEndpointFile(env = process.env) {
   if (env.TASKMASTER_ENDPOINT_FILE) return path.resolve(env.TASKMASTER_ENDPOINT_FILE);

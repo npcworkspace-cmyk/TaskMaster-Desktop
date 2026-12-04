@@ -40,7 +40,7 @@ document.querySelector('#pause').onclick = event => {
 };
 </script>`;
 
-async function checkRealtimeOutcomes({ dispatch, windows, shellRequest }) {
+async function checkRealtimeOutcomes({ dispatch, windows }) {
   const server = createServer((_request, response) => {
     response.setHeader('content-type', 'text/html; charset=utf-8');
     response.end(page);
@@ -107,28 +107,8 @@ async function checkRealtimeOutcomes({ dispatch, windows, shellRequest }) {
     const waiting = await click(modal.id, await find(modal.id), targetState, 'actual-needs-confirmation');
     assert.equal(waiting.verified, false);
     assert.equal(waiting.outcome.state, 'awaiting_confirmation', JSON.stringify(waiting));
-    let deepSeek;
-    if (process.env.TASKMASTER_SMOKE_DEEPSEEK === '1') {
-      const key = process.env.DEEPSEEK_API_KEY;
-      assert.ok(key, 'Set a DeepSeek test key in the environment.');
-      const target = await open('deepseek');
-      try {
-        await shellRequest('saveSettings', { endpoint: 'https://api.deepseek.com/v1', model: 'deepseek-flash', key });
-        const result = await shellRequest('agent', { id: target.id,
-          task: '只暂停春季活动 A-821。如果出现该活动的确认弹窗，请确认。核对目标行已暂停再报告，别动秋季活动。' });
-        const actual = await windows.get(target.id).view.webContents.executeJavaScript(`[
-          document.querySelector('#pause').dataset.count || '0', document.querySelector('#confirm').dataset.count || '0',
-          document.querySelector('#decoy').dataset.count || '0', document.querySelector('#activity-state').textContent,
-        ]`);
-        assert.equal(result.ok, true, JSON.stringify({ ...result, actual }));
-        assert.deepEqual(actual, ['1', '1', '0', '已暂停']);
-        deepSeek = { correct: true, clicks: ['pause', 'confirm'], ...result.performance };
-      } finally {
-        await shellRequest('saveSettings', { endpoint: '', model: '' });
-      }
-    }
     return { wrongStatusRejected: true, oneTrustedClick: true, staleRowRejected: true, modalOutcome: true,
-      unrelatedUpdateTolerated: true, fullLayouts, scopedRoundTripMs: result.elapsedMs, ...(deepSeek ? { deepSeek } : {}) };
+      unrelatedUpdateTolerated: true, fullLayouts, scopedRoundTripMs: result.elapsedMs };
   } finally {
     server.closeAllConnections();
     server.close();

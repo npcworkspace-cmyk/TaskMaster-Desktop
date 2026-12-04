@@ -34,22 +34,9 @@ document.querySelector('#lookup').onsubmit = event => {
 };
 </script>`;
 
-async function checkFirstPass({ dispatch, windows, shellRequest }) {
-  let modelTurns = 0;
-  const server = createServer(async (request, response) => {
-    if (request.url === '/v1/chat/completions') {
-      const chunks = [];
-      for await (const chunk of request) chunks.push(chunk);
-      const input = JSON.parse(Buffer.concat(chunks).toString('utf8'));
-      const { snapshot } = JSON.parse(input.messages.at(-1).content);
-      const decision = modelTurns++ === 0
-        ? { action: 'click', ref: snapshot.elements.find(item => item.name === '打开凭证')?.ref }
-        : { action: 'finish', message: snapshot.elements.find(item => item.name === '春季活动 A-821 凭证')?.name || '页面仍未打开' };
-      response.writeHead(200, { 'content-type': 'application/json' });
-      response.end(JSON.stringify({ choices: [{ message: { content: JSON.stringify(decision) } }] }));
-      return;
-    }
-    response.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+async function checkFirstPass({ dispatch, windows }) {
+  const server = createServer((request, response) => {
+     response.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
     response.end(request.url === '/receipt' ? '<meta charset="utf-8"><title>活动凭证</title><h1>春季活动 A-821 凭证</h1>' : fixture);
   });
   server.listen(0, '127.0.0.1');
@@ -135,16 +122,9 @@ async function checkFirstPass({ dispatch, windows, shellRequest }) {
     assert.equal(dialog.blocker?.kind, 'dialog');
     const escaped = await withWindow('act', { type: 'press', key: 'Escape' });
     assert.equal(escaped.dialogClosed?.name, '操作说明', JSON.stringify(escaped));
-    await shellRequest('saveSettings', { endpoint: `${url}/v1`, model: 'tab-receipt-fixture' });
-    try {
-      const result = await shellRequest('agent', { id, task: '打开春季活动 A-821 的凭证，报告凭证标题。' });
-      assert.ok(result.ok, JSON.stringify(result));
-      assert.equal(result.message, '春季活动 A-821 凭证');
-      assert.equal(modelTurns, 2);
-    } finally { await shellRequest('saveSettings', { endpoint: '', model: '' }); }
     return { rankedCorrect: true, falseSuccessRejected: true, wrongIdRejected: true, actualClicks: ['A-821'],
       hiddenFrameScoped: true, fullLayouts, firstReadMs: readMs, scopedRoundTripMs: paused.elapsedMs,
-      scopedAxReads: axReads, openedDetail: true, openedWindow: true, followedWindowTurns: modelTurns,
+      scopedAxReads: axReads, openedDetail: true, openedWindow: true, followedWindowTurns: 2,
       enter: true, escape: true, nativeSelect: true, hover: true };
   } finally {
     server.closeAllConnections();

@@ -18,7 +18,7 @@ Built by **NPC**, a global PR and brand communications team. We also make **NPC 
 
 1. **Download and install.** The installer includes Chromium and its runtime. Choose the installer for your platform from the published assets. [Latest release](https://github.com/npcworkspace-cmyk/TaskMaster-Desktop/releases/latest)
 2. **Create a profile.** Give a project or account its own browser profile and sign in there. You can also try the built-in sales report demo and export a sample CSV.
-3. **Connect your agent.** Use **Connect Agent** to copy an MCP configuration into a compatible client. To use the built-in agent in the right sidebar, add your API key in model settings. DeepSeek is prefilled, and the model and endpoint can be changed to a Chat Completions-compatible service.
+3. **Connect your agent.** Select **Copy MCP** on the home screen and add the configuration to a compatible local agent. Expand the instructions on the home screen for your client. [Connection guide](docs/connect-agent.md)
 
 ## How it works
 
@@ -27,6 +27,8 @@ Built by **NPC**, a global PR and brand communications team. We also make **NPC 
 - **Human handoff.** Handle sign-in or verification in the same window. Returning control to the agent immediately notifies a client that is waiting for the handoff.
 
 Use the profile overview to see active jobs, reopen tabs, and find windows that need attention. Closing the main window keeps the service in the tray. The tray also offers a full exit that saves supported job checkpoints.
+
+The home screen can import extension packages and bookmark files, apply them to selected profiles, and clean up previews, caches and expired script copies. A new profile can inherit extensions, bookmarks and supported local extension settings from a configured profile. The extension support depends on the APIs available in Electron. [Electron extension support](https://www.electronjs.org/docs/latest/api/extensions)
 
 ## Use it alongside Eric Task Master
 

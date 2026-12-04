@@ -18,7 +18,7 @@ TaskMaster Desktop 是一个内置标准 Chromium 的本地浏览器工作台。
 
 1. **下载安装。** 安装包自带浏览器和运行环境。各平台可下载的版本以发布页为准。[最新发布](https://github.com/npcworkspace-cmyk/TaskMaster-Desktop/releases/latest)
 2. **新建 Profile。** 给工作账号或项目建独立的浏览环境并登录。也可以先跑内置销售报表演示，下载一份实际生成的测试 CSV。
-3. **接上 Agent。** 外部 Agent 可用「连接 Agent」复制 MCP 配置，在对应客户端添加一次。直接用右侧对话栏时，在「模型设置」填入自己的 API Key 就能使用预填的 DeepSeek 模型，也可以选兼容 Chat Completions 的模型服务。
+3. **接上 Agent。** 在主页点「复制 MCP」，在支持本机 MCP 的 Agent 中添加一次。同页可展开不同客户端的添加方法。[各 Agent 接入指引](docs/connect-agent.md)
 
 ## 浏览器怎么和 Agent 配合
 
@@ -48,7 +48,11 @@ Windows 的 `npm run dist` 和 macOS 的 `npm run dist:mac` 都把安装包输�
 
 总览按 Profile 平铺预览、运行状态和待接管提示。「新建 Profile」会创建独立的浏览环境并打开第一个标签页。进入 Profile 后，标签栏右侧的「＋」添加共享该登录状态的标签页。Profile 可以命名、设为默认或清理缓存。关掉最后一个标签页后，可以从总览重新打开。
 
-地址栏接受域名、完整网址和 Google 搜索词，网页加载失败时会显示原因。内置 Agent 的右侧对话栏默认预填 DeepSeek Flash，初次使用只需要在「模型设置」填写 API Key。可以展开「模型地址和名称」更换模型。账号密码中心用系统提供的本机加密，按 Profile 和网站来源管理，可通过界面确认填入当前网站的登录表单。
+地址栏接受域名、完整网址和 Google 搜索词，网页加载失败时会显示原因。账号密码中心用系统提供的本机加密，按 Profile 和网站来源管理，可通过界面确认填入当前网站的登录表单。
+
+主页可拖入扩展 ZIP、CRX、文件夹及书签 HTML 或 JSON，再选要应用的 Profile。新建 Profile 时可沿用另一份资料的扩展、书签及扩展的本地设置。设置同步覆盖 `chrome.storage.local` 和扩展页面的 `localStorage`。Profile 卡片支持打开、关闭、重启和展开设置。关闭和重启时保留可重新打开的标签页。[Electron 支持的扩展能力](https://www.electronjs.org/docs/latest/api/extensions)
+
+「清理文件」清理预览图、浏览缓存、过期脚本副本和任务临时文件。可以再勾选清理已完成任务的本地结果。恢复所需的脚本和断点会保留。
 
 关闭主窗口会收进系统托盘。托盘可以打开软件，也可以选择「退出并保存断点」。退出后，下次由 Agent 唤醒软件时，已中断任务会留在后台任务列表。继续任务需要用户重新开启对应模式并下达续跑，任务会使用已保存断点。
 
@@ -65,7 +69,7 @@ npm run test:desktop
 
 MCP 和短 CLI 用当前用户的本机端点。安装版首次实际调用可以静默启动后台进程。开发时 MCP 配置的 command 为 `node`，args 为 `["绝对路径/tools/taskmaster.cjs", "mcp"]`，并先启动桌面应用。
 
-在安装版中使用「连接 Agent」可复制当前系统适用的 MCP 配置。Windows 安装包的 `resources` 目录也附带 `taskmaster.cmd`。开发模式下可以直接用 Node 执行短命令。
+在安装版主页点「复制 MCP」即可得到当前电脑可用的配置。Windows 安装包的 `resources` 目录也附带 `taskmaster.cmd`。开发模式下可以直接用 Node 执行短命令。
 
 ```powershell
 node tools/taskmaster.cjs list
@@ -77,11 +81,9 @@ node tools/taskmaster.cjs click <窗口ID> <元素引用> --revision <快照版�
 
 CLI/MCP 共用窗口和引用版本。安装版可运行 `taskmaster.cmd wake` 查询或静默启动后台服务。`browser_profiles` 列出资料，`browser_open` 可指定 `profile` 或 `newProfile`，打开页面时无需切换前台。MCP 工具返回小结果，可用 `since` 请求增量。Windows 的端点路径默认为 `%APPDATA%/TaskMaster Desktop/endpoint.json`，设置 `TASKMASTER_ENDPOINT_FILE` 可切换到隔离实例。支持本地 stdio MCP 的 Agent 客户端可以接入这套浏览器；客户端已有浏览器工具的默认路由由客户端配置管理。
 
-在软件点击「连接 Agent」可复制本机 MCP 配置或 Codex 命令。每个客户端添加一次，可分别填写名称。软件收到已验证的浏览器请求后，会显示来访 Agent、动作、Profile 和窗口状态。多个 Agent 可各用自己的 Profile 并行操作。活动不包含请求参数、密钥或页面正文。
+每个客户端添加一次。软件收到已验证的浏览器请求后，会在主页的添加指引下显示来访 Agent、动作、Profile 和窗口状态。多个 Agent 可各用自己的 Profile 并行操作。窗口较多时，`browser_list` 可按 `profile`、`offset` 和 `limit` 分页。完成后可用 `browser_close` 按 ID 关闭闲置窗口。
 
-打开页面后可以直接使用鼠标和键盘。「接管 Agent」用于暂时接管当前窗口的 Agent 操作。遇到人工验证时，页面上直接完成验证，再点「交还 Agent」。内置 Agent 对话框提供软件单独运行时的入口，外部 Agent 可以直接通过 MCP 驱动同一个窗口。
-
-内置 Agent 可以连续在后台盯屏。把要等的具体文字、元素或页面状态写进任务，浏览器会在本机等待这项条件，期间无需让模型反复读取页面。单次盯屏默认 3 分钟，最长 30 分钟，可通过「停止」取消。收起窗口到托盘时可以继续盯屏，退出应用进程会结束当前盯屏任务。
+打开页面后可以直接使用鼠标和键盘。遇到人工验证时，在页面上完成验证，再点「验证完成，继续」。通过 MCP 接入的 Agent 也可以用 `browser_wait` 等待具体文字、元素或页面状态变化。
 
 验证码或安全核验由用户处理。Agent 可以用 `browser_request_verification` 标记窗口，再用 `browser_wait_handoff` 等待实际交还。软件会显示红色卡片提示，交还时立即完成等待，返回事件游标。若请求时关联了当前窗口内可从断点恢复的任务，交还会尝试自动恢复并返回已恢复任务号。外部客户端要在当前会话中保持等待，才能立即收到回执。
 
@@ -97,7 +99,7 @@ MCP 和 CLI 默认保留遮挡等异常命中证据，省略正常命中控件�
 
 已知控件名称、类型和操作结果时，可以用 `click-match <窗口ID> "导出 CSV" --role button --context "12 月报表" --wait-for "已请求 12 月销售报表"`。MCP 使用 `browser_act`，传入 `type: "click"`、`match: {name, role, context?, frameId?}` 和 `waitFor`。浏览器用最新页面核对候选，只有唯一匹配、预期结果尚未出现并通过命中检查时才点击一次。遇到重名或页面证据不足，先读取页面再选择。已有元素引用时继续使用 `click`。
 
-改变表格里的业务状态时，可以在单步点击中使用 `waitFor: { recordId: "A-821", targetField: "活动状态", targetText: "已暂停" }`。`recordId` 和 `targetField` 取自页面查找的记录和列名。多个状态列并存时必须指定目标列。若已经是目标状态，直接回报且跳过点击。成功时 `outcome` 提供行、字段和状态证据。内置 Agent 点击同一任务的确认框后，会核对原业务行和字段。
+改变表格里的业务状态时，可以在单步点击中使用 `waitFor: { recordId: "A-821", targetField: "活动状态", targetText: "已暂停" }`。`recordId` 和 `targetField` 取自页面查找的记录和列名。多个状态列并存时必须指定目标列。若已经是目标状态，直接回报且跳过点击。成功时 `outcome` 提供行、字段和状态证据。
 
 `find --task` 适合用户的整句任务，MCP 对应用 `task: true`。页面返回相关记录的列名、字段值和少量上下文。结果中的 `cacheKey` 可用于等待同一查找范围发生变化。指定 `frameId` 时，读取以它和所属文档为限。
 
@@ -120,15 +122,15 @@ node tools/taskmaster.cjs capture <窗口ID> <元素引用> --revision <快照�
 
 ## 批量采集与后台任务
 
-Agent 可以用 `browser_request_collection` 留下应用内提醒，回执会指出要切换的准确 Profile。内置 Agent 会等着用户点该 Profile 的「批量采集」，然后接着执行原任务。外部 Agent 可以用 `browser_wait_collection` 等模式变化。同一 Profile 下的窗口共享模式，其他 Profile 独立。已有任务运行时，先停止或等它完成，再切回「实时看屏」。
+Agent 可以用 `browser_request_collection` 留下应用内提醒，回执提供要切换的 Profile 和 `after` 游标。把游标传给 `browser_wait_collection`，用户点开「批量采集」后继续原任务。同一 Profile 下的窗口共享模式，其他 Profile 独立。已有任务运行时，先停止或等它完成，再切回「实时看屏」。
 
-常规采集切换模式即可运行。需要自定义离线逻辑时，同一模式下可选用受控 MJS。MJS 导出 `run` 函数，通过 `observe`、`act`、`checkpoint` 和 `progress` 操作本机执行器，仍需说明任务范围、停止条件、输出和恢复方式。旧任务若直接依赖 Playwright 的 `page` 或 `context`，应迁移到这个接口后验收。
+先用 MCP 的路由指引判断采集方式。当前页面的字段用 `browser_extract`，用返回的 `next` 作为下一次 `offset`。页面自己加载的 JSON 用 `browser_feed`。多张公开网页优先用 `browser_crawl`。仅复杂离线步骤使用 MJS。MCP 资源 `taskmaster://docs/job-contract` 提供可运行模板、参数及断点契约。提交后用 `browser_wait_job` 等待，再用 `browser_job_result` 读可分页的 JSON 结果。
 
 「后台任务」里的「最近 MJS 版本」按 Profile 和任务保留最多五个不同的可用版本。任务结束 30 天后可以清理已归档的脚本副本。清理会保留任务记录、采集结果及仍用于恢复断点的脚本。可以从选中的版本重新启动，也可以用 `script-versions` 和 `rerun-script` 操作。
 
 对应 Profile 开启「批量采集」后，可用一次 `browser_resume_job`（参数 `id` 和 `jobId`）恢复有保存断点的任务。短命令为 `taskmaster.cmd resume-job <窗口ID> <任务ID>`。
 
-Agent 选择 `render:"http"` 并指定 URL，就能直接处理 HTML、JSON 和文本。对必须执行 JavaScript 的网页可选 `render:"browser"`，设 `readySelector` 来等待数据就绪。Chromium 采集用独立会话，省去图片、字体和媒体请求。两个路径都记录逐页来源、结果与错误。完整内容保存在 NDJSON。`crawl-rows` 使用行游标分页，每一页约束在 64 KiB，并用字节位置索引重复寻址。
+Agent 选择 `render:"http"` 并指定 URL，就能直接处理公开 HTML、JSON 和文本。对必须执行 JavaScript 的网页可选 `render:"browser"`，设 `readySelector` 来等待数据就绪。两种采集都使用独立会话。登录页面可在已有 Profile 的标签页直接用 `extract` 和 `feed`。完整结果保存在 NDJSON，`crawl-rows` 用行游标分页。
 
 ```powershell
 $crawlConfig = @{ seeds = @('https://your-site.example/feed.json'); render = 'http'; maxPages = 10; concurrency = 4 } | ConvertTo-Json -Compress

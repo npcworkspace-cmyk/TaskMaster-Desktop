@@ -4,7 +4,9 @@ const fs = require('node:fs');
 const files = require('node:fs/promises');
 const path = require('node:path');
 const { createHash, randomUUID } = require('node:crypto');
+const { parse } = require('acorn');
 const { createJobWorker } = require('./job-worker.cjs');
+const { removeManagedFile } = require('./managed-cleanup.cjs');
 
 const MAX_SCRIPT_BYTES = 256 * 1024;
 const MAX_VALUE_BYTES = 512 * 1024;
@@ -71,6 +73,24 @@ function localMjs(filename) {
   return typeof filename === 'string'
     && path.extname(filename).toLowerCase() === '.mjs'
     && !/^[\\/]{2}/.test(filename);
+}
+
+function validateScript(source) {
+  let module;
+  try {
+    module = parse(source, { ecmaVersion: 'latest', sourceType: 'module' });
+  } catch (error) {
+    throw new Error(`MJS 语法错误 ${error.message}。请查看 taskmaster://docs/job-contract。`);
+  }
+  const exports = module.body.filter(statement => statement.type === 'ExportNamedDeclaration');
+  if (module.body.some(statement => statement.type === 'ImportDeclaration' || statement.source)) {
+    throw Error('MJS 后台脚本不能导入模块。请查看 taskmaster://docs/job-contract。');
+  }
+  if (!exports.some(({ declaration, specifiers }) => declaration?.id?.name === 'run' ||
+    declaration?.declarations?.some(item => item.id.name === 'run') ||
+    specifiers.some(item => (item.exported.name ?? item.exported.value) === 'run'))) {
+    throw Error('MJS 必须命名导出 run。请查看 taskmaster://docs/job-contract 中的模板。');
+  }
 }
 
 async function readScript(filename, checkGate) {
@@ -171,7 +191,27 @@ class JobManager {
   }
 
   async submit({ id, filename, project } = {}) {
+    if (typeof filename !== 'string' || !path.isAbsolute(filename)) {
+      throw Error('请传入本机 .mjs 文件的绝对路径。');
+    }
     return this.acceptScript({ id, filename, project, sourcePath: filename });
+  }
+
+  async result({ jobId, offset = 0, limit = 12000 } = {}) {
+    if (!Number.isSafeInteger(offset) || offset < 0 || offset > MAX_VALUE_BYTES ||
+        !Number.isSafeInteger(limit) || limit < 1 || limit > 20000) throw Error('无效的结果分页参数。');
+    const record = this.records.get(jobId);
+    if (record?.status !== 'completed' || !record.resultFile) throw Error('此任务的 JSON 结果尚未生成或已清理。');
+    const directory = await files.realpath(this.directory(jobId));
+    const filename = path.join(directory, 'result.json');
+    if (directory !== path.join(this.managedRoot, jobId) || record.resultFile !== path.join(this.directory(jobId), 'result.json') ||
+        await files.realpath(filename) !== filename) throw Error('结果文件不在任务目录中。');
+    const info = await files.lstat(filename);
+    if (!info.isFile() || info.size > MAX_VALUE_BYTES) throw Error('无效的任务结果文件。');
+    const content = await files.readFile(filename, 'utf8');
+    const text = content.slice(offset, offset + limit);
+    const next = offset + text.length;
+    return { jobId, format: 'json', offset, text, next: next < content.length ? next : null, done: next >= content.length };
   }
 
   async rerunScript({ id, jobId } = {}) {
@@ -197,6 +237,7 @@ class JobManager {
     let unacceptedCopy;
     try {
       const source = await readScript(sourcePath, checkProfile);
+      validateScript(source);
       const scriptHash = hashScript(source);
       if (sourceHash && scriptHash !== sourceHash) throw new Error('保存的脚本版本已发生变化。');
       checkProfile();
@@ -327,6 +368,7 @@ class JobManager {
   }
 
   pruneScripts() {
+    let removed = 0;
     const retained = new Set(this.versionGroups().flatMap(group => [...group.versions.values()].map(record => record.id)));
     for (const id of this.scriptCopies.keys()) {
       const record = this.records.get(id);
@@ -337,11 +379,31 @@ class JobManager {
         if (directory !== path.join(this.managedRoot, id)) continue;
         fs.unlinkSync(path.join(directory, 'script.mjs'));
         this.scriptCopies.delete(id);
+        removed++;
       } catch (error) {
         if (error.code === 'ENOENT') this.scriptCopies.delete(id);
         // A locked managed copy can be retried during the next cleanup pass.
       }
     }
+    return removed;
+  }
+
+  async cleanup(includeResults) {
+    const result = { scripts: this.pruneScripts(), temporary: 0, outputs: 0 };
+    for (const record of this.records.values()) {
+      if (ACTIVE_STATES.has(record.status) || this.pending.has(record.windowId)) continue;
+      const directory = path.join(this.managedRoot, record.id);
+      for (const name of ['job.json.tmp', 'result.json.tmp']) {
+        if (await removeManagedFile(directory, name)) result.temporary++;
+      }
+      if (includeResults && record.status === 'completed' && record.resultFile &&
+          await removeManagedFile(directory, 'result.json')) {
+        record.resultFile = null;
+        await this.save(record);
+        result.outputs++;
+      }
+    }
+    return result;
   }
 
   async save(record) {

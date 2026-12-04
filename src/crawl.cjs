@@ -7,6 +7,7 @@ const { randomUUID } = require('node:crypto');
 const { setTimeout: delay } = require('node:timers/promises');
 const { Parser } = require('htmlparser2');
 const { cleanUrl, withinScope, SECRET } = require('./crawl-url.cjs');
+const { removeManagedFile } = require('./managed-cleanup.cjs');
 
 const ACTIVE = new Set(['running', 'stopping']);
 const RETRYABLE = new Set([408, 425, 429, 500, 502, 503, 504]);
@@ -318,6 +319,7 @@ class CrawlManager {
     this.usageChain = Promise.resolve();
     this.closing = false;
     fs.mkdirSync(this.root, { recursive: true });
+    this.managedRoot = fs.realpathSync(this.root);
     this.loadRecords();
   }
 
@@ -331,7 +333,7 @@ class CrawlManager {
       try {
         const record = JSON.parse(fs.readFileSync(this.recordFile(entry.name), 'utf8'));
         if (record.id !== entry.name || typeof record.windowId !== 'string' || !record.project) continue;
-        record.resultFile = this.outputFile(entry.name);
+        record.resultFile = record.resultCleared ? null : this.outputFile(entry.name);
         if (ACTIVE.has(record.status)) {
           record.status = 'interrupted';
           record.updatedAt = new Date().toISOString();
@@ -454,9 +456,28 @@ class CrawlManager {
     await this.usageChain.catch(() => {});
   }
 
+  async cleanup(includeResults) {
+    const result = { temporary: 0, outputs: 0 };
+    for (const record of this.records.values()) {
+      if (ACTIVE.has(record.status) || this.pending.has(record.windowId)) continue;
+      const directory = path.join(this.managedRoot, record.id);
+      if (await removeManagedFile(directory, 'crawl.json.tmp')) result.temporary++;
+      if (includeResults && record.status === 'completed' && record.resultFile &&
+          await removeManagedFile(directory, 'results.ndjson')) {
+        record.resultCleared = true;
+        record.resultFile = null;
+        this.resultOffsets.delete(record.id);
+        await replaceJson(this.recordFile(record.id), record);
+        result.outputs++;
+      }
+    }
+    return result;
+  }
+
   async rows({ id, jobId, after, limit } = {}) {
     const record = this.records.get(jobId);
     if (!record || record.windowId !== id) throw new Error('找不到此窗口的采集结果。');
+    if (!record.resultFile) throw Error('此采集结果已清理。');
     const start = integer(after, 0, 0, 5000, '结果起始位置');
     const length = integer(limit, 20, 1, 100, '结果行数');
     const rows = [];

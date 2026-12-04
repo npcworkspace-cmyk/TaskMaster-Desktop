@@ -1,0 +1,94 @@
+'use strict';
+
+const start = [
+  'Get a window ID from browser_list. Filter by profile and use offset to read past the first 20 windows.',
+  'Use browser_profiles to choose a Profile. Reuse an existing tab when it fits.',
+];
+const realtime = [
+  'For real-time control, use browser_find with the task or target and surrounding row, then browser_act once.',
+  'Read the action receipt before deciding the next step. Use a new revision after navigation or a stale-ref error.',
+  'Use browser_capture for a small region when page semantics do not identify the target.',
+  '1. Visible rows or fields in the current, possibly signed-in tab: browser_extract.',
+  '   Continue with offset equal to next, keeping the selector, fields, frame and page unchanged.',
+];
+const onPageFeed = '2. JSON the current site already requests: browser_feed start on a same-origin path, then trigger the page, read and stop.';
+const crawl = [
+  '3. Multiple public pages: browser_crawl. Start with http. Use browser render when JavaScript is needed.',
+  '   Both crawl renderers use a separate session without the selected Profile’s login.',
+  '   Follow the job with browser_wait_job and read its results with browser_crawl_rows.',
+];
+const scripted = [
+  '4. Custom multi-step offline work: browser_submit_job, only when extract, feed and crawl cannot do the job.',
+  '   Read taskmaster://docs/job-contract and check browser_script_versions before creating a script.',
+  '   Wait with browser_wait_job and read the returned JSON with browser_job_result.',
+];
+const collection = [
+  'Before a background job, request 批量采集 on the chosen Profile with browser_request_collection.',
+  'Pass the returned after cursor to browser_wait_collection and continue when ready.',
+  'When a job has a checkpoint, browser_resume_job continues the original job in the same window.',
+];
+const finish = [
+  'For human verification, request verification and wait for handoff. A resumedJobId means the job already resumed.',
+  'Close temporary tabs with browser_close by exact ID after the work is finished.',
+];
+
+const jobTemplate = `export async function run({ observe, checkpoint, progress, recovered }) {
+  if (recovered?.rows) return recovered.rows;
+  const page = await observe({ limit: 10 });
+  const rows = page.elements.map(({ role, name }) => ({ role, name }));
+  await checkpoint({ rows });
+  await progress({ collected: rows.length });
+  return rows;
+}`;
+
+const contract = [
+  '# Custom MJS jobs',
+  '',
+  'Use only when the task needs custom offline browser steps. Use extract, feed or crawl for ordinary collection.',
+  'First select 批量采集 in the window’s Profile. Submit the absolute local path to a regular UTF-8 .mjs file, up to 256 KiB.',
+  'The module must have a named run export. Prefer export async function run(api). Avoid imports and module-level work.',
+  'The argument contains observe(options), act(action), checkpoint(value), progress(value), and recovered.',
+  'observe returns the window snapshot. act accepts one browser action, such as {type:"click",ref,revision}.',
+  'Await every action and use returned evidence. Keep URLs and actions within the task scope.',
+  'recovered is null for a new job and contains the latest JSON checkpoint when resuming.',
+  'Save the next cursor and enough state to skip work already completed. Await checkpoint before proceeding.',
+  'progress records compact JSON counters. The return value becomes the job’s JSON result. Each value is limited to 512 KiB.',
+  'The script has no Node/file access, Playwright page or context, output folder, direct network access or package imports.',
+  '',
+  '## Minimal script',
+  '```js',
+  jobTemplate,
+  '```',
+  '',
+  '## Submission project',
+  '```json',
+  JSON.stringify({
+    background: true,
+    customLogic: true,
+    purpose: 'Audit the controls on the current report page',
+    range: 'The currently open report page in this Profile',
+    stop: 'Finish after one observation, up to 10 controls',
+    output: 'Return a JSON array of role and name pairs',
+    recovery: 'Reuse rows in the saved checkpoint instead of observing again',
+    maxDurationMs: 60000,
+  }, null, 2),
+  '```',
+  '',
+  '## Results',
+  'Use browser_wait_job with jobId to wait up to 30 seconds for a terminal state.',
+  'A completed job has resultFile and can be read from any client using browser_job_result. Pass next as offset until done.',
+  'browser_jobs reports status, progress, hasCheckpoint, error, timestamps and resultFile when available.',
+].join('\n');
+
+function mcpGuides(toolset) {
+  const instructions = start.concat(toolset === 'crawl' ? [] : realtime, onPageFeed,
+    toolset === 'interactive' ? [] : crawl, toolset === 'full' ? scripted : [],
+    toolset === 'interactive' ? [] : collection, finish).join('\n');
+  const resources = new Map([
+    ['taskmaster://docs/routing', { name: 'TaskMaster Desktop workflow routing', text: instructions }],
+    ...(toolset === 'full' ? [['taskmaster://docs/job-contract', { name: 'MJS job contract and runnable template', text: contract }]] : []),
+  ]);
+  return { instructions, resources };
+}
+
+module.exports = { mcpGuides };

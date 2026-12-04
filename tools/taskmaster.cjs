@@ -11,6 +11,7 @@ const { HOST, ROUTE, MAX_REQUEST, MAX_RESPONSE, CLICK_MATCH_ROLES, PROFILE_VALUE
   agentName: sanitizeAgentName, defaultEndpointFile } = require('../src/gateway.cjs');
 const { createEndpointResolver, desktopLauncher } = require('../src/client-wake.cjs');
 const { MAX_IMAGE_BYTES, MAX_IMAGE_SIDE } = require('../src/visual.cjs');
+const { mcpGuides } = require('./mcp-guides.cjs');
 const { version } = require('../package.json');
 
 const PROTOCOLS = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05'];
@@ -39,9 +40,12 @@ const fields = { type: 'object', additionalProperties: { type: 'object', require
   properties: { selector: string, type: { enum: ['text', 'number', 'link', 'attribute', 'boolean'] }, attribute: string } } };
 const crawlProject = { type: 'object', additionalProperties: false, required: ['seeds'], properties: {
   seeds: { type: 'array', minItems: 1, maxItems: 256, items: string }, followLinks: boolean,
-  scope: { type: 'array', minItems: 1, maxItems: 32, items: string }, maxPages: integer(1, 5000),
+  scope: { type: 'array', minItems: 1, maxItems: 32, items: string,
+    description: 'Absolute HTTP(S) origin/path prefixes, e.g. https://example.org/reports/. Exact origin and path-segment boundary. Defaults to seed origins.' },
+  maxPages: integer(1, 5000),
   concurrency: integer(1, 16), perOrigin: integer(1, 8), maxBytes: integer(1024, 8388608), retries: integer(0, 4),
-  deadlineMs: integer(1000, 43200000), requestTimeoutMs: integer(500, 120000), render: { enum: ['http', 'browser'] },
+  deadlineMs: integer(1000, 43200000), requestTimeoutMs: integer(500, 120000),
+  render: { enum: ['http', 'browser'], description: 'http is the fast default for public HTML, JSON and text. browser runs JavaScript in an isolated Chromium session. Neither shares Profile cookies or login.' },
   readySelector: { type: 'string', maxLength: 300, description: 'Wait for this CSS selector in browser mode' },
   maxOutputBytes: integer(1024, 536870912),
 } };
@@ -76,27 +80,37 @@ const project = {
   type: 'object', additionalProperties: false,
   required: ['background', 'customLogic', 'purpose', 'range', 'stop', 'output', 'recovery'],
   properties: {
-    background: { type: 'boolean', const: true }, customLogic: { type: 'boolean', const: true },
-    purpose: string, range: string, stop: string, output: string, recovery: string,
+    background: { type: 'boolean', const: true, description: 'User selected background batch execution.' },
+    customLogic: { type: 'boolean', const: true, description: 'The task needs custom steps beyond extract, feed and crawl.' },
+    purpose: { ...string, minLength: 1, maxLength: 1000, description: 'What the task delivers, e.g. Audit report fields.' },
+    range: { ...string, minLength: 1, maxLength: 1000, description: 'Allowed site, pages, records and scope, e.g. Only the current report.' },
+    stop: { ...string, minLength: 1, maxLength: 1000, description: 'Completion and safety bounds, e.g. Stop after 50 rows or the last page.' },
+    output: { ...string, minLength: 1, maxLength: 1000, description: 'Describe the returned JSON shape, e.g. An array of {title,url}. The app chooses and manages the file path.' },
+    recovery: { ...string, minLength: 1, maxLength: 1000, description: 'State saved at checkpoints and how to resume, e.g. Restore the next page and seen IDs.' },
+    maxDurationMs: { ...integer(1000, 86400000), description: 'Execution deadline in milliseconds. Defaults to two hours.' },
   },
 };
 
 function tool(name, action, description, properties, required = [], readOnly = false) {
   return { action, tool: { name, description, inputSchema: {
     type: 'object', properties, required, additionalProperties: false,
-  }, ...(readOnly && { annotations: { readOnlyHint: true } }) } };
+  }, ...(readOnly && { annotations: { readOnlyHint: true } }),
+  ...(action === 'close' && { annotations: { readOnlyHint: false, destructiveHint: true } }) } };
 }
 
 const tools = [
-  tool('browser_list', 'list', 'List browser windows and their states.', {}, [], true),
-  tool('browser_profiles', 'profiles', 'List available browser profiles and the default profile.', {}, [], true),
+  tool('browser_list', 'list', 'List windows as an array, 20 by default. To see more, increase offset by the number returned and stop after a short page. mode is realtime or collection. batchEnabled aliases collectionEnabled.', {
+    profile: { ...string, description: 'Filter by Profile ID or name' }, offset: integer(0, 10000), limit: { ...integer(1, 100), default: 20 },
+  }, [], true),
+  tool('browser_profiles', 'profiles', 'List Profiles, the default Profile and each Profile mode (realtime or collection).', {}, [], true),
   tool('browser_open', 'open', 'Create a browser window. Optionally choose one existing profile or name one new profile.', {
     url: string,
     profile: { type: 'string', minLength: 1, maxLength: PROFILE_VALUE_LIMIT, description: 'Existing profile name or ID' },
     newProfile: { type: 'string', minLength: 1, maxLength: PROFILE_VALUE_LIMIT, description: 'New profile name' },
   }),
+  tool('browser_close', 'close', 'Close one finished tab by ID. Active jobs, resumable checkpoints, verification, downloads and pages that ask to keep unsaved changes are protected.', { id }, ['id']),
   tool('browser_service', 'service', 'Read whether the local service is ready and its window is visible.', {}, [], true),
-  tool('browser_request_collection', 'requestCollection', 'Leave a reason for the user to review before manually setting this window’s profile to collection mode.', {
+  tool('browser_request_collection', 'requestCollection', 'Ask the user to switch this Profile to 批量采集. Returns after for browser_wait_collection and collectionEnabled if already enabled.', {
     id, reason: { type: 'string', minLength: 1, maxLength: COLLECTION_REASON_LIMIT },
   }, ['id', 'reason']),
   tool('browser_wait_collection', 'waitCollection', 'Wait for the user to switch the named Profile to collection. Use the after cursor from the request, and continue when ready.', {
@@ -120,8 +134,9 @@ const tools = [
     maxHeight: integer(16, MAX_IMAGE_SIDE), maxBytes: integer(4096, MAX_IMAGE_BYTES),
     frameId: { ...frameId, description: 'Top frame ID only. Use a top-page rect for cross-process frames.' },
   }, ['id', 'revision'], true),
-  tool('browser_extract', 'extract', 'Read typed fields from matching rows using CSS selectors.', {
+  tool('browser_extract', 'extract', 'Read typed CSS-selected rows in the current tab. Returns rows, total count, and next. Pass next as offset with the same selector, fields, frame and revision until next is null.', {
     id, selector: string, fields, frameId, revision: string, limit: integer(1, 200),
+    offset: { ...integer(0, Number.MAX_SAFE_INTEGER), description: 'Zero-based row offset. Use next from the preceding result.' },
   }, ['id', 'selector', 'fields'], true),
   tool('browser_feed', 'feed', 'Observe bounded JSON from page-initiated requests at a same-origin path.', {
     id, mode: { enum: ['start', 'read', 'stop'] },
@@ -151,15 +166,21 @@ const tools = [
   tool('browser_wait_handoff', 'waitHandoff', 'Wait for the user to hand back control. Reuse after on a timeout. When ready, observe again. If resumedJobId is present the app already resumed that job.', {
     id, after: integer(0, Number.MAX_SAFE_INTEGER), timeoutMs: integer(50, 30000),
   }, ['id'], true),
-  tool('browser_crawl', 'crawl', 'Start bounded structured collection when collectionEnabled is true. The user sets collection mode on the Profile. Requires no script.', {
+  tool('browser_crawl', 'crawl', 'Start a bounded public-page crawl in a Profile in 批量采集. Default HTTP extracts page text and links or returns the JSON/text body. Use browser render for JavaScript. Neither renderer inherits Profile login. Use extract/feed on a signed-in tab.', {
     id, project: crawlProject,
   }, ['id', 'project']),
-  tool('browser_crawl_rows', 'crawlRows', 'Read a bounded page of crawl results after a row offset.', {
+  tool('browser_crawl_rows', 'crawlRows', 'Read a bounded NDJSON page. Rows report requestedUrl, url, status, attempts, elapsedMs and title/text/links for HTML, data for JSON, text for plain text, or error. Continue with next as after. done becomes true when the job ends and all rows are read.', {
     id, jobId: string, after: integer(0, 5000), limit: integer(1, 100),
   }, ['id', 'jobId'], true),
-  tool('browser_jobs', 'jobs', 'Check background jobs, optionally for a single window.', { id }, [], true),
-  tool('browser_submit_job', 'submitJob', 'Submit a scoped MJS job after the user switches the Profile to collection mode. Use browser_crawl for normal collection without a script.', {
-    id, filename: string, project,
+  tool('browser_jobs', 'jobs', 'List jobs or look up one job. Includes status, timestamps, progress, hasCheckpoint, error and resultFile when ready. Use browser_wait_job to wait and browser_job_result for MJS JSON output.', { id, jobId: string }, [], true),
+  tool('browser_wait_job', 'waitJob', 'Wait up to 30 seconds for this job to settle. Returns ready and job status. If ready is false, the job is still running; repeat with the same jobId if needed.', {
+    jobId: string, timeoutMs: integer(50, 30000),
+  }, ['jobId'], true),
+  tool('browser_job_result', 'jobResult', 'Read a completed MJS job’s managed JSON result in bounded text chunks. Continue with next as offset until done. For crawl jobs use browser_crawl_rows.', {
+    jobId: string, offset: integer(0, 524288), limit: integer(1, 20000),
+  }, ['jobId'], true),
+  tool('browser_submit_job', 'submitJob', 'Run custom offline steps after user enables 批量采集. Read taskmaster://docs/job-contract first. Named run({observe,act,checkpoint,progress,recovered}) export, no imports.', {
+    id, filename: { ...string, description: 'Absolute path to a local UTF-8 .mjs file of at most 256 KiB.' }, project,
   }, ['id', 'filename', 'project']),
   tool('browser_resume_job', 'resumeJob', 'Resume from a checkpoint after the user switches the Profile to collection mode.', {
     id, jobId: string,
@@ -172,10 +193,10 @@ const tools = [
 ];
 
 const toolsets = {
-  interactive: new Set(['list', 'profiles', 'open', 'service', 'requestCollection', 'waitCollection',
+  interactive: new Set(['list', 'profiles', 'open', 'close', 'service', 'requestCollection', 'waitCollection',
     'observe', 'find', 'wait', 'capture', 'extract', 'feed', 'act', 'batch', 'status', 'requestVerification', 'waitHandoff']),
-  crawl: new Set(['list', 'profiles', 'open', 'service', 'requestCollection', 'waitCollection',
-    'feed', 'status', 'crawl', 'crawlRows', 'jobs', 'resumeJob', 'stopJob', 'requestVerification', 'waitHandoff']),
+  crawl: new Set(['list', 'profiles', 'open', 'close', 'service', 'requestCollection', 'waitCollection',
+    'feed', 'status', 'crawl', 'crawlRows', 'jobs', 'waitJob', 'resumeJob', 'stopJob', 'requestVerification', 'waitHandoff']),
   full: null,
 };
 
@@ -257,6 +278,7 @@ function makeClient(endpointFile, { launch, identity: defaultIdentity } = {}) {
 
 async function serveMcp(client, input = process.stdin, output = process.stdout, { toolset = 'full', agentName } = {}) {
   const available = new Map(toolsFor(toolset).map(entry => [entry.tool.name, entry]));
+  const { instructions, resources } = mcpGuides(toolset);
   const catalog = [...available.values()].map(entry => entry.tool);
   const lines = readline.createInterface({ input, crlfDelay: Infinity, terminal: false });
   const pending = new Set();
@@ -292,19 +314,29 @@ async function serveMcp(client, input = process.stdin, output = process.stdout, 
       initialized = true;
       return result({
         protocolVersion: PROTOCOLS.includes(protocolVersion) ? protocolVersion : PROTOCOLS[0],
-        capabilities: { tools: {} },
+        capabilities: { tools: {}, resources: {} },
         serverInfo: { name: 'taskmaster-desktop', version },
+        instructions,
       });
     }
     if (method === 'ping') return result({});
     if (!initialized) return error(-32002, 'Initialize the server first');
     if (method === 'tools/list') return result({ tools: catalog });
+    if (method === 'resources/list') return result({ resources: [...resources].map(([uri, { name }]) =>
+      ({ uri, name, mimeType: 'text/markdown' })) });
+    if (method === 'resources/read') {
+      const resource = resources.get(params?.uri);
+      return resource ? result({ contents: [{ uri: params.uri, mimeType: 'text/markdown', text: resource.text }] }) :
+        error(-32002, 'Unknown TaskMaster Desktop resource');
+    }
     if (method !== 'tools/call') return error(-32601, 'Method not found');
 
     const entry = available.get(params?.name);
     if (!entry) return error(-32602, 'Unknown browser tool');
     try {
-      const data = await client.send(entry.action, params.arguments ?? {}, identity);
+      const args = params.arguments ?? {};
+      if (typeof args !== 'object' || Array.isArray(args)) return error(-32602, 'Expected a tool argument object');
+      const data = await client.send(entry.action, entry.action === 'list' ? { limit: 20, ...args } : args, identity);
       return result({ content: mcpContent(entry.action, data) });
     } catch (cause) {
       const text = cause.code ? `${cause.code}: ${cause.message}` : cause.message;
@@ -335,7 +367,7 @@ const usage = `TaskMaster Desktop browser commands
   wait <id> <text-or-json> [--frame <frame-id>] [--timeout <milliseconds>] [--since <revision>] [--scope <text>] [--limit <count>]
   capture <id> [<ref> | --rect '<json>'] --revision <revision> [--frame <top-frame-id>] [--output <file>]
     [--quality <number>] [--max-width <pixels>] [--max-height <pixels>] [--max-bytes <bytes>]
-  extract <id> <selector> --fields '<json>' [--frame <frame-id>] [--limit <rows>] [--revision <revision>]
+  extract <id> <selector> --fields '<json>' [--frame <frame-id>] [--offset <row>] [--limit <rows>] [--revision <revision>]
   feed <id> <start|read|stop> [--prefix <path>] [--after <cursor>] [--limit <rows>] [--max-bytes <bytes>]
   click <id> <ref> [--revision <revision>] [--wait-for <text-or-json>] [--scope <text>]
   click-match <id> <name> --role <${CLICK_MATCH_ROLES.join('|')}> [--context <name>] [--frame <frame-id>] --wait-for <text-or-json>
@@ -447,7 +479,8 @@ function getCommand(command, positionals, values) {
     timeoutMs: optionInteger(values.timeout, '--timeout', 1, 30000), since: values.since, scope: values.scope,
     limit: optionInteger(values.limit, '--limit', 1, 120) }];
   if (command === 'extract') return [command, { ...args, selector: arg, fields: objectValue(values.fields, '--fields'),
-    frameId: values.frame, revision: values.revision, limit: optionInteger(values.limit, '--limit', 1, 200) }];
+    frameId: values.frame, revision: values.revision, limit: optionInteger(values.limit, '--limit', 1, 200),
+    offset: optionInteger(values.offset, '--offset', 0, Number.MAX_SAFE_INTEGER) }];
   if (command === 'feed') {
     if (!['start', 'read', 'stop'].includes(arg)) throw Error('feed mode must be start, read or stop');
     if (arg === 'start' && !values.prefix) throw Error('feed start requires --prefix');
@@ -473,7 +506,7 @@ function getCommand(command, positionals, values) {
     return [command, { ...args, steps }];
   }
   if (command === 'submit-job') {
-    return ['submitJob', { ...args, filename: arg, project: objectValue(values.project, '--project') }];
+    return ['submitJob', { ...args, filename: path.resolve(arg), project: objectValue(values.project, '--project') }];
   }
   if (command === 'resume-job') return ['resumeJob', { ...args, jobId: arg }];
   if (command === 'stop-job') return ['stopJob', { jobId: window }];
@@ -523,7 +556,8 @@ async function runCli(argv = process.argv.slice(2)) {
       direction: { type: 'string' }, amount: { type: 'string' }, op: { type: 'string' },
       role: { type: 'string' }, timeout: { type: 'string' }, rect: { type: 'string' }, quality: { type: 'string' },
       'max-width': { type: 'string' }, 'max-height': { type: 'string' }, 'max-bytes': { type: 'string' },
-      fields: { type: 'string' }, after: { type: 'string' }, prefix: { type: 'string' }, output: { type: 'string' }, toolset: { type: 'string' },
+      fields: { type: 'string' }, after: { type: 'string' }, offset: { type: 'string' },
+      prefix: { type: 'string' }, output: { type: 'string' }, toolset: { type: 'string' },
       frame: { type: 'string' }, focused: { type: 'boolean' }, geometry: { type: 'boolean' }, receipt: { type: 'boolean' },
       exact: { type: 'boolean' }, context: { type: 'string' }, name: { type: 'string' }, checked: { type: 'string' },
       task: { type: 'boolean' }, ref: { type: 'string' }, label: { type: 'boolean' },

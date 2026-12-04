@@ -26,7 +26,7 @@ function extractionOptions(options) {
   });
   return {
     selector, fields,
-    offset: Number.isInteger(options.offset) ? Math.max(0, Math.min(10000, options.offset)) : 0,
+    offset: Number.isSafeInteger(options.offset) ? Math.max(0, options.offset) : 0,
     limit: Number.isInteger(options.limit) ? Math.max(1, Math.min(200, options.limit)) : 40
   };
 }

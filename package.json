@@ -1,6 +1,6 @@
 {
   "name": "taskmaster-desktop",
-  "version": "0.3.7",
+  "version": "0.4.0",
   "private": true,
   "description": "TaskMaster Desktop browser workspace for AI agents",
   "license": "MIT",
@@ -63,6 +63,8 @@
     }
   },
   "dependencies": {
-    "htmlparser2": "10.0.0"
+    "acorn": "8.19.0",
+    "htmlparser2": "10.0.0",
+    "yauzl": "3.4.0"
   }
 }

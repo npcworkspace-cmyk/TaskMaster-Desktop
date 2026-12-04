@@ -60,6 +60,13 @@ async function loadProfiles(filename) {
       state.defaultId = profile.id;
       return { ...profile };
     }),
+    remove: id => store.update(state => {
+      requireProfile(state, id);
+      state.profiles = state.profiles.filter(profile => profile.id !== id);
+      if (!state.profiles.length) state.profiles.push({ id: randomUUID(), name: '默认资料' });
+      if (state.defaultId === id) state.defaultId = state.profiles[0].id;
+      return state.defaultId;
+    }),
     ensureLegacy: records => store.update(state => {
       const ids = new Set(state.profiles.map(profile => profile.id));
       for (const record of records) {
