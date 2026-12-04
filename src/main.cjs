@@ -970,7 +970,7 @@ async function start() {
   await profiles.ensureLegacy(existing);
   Menu.setApplicationMenu(null);
   host = new BrowserWindow({
-    width: 1370, height: 900, minWidth: 900, minHeight: 640, show: false, backgroundColor: '#f2f0e9',
+    width: 1370, height: 900, minWidth: 900, minHeight: 640, show: false, backgroundColor: '#ffffff',
     paintWhenInitiallyHidden: true, icon: path.join(__dirname, 'app-icon.png'),
     webPreferences: { preload: path.join(__dirname, 'preload.cjs'), sandbox: true, contextIsolation: true, nodeIntegration: false,
       backgroundThrottling: false }

@@ -244,7 +244,7 @@ async function checkBrowserLibrary({ shellRequest, createWindow, windows, demoBa
     zipDrop: Boolean(process.env.TASKMASTER_SMOKE_EXTENSION_FILE) };
 }
 
-async function checkForegroundLinks({ shellRequest, createWindow, windows, execute, dispatch }) {
+async function checkForegroundLinks({ shellRequest, createWindow, windows, execute, dispatch, host }) {
   const fixture = createServer((request, response) => {
     response.setHeader('content-type', 'text/html; charset=utf-8');
     if (request.url === '/redirect') return response.writeHead(302, { location: '/readable' }).end();
@@ -256,13 +256,14 @@ async function checkForegroundLinks({ shellRequest, createWindow, windows, execu
   await new Promise(resolve => fixture.listen(0, '127.0.0.1', resolve));
   try {
     const base = 'http://127.0.0.1:' + fixture.address().port;
-    const open = async url => {
+    const open = async (url, offscreen = false) => {
       const profile = await shellRequest('profileCreate', { name: '链接跳转验收' });
-      const entry = await createWindow({ url, profileId: profile.id });
+      const entry = await createWindow({ url, profileId: profile.id, offscreen });
       await execute('document.querySelector("#overviewLink").click()');
       await until(() => execute(`Boolean(document.querySelector('[data-window-id="${entry.id}"] .open-card'))`), 'test link card available');
       await execute(`document.querySelector('[data-window-id="${entry.id}"] .open-card').click()`);
-      await until(() => windows.get(entry.id)?.engine.presented, 'test link visible');
+      await until(() => windows.get(entry.id)?.engine.presented || (offscreen &&
+        execute('document.querySelector("#browserPanel .surface-frame")?.naturalWidth > 0')), 'test link visible');
       return entry;
     };
     const click = async (entry, selector) => {
@@ -272,16 +273,31 @@ async function checkForegroundLinks({ shellRequest, createWindow, windows, execu
           if (!link.getClientRects().length) continue;
           link.scrollIntoView({ block: 'center', behavior: 'instant' });
           await new Promise(resolve => requestAnimationFrame(resolve));
-          const box = link.getBoundingClientRect();
-          if (!(box.width > 4 && box.height > 4)) continue;
-          const x = Math.floor(box.x + box.width / 2), y = Math.floor(box.y + box.height / 2);
-          if (link.contains(document.elementFromPoint(x, y))) return { x, y };
+          for (const box of link.getClientRects()) {
+            if (!(box.width > 4 && box.height > 4)) continue;
+            const y = Math.floor(box.y + box.height / 2);
+            for (const fraction of [0.5, 0.2, 0.8]) {
+              const x = Math.floor(box.x + box.width * fraction);
+              if (link.contains(document.elementFromPoint(x, y))) return { x, y };
+            }
+          }
         }
         return null;
       })()`);
       if (!center) return false;
-      page.sendInputEvent({ type: 'mouseMove', ...center });
-      for (const type of ['mouseDown', 'mouseUp']) page.sendInputEvent({ type, ...center, button: 'left', clickCount: 1 });
+      if (entry.offscreen) {
+        const panel = await execute('document.querySelector("#browserPanel").getBoundingClientRect().toJSON()');
+        const point = { x: Math.round(panel.x + center.x), y: Math.round(panel.y + center.y), button: 'left', clickCount: 1 };
+        const protocol = host.webContents.debugger;
+        protocol.attach('1.3');
+        try {
+          await protocol.sendCommand('Input.dispatchMouseEvent', { type: 'mousePressed', buttons: 1, ...point });
+          await protocol.sendCommand('Input.dispatchMouseEvent', { type: 'mouseReleased', ...point });
+        } finally { protocol.detach(); }
+      } else {
+        page.sendInputEvent({ type: 'mouseMove', ...center });
+        for (const type of ['mouseDown', 'mouseUp']) page.sendInputEvent({ type, ...center, button: 'left', clickCount: 1 });
+      }
       return true;
     };
     const expectOpen = async (entry, selector, target) => {
@@ -295,16 +311,62 @@ async function checkForegroundLinks({ shellRequest, createWindow, windows, execu
     await expectOpen(entry, '#result', base + '/readable');
     const scriptEntry = await open(base + '/');
     await expectOpen(scriptEntry, '#scripted', base + '/scripted-page');
+    const agentTab = await open(base + '/', true);
+    await expectOpen(agentTab, '#result', base + '/readable');
     const draft = await open(base + '/guard');
     assert.equal(await click(draft, '#keep'), true);
     await assert.rejects(dispatch('close', { id: draft.id }), /未保存/);
     assert.ok(windows.has(draft.id));
     await windows.get(draft.id).view.webContents.executeJavaScript('window.onbeforeunload=null');
     assert.equal((await dispatch('close', { id: draft.id })).closed, true);
-    const result = { foregroundRedirect: true, scriptedNewTab: true, unsavedDraftProtected: true };
+    const result = { foregroundRedirect: true, scriptedNewTab: true, manualClickOnAgentTab: true, unsavedDraftProtected: true };
+    if (process.env.TASKMASTER_SMOKE_SEARCH === '1') {
+      const engines = [
+        ['Bing', 'https://cn.bing.com/search?q=Wikipedia', '.b_algo h2 a[href]', 'bing.com'],
+        ['Google', 'https://www.google.com/search?q=Wikipedia', '#search a[href]:has(h3)', 'google.com'],
+        ['DuckDuckGo', 'https://duckduckgo.com/?q=Wikipedia&ia=web', 'a[data-testid="result-title-a"][href],a.result__a[href]', 'duckduckgo.com'],
+        ['Baidu', 'https://www.baidu.com/s?wd=Wikipedia', '#content_left h3 a[href]', 'baidu.com'],
+      ];
+      result.search = [];
+      for (const [name, url, selector, domain] of engines) {
+        let search;
+        try {
+          search = await open(url);
+          const page = windows.get(search.id).view.webContents;
+          await until(() => page.executeJavaScript(`Boolean(document.querySelector(${JSON.stringify(selector)}))`), name + ' search results', 9000);
+          await page.executeJavaScript('window.scrollTo(0,0)');
+          await sleep(350);
+          const before = await page.executeJavaScript(`(() => {
+            const list=document.querySelector(${JSON.stringify(selector)});
+            const bounds=list?.getBoundingClientRect();
+            const hit=bounds && document.elementFromPoint(bounds.x+bounds.width/2,bounds.y+bounds.height/2);
+            return { width:innerWidth,height:innerHeight, results:document.querySelectorAll(${JSON.stringify(selector)}).length,
+              visible:list && getComputedStyle(list).visibility, hit:hit?.tagName, hitId:hit?.id, resultY:bounds?.y };
+          })()`);
+          if (!await click(search, selector)) {
+            result.search.push({ name, accepted: false, reason: 'No result had a visible hit point', ...before });
+            continue;
+          }
+          const reached = await until(async () => {
+            const state = await shellRequest('init', {});
+            const target = state.windows.find(item => item.id === state.activeId);
+            return target?.url.startsWith('https:') && !new URL(target.url).hostname.endsWith(domain) && target;
+          }, name + ' result opens', 12000);
+          result.search.push({ name, accepted: true, destination: new URL(reached.url).hostname });
+        } catch (error) {
+          const page = search && windows.get(search.id)?.view.webContents;
+          result.search.push({ name, accepted: false, reason: error.message, title: page?.getTitle() });
+        }
+      }
+    }
     if (process.env.TASKMASTER_SMOKE_BING === '1') {
-      const bing = await open('https://cn.bing.com/search?q=Microsoft%20Learn%20documentation');
+      const bing = await open('https://www.bing.com/');
       const bingPage = windows.get(bing.id).view.webContents;
+      const searchBox = '#sb_form_q';
+      await until(() => bingPage.executeJavaScript(`Boolean(document.querySelector('${searchBox}'))`), 'Bing home search box', 9000);
+      assert.equal(await click(bing, searchBox), true, 'Bing search box accepts pointer input');
+      await bingPage.insertText('Microsoft Learn documentation');
+      for (const type of ['keyDown', 'keyUp']) bingPage.sendInputEvent({ type, keyCode: 'Enter' });
       const selector = '.b_algo h2 a[href^="http"], .b_algo h2 a[href*="/ck/a"]';
       try {
         await until(() => bingPage.executeJavaScript(`Boolean(document.querySelector(${JSON.stringify(selector)}))`), 'live Bing results', 12000);
@@ -312,7 +374,20 @@ async function checkForegroundLinks({ shellRequest, createWindow, windows, execu
         const page = await bingPage.executeJavaScript('({title:document.title, results:document.querySelectorAll("#b_results a").length, text:document.body?.innerText?.slice(0,140)})');
         throw Error('Live Bing results unavailable: ' + JSON.stringify(page), { cause: error });
       }
-      assert.equal(await click(bing, selector), true, 'a visible Bing result must accept pointer input');
+      if (!await click(bing, selector)) {
+        const diagnostic = await bingPage.executeJavaScript(`(() => {
+          const chain = [];
+          for (let node = document.querySelector(${JSON.stringify(selector)}); node; node = node.parentElement) {
+            const style = getComputedStyle(node);
+            chain.push({ tag: node.tagName, id: node.id, display: style.display, visibility: style.visibility });
+          }
+          return chain;
+        })()`);
+        if (process.env.TASKMASTER_SMOKE_BING_SCREENSHOT) {
+          await writeFile(process.env.TASKMASTER_SMOKE_BING_SCREENSHOT, (await bingPage.capturePage()).toPNG());
+        }
+        throw Error('No visible Bing result accepted pointer input: ' + JSON.stringify(diagnostic));
+      }
       let opened;
       try {
         opened = await until(async () => {
@@ -374,7 +449,7 @@ async function smoke({ host, windows, dispatch, createWindow, shellRequest, demo
     throw Error('Desktop expression failed: ' + expression.slice(0, 150), { cause });
   });
   if (process.env.TASKMASTER_SMOKE_LINKS_ONLY === '1') {
-    console.log(JSON.stringify(await checkForegroundLinks({ shellRequest, createWindow, windows, execute, dispatch })));
+    console.log(JSON.stringify(await checkForegroundLinks({ shellRequest, createWindow, windows, execute, dispatch, host })));
     return;
   }
   await until(() => execute('document.querySelectorAll(".card").length === 2'), 'two cards');
@@ -385,10 +460,19 @@ async function smoke({ host, windows, dispatch, createWindow, shellRequest, demo
   })()`);
   assert.ok(Math.abs(dimensions[0] - 16 / 9) < 0.02);
   assert.ok(dimensions[1] < 115, 'Profile card controls use a compact lower area');
+  assert.deepEqual(await execute(`[
+    getComputedStyle(document.documentElement).backgroundColor,
+    getComputedStyle(document.querySelector('#copyAgentMcp')).backgroundColor,
+    getComputedStyle(document.querySelector('.home-actions .quiet')).backgroundColor,
+    getComputedStyle(document.querySelector('.card .activity-robot')).visibility
+  ]`), ['rgb(255, 255, 255)', 'rgb(16, 17, 19)', 'rgb(241, 243, 244)', 'hidden']);
   await execute('document.querySelector(".open-card").click()');
   await until(() => execute('!document.querySelector("#focused").hidden'), 'expanded browser');
-  await until(() => first.view.getBounds().x === 0 && first.view.getBounds().y > 90, 'native browser bounds');
-  assert.equal(first.view.getBounds().width, host.getContentBounds().width);
+  const browserPanel = await execute('document.querySelector("#browserPanel").getBoundingClientRect().toJSON()');
+  await until(() => {
+    const bounds = first.view.getBounds();
+    return ['x', 'y', 'width', 'height'].every(key => Math.abs(bounds[key] - browserPanel[key]) <= 1);
+  }, 'native browser fills its panel');
   assert.equal(await execute('Boolean(document.querySelector("#agentSidebar"))'), false);
   await execute('document.querySelector("#minimize").click()');
   await until(() => execute('!document.querySelector("#overview").hidden'), 'returned to grid');
@@ -605,6 +689,55 @@ async function smoke({ host, windows, dispatch, createWindow, shellRequest, demo
     project: { ...project, purpose: '验证后继续采集测试' } });
   await until(async () => (await dispatch('jobs', { id: first.id })).find(item => item.id === resumable.id)?.hasCheckpoint,
     'checkpoint before verification');
+  const activeCard = `.card[data-window-id="${first.id}"][data-collecting]`;
+  await until(() => execute(`Boolean(document.querySelector('${activeCard}'))`), 'collection active on Profile card');
+  const checkActivity = async (selector, glowSelector) => {
+    const effects = await execute(`(() => {
+      const track = document.querySelector('${selector} .robot-track');
+      const walk = track.getAnimations()[0];
+      let roundTrip = false;
+      if (walk) {
+        const elapsed = walk.currentTime;
+        const duration = walk.effect.getTiming().duration;
+        const position = time => {
+          walk.currentTime = time;
+          return track.getBoundingClientRect().left;
+        };
+        walk.pause();
+        const left = position(0);
+        const right = position(duration);
+        roundTrip = right - left > track.offsetWidth * 0.8 && Math.abs(position(duration * 2) - left) <= 1;
+        walk.currentTime = elapsed;
+        walk.play();
+      }
+      return {
+        robot: getComputedStyle(track).visibility,
+        pointer: getComputedStyle(track).pointerEvents,
+        walk: getComputedStyle(track).animationName,
+        breath: getComputedStyle(document.querySelector('${glowSelector}'), '::before').animationName,
+        roundTrip,
+        motion: matchMedia('(prefers-reduced-motion: no-preference)').matches
+      };
+    })()`);
+    assert.deepEqual([effects.robot, effects.pointer], ['visible', 'none']);
+    assert.deepEqual([effects.walk, effects.breath], effects.motion ? ['robot-walk', 'active-glow'] : ['none', 'none']);
+    assert.equal(effects.roundTrip, effects.motion);
+  };
+  await checkActivity(activeCard, activeCard + ' .card-edge');
+  if (process.env.TASKMASTER_SMOKE_ACTIVITY_SCREENSHOT) {
+    await execute('new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))');
+    await writeFile(process.env.TASKMASTER_SMOKE_ACTIVITY_SCREENSHOT, (await host.webContents.capturePage()).toPNG());
+  }
+  await execute(`document.querySelector('${activeCard} .open-card').click()`);
+  await until(() => execute(`Boolean(document.querySelector('#focused[data-activity="collection"]:not([hidden])'))`),
+    'collection active in the expanded browser');
+  await checkActivity('#focused', '#focused');
+  assert.ok(await execute('document.documentElement.scrollWidth <= innerWidth && document.documentElement.scrollHeight <= innerHeight'),
+    'full-window activity effects do not add scrollbars');
+  if (process.env.TASKMASTER_SMOKE_FOCUSED_SCREENSHOT) {
+    await execute('new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))');
+    await writeFile(process.env.TASKMASTER_SMOKE_FOCUSED_SCREENSHOT, (await host.webContents.capturePage()).toPNG());
+  }
   const gate = await dispatch('requestVerification', { id: first.id, reason: '需要人工验证', jobId: resumable.id });
   const resumed = dispatch('waitHandoff', { id: first.id, after: gate.after, timeoutMs: 3500 });
   await shellRequest('manual', { id: first.id });
@@ -612,6 +745,8 @@ async function smoke({ host, windows, dispatch, createWindow, shellRequest, demo
   const recovered = await until(async () => (await dispatch('jobs', { id: first.id }))
     .find(item => item.id === resumable.id && item.status === 'completed'), 'job runs again after handback');
   assert.deepEqual(JSON.parse(await readFile(recovered.resultFile, 'utf8')), { next: 24 });
+  await execute('document.querySelector("#minimize").click()');
+  await until(() => execute('!document.querySelector("#overview").hidden'), 'overview after ongoing-job checks');
   const readCrawl = async (project) => {
     const record = await dispatch('crawl', { id: first.id, project });
     const final = await until(async () => {
@@ -663,7 +798,7 @@ async function smoke({ host, windows, dispatch, createWindow, shellRequest, demo
   const realtimeOutcomes = await checkRealtimeOutcomes({ dispatch, windows, shellRequest });
   const firstPass = await checkFirstPass({ dispatch, windows, shellRequest });
   const library = await checkBrowserLibrary({ shellRequest, createWindow, windows, demoBase, host, execute });
-  const linkNavigation = await checkForegroundLinks({ shellRequest, createWindow, windows, execute, dispatch });
+  const linkNavigation = await checkForegroundLinks({ shellRequest, createWindow, windows, execute, dispatch, host });
   await execute('document.querySelector("#overviewLink").click()');
   const leftover = path.join(path.dirname(completed.resultFile), 'job.json.tmp');
   await writeFile(leftover, 'temporary fixture');

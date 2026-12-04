@@ -157,6 +157,11 @@ function createCard(profileId) {
   card.dataset.profileId = profileId;
   const edge = node('span', 'card-edge');
   edge.setAttribute('aria-hidden', 'true');
+  const robot = node('span', 'activity-robot');
+  robot.setAttribute('aria-hidden', 'true');
+  const track = node('span', 'robot-track');
+  track.append(node('span', 'robot-body'));
+  robot.append(track);
   const preview = node('div', 'preview');
   const placeholder = node('span');
   const frame = document.createElement('img');
@@ -207,7 +212,7 @@ function createCard(profileId) {
   settings.append(rename, settingsActions);
   controls.append(collection, lifecycle, restart);
   header.append(heading, jobStatus, settingsToggle);
-  card.append(preview, header, description, controls, settings, edge);
+  card.append(preview, header, description, controls, settings, edge, robot);
   byId('grid').append(card);
   const item = { card, preview, placeholder, frame, open, description, jobStatus, collection, lifecycle, settings, settingsToggle, name, defaultButton };
   cards.set(profileId, item);
@@ -342,6 +347,10 @@ function removeWindow(id) {
 function paintFocused(entry) {
   window.surfaceUI?.select(entry);
   const running = runningJob(entry.id);
+  const activity = entry.verification ? 'verification' :
+    running?.status === 'running' ? 'collection' : realtimeRunning(entry) ? 'realtime' : '';
+  if (activity) byId('focused').dataset.activity = activity;
+  else delete byId('focused').dataset.activity;
   if (document.activeElement !== byId('address')) {
     const url = entry.navigation?.url || entry.url;
     byId('address').value = url === 'about:blank' ? '' : url;
