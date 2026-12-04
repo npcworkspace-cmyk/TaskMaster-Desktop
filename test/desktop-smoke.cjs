@@ -591,6 +591,10 @@ async function checkForegroundLinks({ shellRequest, createWindow, windows, execu
           await protocol.sendCommand('Input.dispatchMouseEvent', { type: 'mouseReleased', ...point });
         } finally { protocol.detach(); }
       } else {
+        // Chromium's native input path requires a focused owning window.
+        // Closing extension settings can return focus to another application.
+        host.focus();
+        await until(() => host.isFocused(), 'desktop is focused before sending native mouse input');
         page.sendInputEvent({ type: 'mouseMove', ...center });
         for (const type of ['mouseDown', 'mouseUp']) page.sendInputEvent({ type, ...center, button: 'left', clickCount: 1 });
       }
