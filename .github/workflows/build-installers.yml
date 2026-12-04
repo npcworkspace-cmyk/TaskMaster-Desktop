@@ -65,8 +65,9 @@ jobs:
           trap 'hdiutil detach "$mountpoint" -quiet' EXIT
           bundle="$mountpoint/TaskMaster Desktop.app"
           binary="$bundle/Contents/MacOS/TaskMaster Desktop"
-          lipo -verify_arch "$(uname -m)" "$binary"
+          test "$(lipo -archs "$binary")" = "$(uname -m)"
           codesign --verify --deep --strict "$bundle"
+          cmp LICENSE "$bundle/Contents/Resources/LICENSE.taskmaster-desktop.txt"
           node test/packaged-startup.cjs "$binary" "$bundle/Contents/Resources/app.asar"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
