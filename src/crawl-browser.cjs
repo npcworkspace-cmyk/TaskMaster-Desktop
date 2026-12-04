@@ -2,11 +2,14 @@
 
 const { BrowserWindow, session } = require('electron');
 const { availableParallelism, freemem } = require('node:os');
+const { setTimeout: wait } = require('node:timers/promises');
 const { cleanUrl, withinScope, SECRET } = require('./crawl-url.cjs');
+const { MAX_VERIFICATION_WATCH_MS, observeVerification, startVerificationWatch } = require('./verification-watch.cjs');
 
 const MEMORY_RESERVE = 1024 * 1024 ** 2;
 const RENDERER_MEMORY = 320 * 1024 ** 2;
 const WINDOW_LIMIT = Math.min(12, Math.max(2, availableParallelism() * 2));
+const INPUT_VERIFICATION_TITLE = '需要人工验证';
 let poolSequence = 0;
 
 function readPage({ ready, textLimit, scope }) {
@@ -61,14 +64,46 @@ async function readBeforeLoad(tab, expression) {
   return result.value;
 }
 
+async function raceUntilAborted(signal, work) {
+  const { promise, reject } = Promise.withResolvers();
+  const onAbort = () => reject(signal.reason);
+  signal.addEventListener('abort', onAbort, { once: true });
+  try {
+    if (signal.aborted) onAbort();
+    return await Promise.race([promise, ...work]);
+  } finally { signal.removeEventListener('abort', onAbort); }
+}
+
+function browserCrawlError(code, message, extra = {}) {
+  return Object.assign(new Error(message), { code, ...extra });
+}
+
+async function waitForVisibleChallenge(probe, signal) {
+  while (!signal.aborted) {
+    await wait(250, undefined, { signal, ref: false });
+    const sample = await probe();
+    if (sample?.challenge) return { challenge: sample };
+  }
+}
+
+function belongsToMainFrame(request) {
+  try { return request.frame?.parent === null; }
+  catch { return false; }
+}
+
 class CrawlBrowserPool {
-  constructor(limit = WINDOW_LIMIT, availableMemory = () => Math.min(freemem(), process.availableMemory())) {
+  constructor(limit = WINDOW_LIMIT, availableMemory = () => Math.min(freemem(), process.availableMemory()),
+    { verificationWaitMs = MAX_VERIFICATION_WATCH_MS } = {}) {
     this.limit = limit;
     this.availableMemory = availableMemory;
     this.partitionPrefix = 'taskmaster-crawl-' + ++poolSequence + '-';
     this.slots = [];
     this.workers = [];
     this.waiters = new Map();
+    this.watchingJobs = new Map();
+    this.verificationTurns = new Map();
+    this.pendingConfirmations = new Map();
+    this.verificationWaitMs = verificationWaitMs;
     this.closed = false;
   }
 
@@ -90,7 +125,9 @@ class CrawlBrowserPool {
     isolated.webRequest.onBeforeRequest(requestFilter, (request, done) => {
       const owner = ownerOf(request.webContentsId);
       const active = owner?.busy ?? this.workers.some(worker => worker.slot === slot && worker.busy);
-      const block = !active || slot.closing || ['image', 'media', 'font'].includes(request.resourceType) ||
+      const skipMedia = owner?.strategy === 'fast' && request.resourceType === 'media' && belongsToMainFrame(request);
+      if (skipMedia) owner.mediaBlocked = true;
+      const block = !active || slot.closing || skipMedia ||
         (request.resourceType === 'mainFrame' && !owner?.scope(request.url));
       done({ cancel: block });
     });
@@ -204,6 +241,7 @@ class CrawlBrowserPool {
       let chosen;
       let fewest = Infinity;
       for (const [jobId, queue] of this.waiters) {
+        if (this.watchingJobs.has(jobId)) continue;
         const count = active.get(jobId) || 0;
         if (count >= fewest) continue;
         const ready = queue.find(waiter => {
@@ -240,6 +278,7 @@ class CrawlBrowserPool {
   release(worker) {
     worker.busy = false;
     worker.scope = () => false;
+    worker.strategy = undefined;
     worker.onResponse = undefined;
     worker.controller = undefined;
     if (!worker.slot.closing && this.workers.length > this.capacity()) this.destroy(worker);
@@ -250,6 +289,10 @@ class CrawlBrowserPool {
     const index = this.workers.indexOf(worker);
     if (index !== -1) this.workers.splice(index, 1);
     if (!worker.window.isDestroyed()) worker.window.destroy();
+  }
+
+  confirmVerification(jobId) {
+    return this.pendingConfirmations.get(jobId)?.() ?? Promise.resolve(false);
   }
 
   retireSlot(slot) {
@@ -277,18 +320,26 @@ class CrawlBrowserPool {
     }
   }
 
-  async page({ jobId, url, inScope, scope, signal, maxBytes, readySelector, requestTimeoutMs, availableAt, onResponse }) {
+  async page({ jobId, url, inScope, scope, signal, maxBytes, readySelector, requestTimeoutMs, availableAt, onResponse,
+    strategy = 'fast', onVerification }) {
     if (typeof inScope !== 'function' || !inScope(url) || !Array.isArray(scope) || !jobId) throw Error('Crawler browser scope is invalid.');
+    if (!['fast', 'cautious'].includes(strategy)) throw Error('Unknown browser crawl strategy.');
     const worker = await this.acquire(jobId, signal || new AbortController().signal, availableAt);
-    const deadline = AbortSignal.timeout(Math.max(500, Math.min(120000, requestTimeoutMs || 15000)));
-    signal = AbortSignal.any([deadline, worker.controller.signal, ...(signal ? [signal] : [])]);
+    const timeout = Math.max(500, Math.min(120_000, requestTimeoutMs || 15_000));
+    const lifetime = AbortSignal.any([worker.controller.signal, ...(signal ? [signal] : [])]);
+    let deadline = AbortSignal.timeout(timeout);
     worker.scope = inScope;
+    worker.strategy = strategy;
+    worker.mediaBlocked = false;
     worker.onResponse = onResponse;
-    const tab = worker.window.webContents;
+    const window = worker.window;
+    const tab = window.webContents;
     let status = 0;
     let generation = 0;
     let committedGeneration = -1;
     let reusable = false;
+    let verifying = false;
+    const verificationEntry = { view: { webContents: tab }, get navigationVersion() { return generation; } };
     const { promise: documentReady, resolve: ready } = Promise.withResolvers();
     const onStart = ({ isMainFrame, isSameDocument }) => {
       if (isMainFrame && !isSameDocument) generation += 1;
@@ -296,46 +347,187 @@ class CrawlBrowserPool {
     const onNavigation = (_event, _url, code) => {
       status = code;
       committedGeneration = generation;
-      if (code >= 300) ready();
     };
     const onDomReady = () => {
       if (generation === committedGeneration) ready();
     };
-    const { promise: interrupted, reject } = Promise.withResolvers();
-    const onAbort = () => reject(signal.reason);
-    signal.addEventListener('abort', onAbort, { once: true });
+    const onClose = () => {
+      if (verifying) worker.controller.abort(browserCrawlError('verification_required', '用户已关闭需要人工验证的窗口。'));
+    };
+    const phase = work => raceUntilAborted(AbortSignal.any([deadline, lifetime]), work);
+    const probe = (origin, watch) => observeVerification(verificationEntry, origin, watch).catch(() => undefined);
+
+    const handoff = async (visited, challenge) => {
+      worker.strategy = 'cautious';
+      this.watchingJobs.set(jobId, (this.watchingJobs.get(jobId) || 0) + 1);
+      const predecessor = this.verificationTurns.get(jobId) || Promise.resolve();
+      const turn = Promise.withResolvers();
+      const tail = predecessor.then(() => turn.promise);
+      this.verificationTurns.set(jobId, tail);
+      void tail.then(() => {
+        if (this.verificationTurns.get(jobId) === tail) this.verificationTurns.delete(jobId);
+      });
+      const origin = new URL(visited).origin;
+      const watch = readySelector ? { challengeSelector: ':not(*)', readySelector } : undefined;
+      const openTitle = window.getTitle();
+      const onTitle = event => event.preventDefault();
+      const notify = state => {
+        try { Promise.resolve(onVerification?.({ url: visited, state })).catch(() => {}); }
+        catch { /* Monitoring must not stall the live verification window. */ }
+      };
+      const settled = Promise.withResolvers();
+      let initial = challenge;
+      let observer;
+      let expired = false;
+      let confirming = false;
+      const currentSample = async () => {
+        if (tab.isDestroyed() || !inScope(tab.getURL())) return undefined;
+        const sample = await probe(origin, watch);
+        return sample && { ...sample, ready: sample.ready && status >= 200 && status < 300 };
+      };
+      const confirm = async () => {
+        if (!expired || confirming || lifetime.aborted) return false;
+        confirming = true;
+        try {
+          const inspection = AbortSignal.any([lifetime, AbortSignal.timeout(1000)]);
+          const sample = await raceUntilAborted(inspection, [currentSample()]).catch(() => undefined);
+          if (!sample?.ready || sample.challenge) return false;
+          settled.resolve();
+          return true;
+        } finally { confirming = false; }
+      };
+      try {
+        await raceUntilAborted(lifetime, [predecessor]);
+        verifying = true;
+        window.on('page-title-updated', onTitle);
+        window.setTitle(INPUT_VERIFICATION_TITLE);
+        window.show();
+        if (!window.isVisible() && process.platform === 'win32') {
+          // A hidden Windows launch can apply the startup show flag to the first call.
+          await raceUntilAborted(lifetime, [wait(0, undefined, { ref: false })]);
+          window.show();
+        }
+        notify('watching');
+        observer = startVerificationWatch({
+          probe: async () => {
+            if (initial) {
+              const sample = initial;
+              initial = undefined;
+              return sample;
+            }
+            return currentSample();
+          },
+          maxWaitMs: this.verificationWaitMs,
+          onReady: () => settled.resolve(),
+          onExpired: () => {
+            expired = true;
+            this.pendingConfirmations.set(jobId, confirm);
+            notify('expired');
+          },
+        });
+        await raceUntilAborted(lifetime, [settled.promise]);
+        notify('cleared');
+      } catch (error) {
+        if (verifying && !expired) notify('expired');
+        if (error.code === 'verification_required') {
+          this.cancelWaiters(jobId, error);
+          for (const other of this.workers) {
+            if (other !== worker && other.slot.jobId === jobId) other.controller?.abort(error);
+          }
+        }
+        throw error;
+      } finally {
+        observer?.stop();
+        if (this.pendingConfirmations.get(jobId) === confirm) this.pendingConfirmations.delete(jobId);
+        verifying = false;
+        if (!window.isDestroyed()) {
+          window.off('page-title-updated', onTitle);
+          window.setTitle(openTitle);
+          window.hide();
+        }
+        const others = this.watchingJobs.get(jobId) - 1;
+        if (others > 0) this.watchingJobs.set(jobId, others);
+        else this.watchingJobs.delete(jobId);
+        turn.resolve();
+        this.drain();
+      }
+    };
     try {
-      signal.throwIfAborted();
+      lifetime.throwIfAborted();
       tab.on('did-start-navigation', onStart);
       tab.on('did-navigate', onNavigation);
       tab.on('dom-ready', onDomReady);
+      window.on('close', onClose);
       const loaded = tab.loadURL(url);
-      await Promise.race(readySelector ? [loaded, documentReady, interrupted] : [loaded, interrupted]);
-      const visited = tab.getURL();
-      if (!inScope(visited)) throw Error('Crawler browser navigation left the requested scope.');
-      const committed = committedGeneration;
-      const checkDocument = () => {
-        signal.throwIfAborted();
-        if (tab.getURL() !== visited || generation !== committed || committedGeneration !== committed) {
-          throw Error('Crawler browser page navigated during extraction.');
-        }
-      };
-      checkDocument();
-      let result;
-      if (!status || (status >= 200 && status < 300)) {
-        const expression = pageExpression({ ready: readySelector || '', scope, textLimit: Math.max(1, Math.floor(maxBytes / 4)) });
-        result = await Promise.race([readySelector ? readBeforeLoad(tab, expression) :
-          tab.executeJavaScriptInIsolatedWorld(1001, [{ code: expression }]), interrupted]);
+      await phase([loaded, documentReady]);
+      if (status === 403 || status === 429) await phase([loaded]);
+      let resumed = false;
+      for (;;) {
+        const visited = tab.getURL();
+        if (!inScope(visited)) throw Error('Crawler browser navigation left the requested scope.');
+        const committed = committedGeneration;
+        const checkDocument = () => {
+          lifetime.throwIfAborted();
+          if (tab.getURL() !== visited || generation !== committed || committedGeneration !== committed) {
+            throw Error('Crawler browser page navigated during extraction.');
+          }
+        };
         checkDocument();
+        const origin = new URL(visited).origin;
+        let challenge = await phase([probe(origin)]);
+        if (!challenge && (status === 403 || status === 429)) {
+          // Some failed HTTP navigations still report a loading main frame for a turn after loadURL resolves.
+          for (let attempt = 0; attempt < 4 && !challenge; attempt++) {
+            await phase([wait(40, undefined, { ref: false })]);
+            checkDocument();
+            challenge = await phase([probe(origin)]);
+          }
+        }
+        if (!challenge?.challenge) {
+          const reader = async () => {
+            if (!status || (status >= 200 && status < 300)) {
+              if (!readySelector && !resumed) await loaded;
+              const expression = pageExpression({ ready: readySelector || '', scope, textLimit: Math.max(1, Math.floor(maxBytes / 4)) });
+              const data = await (readySelector ? readBeforeLoad(tab, expression) :
+                tab.executeJavaScriptInIsolatedWorld(1001, [{ code: expression }]));
+              return { data };
+            }
+            return {};
+          };
+          const stopScan = new AbortController();
+          try {
+            const result = await phase([reader(), waitForVisibleChallenge(() => probe(origin), stopScan.signal)]);
+            checkDocument();
+            if (!result.challenge) {
+              if (tab.isLoading()) {
+                tab.stop();
+                await phase([loaded.catch(() => {})]);
+              }
+              reusable = true;
+              return { url: visited, status: status || 200, ...result.data };
+            }
+            challenge = result.challenge;
+          } catch (error) {
+            if (!deadline.aborted || lifetime.aborted) throw error;
+            checkDocument();
+            const inspection = AbortSignal.any([lifetime, AbortSignal.timeout(400)]);
+            challenge = await raceUntilAborted(inspection, [probe(origin)]).catch(() => undefined);
+            if (!challenge?.challenge) {
+              if (challenge && readySelector && status >= 200 && status < 300) {
+                const missing = await raceUntilAborted(inspection, [tab.executeJavaScriptInIsolatedWorld(1001,
+                  [{ code: `!document.querySelector(${JSON.stringify(readySelector)})` }])]).catch(() => false);
+                if (missing) throw browserCrawlError('readiness_timeout', '网页在时限内未出现指定的数据就绪元素。', { mediaBlocked: worker.mediaBlocked });
+              }
+              throw error;
+            }
+          } finally { stopScan.abort(); }
+        }
+        await handoff(visited, challenge);
+        resumed = true;
+        deadline = AbortSignal.timeout(timeout);
       }
-      if (tab.isLoading()) {
-        tab.stop();
-        await Promise.race([loaded.catch(() => {}), interrupted]);
-      }
-      reusable = true;
-      return { url: visited, status: status || 200, ...result };
     } finally {
-      signal.removeEventListener('abort', onAbort);
+      window.off('close', onClose);
       if (!tab.isDestroyed()) {
         tab.off('did-start-navigation', onStart);
         tab.off('did-navigate', onNavigation);

@@ -29,6 +29,9 @@ const onPageFeed = '2. JSON the current site already requests: browser_feed star
 const crawl = [
   '3. Multiple public pages: browser_crawl. Start with http. Use browser render when JavaScript is needed.',
   '   Both crawl renderers use a separate session without the selected Profile’s login.',
+  '   Give the crawl a recognizable purpose. When the user asks to continue a previous task, find its checkpoint in browser_jobs and call browser_resume_job with jobId. Previously approved work keeps its original Profile and does not ask the user to toggle the mode again.',
+  '   Default strategy auto starts fast and permits a single compatibility retry for a Chromium readiness failure associated with filtered media. Use fast only when requested or cautious for ordinary resource loading and lower concurrency.',
+  '   An interactive verification in the Chromium crawler is shown to the user in its original window. Wait for the user; no collection input is sent there.',
   '   Follow the job with browser_wait_job and read its results with browser_crawl_rows.',
 ];
 const scripted = [

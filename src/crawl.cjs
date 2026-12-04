@@ -60,6 +60,9 @@ function normalizeProject(project, browserAvailable) {
   const render = project.render ?? 'http';
   if (render !== 'http' && render !== 'browser') throw new Error('请选择 http 或 browser 采集。');
   if (render === 'browser' && !browserAvailable) throw new Error('此环境未配置无登录态的 Chromium 采集。');
+  const strategy = project.strategy ?? 'auto';
+  if (!['auto', 'fast', 'cautious'].includes(strategy)) throw Error('采集策略必须为 auto、fast 或 cautious。');
+  const purpose = typeof project.purpose === 'string' ? project.purpose.trim().slice(0, 160) : '';
   const readySelector = project.readySelector;
   if (readySelector !== undefined && (render !== 'browser' || typeof readySelector !== 'string'
       || !readySelector.trim() || readySelector.length > 300)) {
@@ -68,7 +71,7 @@ function normalizeProject(project, browserAvailable) {
   const concurrency = integer(project.concurrency, 8, 1, 16, '并发数');
   const perOrigin = integer(project.perOrigin, 4, 1, MAX_ORIGIN_REQUESTS, '每站并发数');
   return {
-    seeds, scope, followLinks: project.followLinks === true, render, readySelector,
+    seeds, scope, followLinks: project.followLinks === true, render, strategy, readySelector, purpose,
     maxPages: integer(project.maxPages, 250, 1, 5000, '最大页面数'),
     concurrency, perOrigin,
     maxBytes: integer(project.maxBytes, 1024 * 1024, 1024, 8 * 1024 * 1024, '单页字节上限'),
@@ -255,10 +258,14 @@ async function* readLines(filename, byteStart = 0) {
 }
 
 function crawlSummary(record) {
-  const { id, windowId, kind, purpose, status, createdAt, updatedAt, resultFile, hasCheckpoint, error, progress, project } = record;
+  const { id, windowId, profileId, kind, purpose, status, createdAt, updatedAt, resultFile, hasCheckpoint, error, progress,
+    project, verification } = record;
   return { id, windowId, kind, purpose, status, createdAt, updatedAt, resultFile, hasCheckpoint, error,
+    ...(profileId && { profileId }),
     progress: { ...progress },
-    project: { render: project.render, seedCount: project.seeds.length, maxPages: project.maxPages, concurrency: project.concurrency } };
+    ...(verification && { verification }),
+    project: { render: project.render, strategy: project.strategy || 'auto', seedCount: project.seeds.length,
+      maxPages: project.maxPages, concurrency: project.concurrency } };
 }
 
 function journalWriter(handle, startBytes, maximumBytes) {
@@ -376,16 +383,18 @@ class CrawlManager {
 
   owns(id) { return this.pending.has(id) || [...this.runs.values()].some((run) => run.record.windowId === id); }
 
-  assertGate(id) {
+  assertGate(id, priorApproval) {
     if (this.closing) throw new Error('TaskMaster Desktop 正在关闭。');
-    if (typeof id !== 'string' || !id || this.getWindow(id)?.collectionEnabled !== true) {
+    const window = typeof id === 'string' && id ? this.getWindow(id) : undefined;
+    if (!window || (window.collectionEnabled !== true && priorApproval !== true)) {
       throw new Error('请先在当前浏览器窗口点击「打开采集模式」。');
     }
     if (this.owns(id)) throw new Error('当前窗口已有采集任务。');
+    return window;
   }
 
   async submit({ id, project } = {}) {
-    this.assertGate(id);
+    const { profileId } = this.assertGate(id);
     const normalized = normalizeProject(project, typeof this.browserPage === 'function');
     const waiting = Promise.withResolvers();
     this.pending.set(id, waiting.promise);
@@ -393,7 +402,8 @@ class CrawlManager {
       const jobId = randomUUID();
       const time = new Date().toISOString();
       const record = {
-        id: jobId, windowId: id, kind: 'crawl', purpose: '网页采集',
+        id: jobId, windowId: id, kind: 'crawl', purpose: normalized.purpose || '网页采集',
+        ...(profileId && { profileId }),
         status: 'running', project: normalized, createdAt: time, updatedAt: time,
         resultFile: this.outputFile(jobId), hasCheckpoint: true, error: null,
         progress: { done: 0, total: normalized.maxPages, succeeded: 0, failed: 0, rowsPerSecond: 0 },
@@ -408,8 +418,8 @@ class CrawlManager {
     }
   }
 
-  async resume({ id, jobId } = {}) {
-    this.assertGate(id);
+  async resume({ id, jobId } = {}, { priorApproval } = {}) {
+    this.assertGate(id, priorApproval);
     const record = this.records.get(jobId);
     if (!record || record.windowId !== id || !['interrupted', 'stopped', 'failed'].includes(record.status)) {
       throw new Error('找不到此窗口可继续的采集任务。');
@@ -417,7 +427,7 @@ class CrawlManager {
     const waiting = Promise.withResolvers();
     this.pending.set(id, waiting.promise);
     try {
-      await this.accept(record);
+      await this.accept(record, { priorApproval });
       return structuredClone(record);
     } finally {
       this.pending.delete(id);
@@ -425,20 +435,28 @@ class CrawlManager {
     }
   }
 
-  async accept(record) {
-    if (this.closing || this.getWindow(record.windowId)?.collectionEnabled !== true) {
+  async accept(record, { priorApproval } = {}) {
+    const window = this.getWindow(record.windowId);
+    if (this.closing || !window || (window.collectionEnabled !== true && priorApproval !== true)) {
       throw new Error('请确认当前窗口仍已打开采集模式。');
+    }
+    if (record.profileId && record.profileId !== window.profileId) throw new Error('当前窗口的 Profile 已切换，请返回原 Profile。');
+    if (priorApproval === true && (this.records.get(record.id) !== record || record.hasCheckpoint !== true ||
+        !['interrupted', 'stopped', 'failed'].includes(record.status))) {
+      throw new Error('此采集任务没有已保存的断点。');
     }
     if (record.project.render === 'browser' && typeof this.browserPage !== 'function') {
       throw new Error('此环境未配置 Chromium 采集。');
     }
+    if (!record.profileId && window.profileId) record.profileId = window.profileId;
     record.status = 'running';
     record.error = null;
+    delete record.verification;
     record.updatedAt = new Date().toISOString();
     await replaceJson(this.recordFile(record.id), record);
     this.records.set(record.id, record);
     const controller = new AbortController();
-    const run = { record, controller, start: Date.now(), lastEmit: 0 };
+    const run = { record, controller, start: Date.now(), lastEmit: 0, verifications: new Map() };
     this.runs.set(record.id, run);
     run.result = this.work(run);
     void run.result.catch(() => {});
@@ -606,28 +624,59 @@ class CrawlManager {
     state.expiryTimer.unref();
   }
 
-  async fetchPage(url, project, signal, jobId) {
+  async fetchPage(url, run) {
+    const { record, controller, cautiousOrigins } = run;
+    const { project } = record;
+    const signal = controller.signal;
+    const origin = new URL(url).origin;
+    let strategy = project.strategy === 'cautious' || cautiousOrigins.has(origin) ? 'cautious' : 'fast';
+    let fallbackReason;
+    let attempts = 0;
+    let retries = 0;
     const timing = Date.now();
-    for (let attempt = 0; ; attempt += 1) {
+    const onVerification = ({ url: challengeUrl, state }) => {
+      if (signal.aborted) return;
+      if (state === 'cleared') run.verifications.delete(url);
+      else run.verifications.set(url, { state, url: cleanUrl(challengeUrl) || url });
+      const pending = [...run.verifications.values()];
+      if (pending.length) record.verification = pending.find(item => item.state === 'expired') || pending[0];
+      else delete record.verification;
+      record.updatedAt = new Date().toISOString();
+      this.emit(record);
+    };
+    for (;;) {
       signal.throwIfAborted();
+      attempts += 1;
       try {
         const response = project.render === 'browser'
-          ? await this.captureBrowser(url, project, signal, jobId)
+          ? await this.captureBrowser(url, project, signal, record.id, { strategy, onVerification })
           : await this.captureHttp(url, project, signal);
-        if (!RETRYABLE.has(response.status) || attempt >= project.retries) {
+        if (!RETRYABLE.has(response.status) || retries >= project.retries) {
           const { retryDelay, ...result } = response;
-          return { ...result, requestedUrl: url, attempts: attempt + 1, elapsedMs: Date.now() - timing };
+          return { ...result, requestedUrl: url, attempts, elapsedMs: Date.now() - timing, strategy,
+            ...(fallbackReason && { fallbackReason }) };
         }
-        await sleep(response.retryDelay ?? 250 * 2 ** attempt, signal);
+        await sleep(response.retryDelay ?? 250 * 2 ** retries, signal);
       } catch (error) {
         signal.throwIfAborted();
         if (error instanceof Halt) throw error;
-        if (attempt >= project.retries) return {
+        if (error.code === 'verification_required') {
+          throw new Halt('interrupted', '网页需要人工验证，已保留采集断点。');
+        }
+        if (error.code === 'readiness_timeout' && strategy === 'fast' && error.mediaBlocked &&
+            (project.strategy ?? 'auto') === 'auto') {
+          fallbackReason = 'media_filtered_readiness_timeout';
+          cautiousOrigins.add(origin);
+          strategy = 'cautious';
+          continue;
+        }
+        if (retries >= project.retries) return {
           requestedUrl: url, url, status: null, links: [], error: String(error.message).slice(0, 240),
-          attempts: attempt + 1, elapsedMs: Date.now() - timing,
+          attempts, elapsedMs: Date.now() - timing, strategy, ...(fallbackReason && { fallbackReason }),
         };
-        await sleep(250 * 2 ** attempt, signal);
+        await sleep(250 * 2 ** retries, signal);
       }
+      retries += 1;
     }
   }
 
@@ -665,7 +714,7 @@ class CrawlManager {
     }
   }
 
-  async captureBrowser(url, project, signal, jobId) {
+  async captureBrowser(url, project, signal, jobId, { strategy, onVerification }) {
     return this.withOrigin(url, signal, async (origin) => {
       const inScope = (candidate) => {
         const normalized = cleanUrl(candidate);
@@ -674,7 +723,7 @@ class CrawlManager {
       let retryDelay = null;
       const response = await this.browserPage({
         url, signal, availableAt: () => origin.cooldown, maxBytes: project.maxBytes, inScope, scope: project.scope, jobId,
-        requestTimeoutMs: project.requestTimeoutMs, readySelector: project.readySelector,
+        requestTimeoutMs: project.requestTimeoutMs, readySelector: project.readySelector, strategy, onVerification,
         onResponse: ({ status, retryAfter: header }) => {
           if (!RETRYABLE.has(status) && !REDIRECT.has(status)) return;
           const wait = originBackoff(status, header);
@@ -700,6 +749,9 @@ class CrawlManager {
   async work(run) {
     const { record, controller } = run;
     const { project } = record;
+    const cautiousOrigins = run.cautiousOrigins = new Set();
+    const cautious = project.strategy === 'cautious';
+    const concurrency = cautious ? Math.min(2, project.concurrency) : project.concurrency;
     const signal = controller.signal;
     const timeout = setTimeout(() => controller.abort(new Halt('interrupted', '已达到本次采集时限。')), project.deadlineMs);
     timeout.unref();
@@ -745,6 +797,9 @@ class CrawlManager {
         const { row } = item;
         if (finished.has(row.requestedUrl)) continue;
         finished.add(row.requestedUrl);
+        if (row.fallbackReason === 'media_filtered_readiness_timeout') {
+          cautiousOrigins.add(new URL(row.requestedUrl).origin);
+        }
         if (row.error) failed += 1;
         else succeeded += 1;
         if (project.followLinks) enqueue(row.links || []);
@@ -758,12 +813,13 @@ class CrawlManager {
       update();
 
       while (!signal.aborted) {
-        while (active.size < project.concurrency && finished.size + active.size < project.maxPages) {
-          const index = frontier.findIndex(({ origin }) => (activeOrigins.get(origin) || 0) < project.perOrigin);
+        while (!record.verification && active.size < concurrency && finished.size + active.size < project.maxPages) {
+          const index = frontier.findIndex(({ origin }) => (activeOrigins.get(origin) || 0) <
+            (cautious || cautiousOrigins.has(origin) ? 1 : project.perOrigin));
           if (index < 0) break;
           const [{ url, origin }] = frontier.splice(index, 1);
           activeOrigins.set(origin, (activeOrigins.get(origin) || 0) + 1);
-          const task = this.fetchPage(url, project, signal, record.id).then(async (row) => {
+          const task = this.fetchPage(url, run).then(async (row) => {
             if (signal.aborted) return;
             await append(row);
             finished.add(url);

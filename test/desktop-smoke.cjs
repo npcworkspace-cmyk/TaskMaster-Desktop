@@ -26,6 +26,27 @@ async function until(callback, label, timeout = 7500) {
   }
   throw Error('Timed out · ' + label);
 }
+
+async function runReleaseChecks(windows, checks) {
+  const results = {};
+  for (const [name, check] of Object.entries(checks)) {
+    const baseline = new Set(windows.keys());
+    try { results[name] = await check(); }
+    catch (error) {
+      throw Error(`${name}: ${error.message}`, { cause: error });
+    }
+    // Each release check owns its scratch tabs. Reclaim them after the assertions,
+    // including tabs deliberately left open by a lifecycle or beforeunload check.
+    const added = [...windows.values()].filter(entry => !baseline.has(entry.id));
+    for (const entry of added) {
+      const page = entry.view.webContents;
+      if (page && !page.isDestroyed()) page.close({ waitForBeforeUnload: false });
+    }
+    await until(() => added.every(entry => !windows.has(entry.id)), `${name} released its fixture tabs`);
+  }
+  return results;
+}
+
 function showsParkedPreviewMarker(thumbnail) {
   if (!thumbnail) return false;
   const image = nativeImage.createFromDataURL(thumbnail);
@@ -1557,33 +1578,32 @@ async function smoke({ host, windows, dispatch, createWindow, shellRequest, demo
     return;
   }
   if (process.env.TASKMASTER_SMOKE_RELEASE_CHECKS === '1') {
-    // Measure concurrent opening before the other fixtures create profiles and consume tab capacity.
-    const concurrency = await checkConcurrency({ gateway, windows });
-    const extensionDebugger = await checkExtensionDebugger({ shellRequest, createWindow, windows, demoBase });
-    const nativeDialogs = await checkNativeDialogs({ gateway, windows, shellRequest, createWindow });
-    const visibleOffscreenClose = await checkVisibleOffscreenClose({ gateway, windows, shellRequest, demoBase });
-    const operationLog = await checkOperationLogs({ execute, gateway, windows, shellRequest });
-    const diagnostics = await checkFailureDiagnostics({ gateway, shellRequest, windows });
-    const closeOutcomes = await checkCloseOutcomes({ gateway, windows, shellRequest, demoBase });
-    const { drafts } = await checkFirstPass({ dispatch, windows });
-    const gestures = await checkGestures({ gateway, windows });
-    const focusInput = await checkFocusInput({ gateway, windows });
-    const actionPopups = await checkActionPopups({ gateway, createWindow, windows, shellRequest });
-    const onePassword = await checkOnePasswordHandoff({ host, windows, createWindow, shellRequest, execute, gateway });
-    const verificationObservation = await checkVerificationObservation({ gateway, windows, shellRequest });
-    const library = await checkBrowserLibrary({ shellRequest, createWindow, windows, demoBase, host, execute });
-    const settingsNavigation = await checkSettingsNavigation({ host, windows, createWindow, shellRequest, execute, demoBase });
-    const formBatch = await checkFormBatch({ gateway, windows });
-    const sharedBrowserData = await checkSharedBrowserData({ shellRequest, createWindow, windows, demoBase, gateway });
     const { checkBrowserChrome } = require('./browser-chrome-smoke.cjs');
-    const browserChrome = await checkBrowserChrome({ host, windows, createWindow, shellRequest, execute, until });
     const { checkBrowserImport } = require('./browser-import-smoke.cjs');
-    const browserImport = await checkBrowserImport({ host, windows, shellRequest });
     const { checkProfileProxy } = require('./profile-proxy-smoke.cjs');
-    const profileProxy = await checkProfileProxy({ windows, createWindow, shellRequest, execute, until });
-    console.log(JSON.stringify({ extensionDebugger, nativeDialogs, visibleOffscreenClose, operationLog, diagnostics, closeOutcomes,
-      drafts, gestures, focusInput, actionPopups, onePassword, verificationObservation, library, settingsNavigation, concurrency,
-      formBatch, sharedBrowserData, browserChrome, browserImport, profileProxy }));
+    const results = await runReleaseChecks(windows, {
+      concurrency: () => checkConcurrency({ gateway, windows }),
+      extensionDebugger: () => checkExtensionDebugger({ shellRequest, createWindow, windows, demoBase }),
+      nativeDialogs: () => checkNativeDialogs({ gateway, windows, shellRequest, createWindow }),
+      visibleOffscreenClose: () => checkVisibleOffscreenClose({ gateway, windows, shellRequest, demoBase }),
+      operationLog: () => checkOperationLogs({ execute, gateway, windows, shellRequest }),
+      diagnostics: () => checkFailureDiagnostics({ gateway, shellRequest, windows }),
+      closeOutcomes: () => checkCloseOutcomes({ gateway, windows, shellRequest, demoBase }),
+      drafts: async () => (await checkFirstPass({ dispatch, windows })).drafts,
+      gestures: () => checkGestures({ gateway, windows }),
+      focusInput: () => checkFocusInput({ gateway, windows }),
+      actionPopups: () => checkActionPopups({ gateway, createWindow, windows, shellRequest }),
+      onePassword: () => checkOnePasswordHandoff({ host, windows, createWindow, shellRequest, execute, gateway }),
+      verificationObservation: () => checkVerificationObservation({ gateway, windows, shellRequest }),
+      library: () => checkBrowserLibrary({ shellRequest, createWindow, windows, demoBase, host, execute }),
+      settingsNavigation: () => checkSettingsNavigation({ host, windows, createWindow, shellRequest, execute, demoBase }),
+      formBatch: () => checkFormBatch({ gateway, windows }),
+      sharedBrowserData: () => checkSharedBrowserData({ shellRequest, createWindow, windows, demoBase, gateway }),
+      browserChrome: () => checkBrowserChrome({ host, windows, createWindow, shellRequest, execute, until }),
+      browserImport: () => checkBrowserImport({ host, windows, shellRequest }),
+      profileProxy: () => checkProfileProxy({ windows, createWindow, shellRequest, execute, until }),
+    });
+    console.log(JSON.stringify(results));
     return;
   }
   if (process.env.TASKMASTER_SMOKE_LOGS_ONLY === '1') {

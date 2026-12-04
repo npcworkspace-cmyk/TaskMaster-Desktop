@@ -64,13 +64,21 @@
       "target": "dmg",
       "category": "public.app-category.productivity",
       "artifactName": "TaskMaster-Desktop-${version}-mac-${arch}.${ext}",
+      "protocols": [
+        {
+          "name": "site.npctech.taskmaster.desktop",
+          "schemes": ["http", "https"],
+          "role": "Viewer"
+        }
+      ],
       "identity": "-",
       "entitlements": "build/entitlements.mac.plist",
       "entitlementsInherit": "build/entitlements.mac.plist"
     },
     "nsis": {
       "oneClick": true,
-      "perMachine": false
+      "perMachine": false,
+      "include": "build/default-browser.nsh"
     }
   },
   "dependencies": {

@@ -57,6 +57,7 @@ const imagePoint = { type: 'object', additionalProperties: false, required: ['x'
 const fields = { type: 'object', additionalProperties: { type: 'object', required: ['type'], additionalProperties: false,
   properties: { selector: string, type: { enum: ['text', 'number', 'link', 'attribute', 'boolean'] }, attribute: string } } };
 const crawlProject = { type: 'object', additionalProperties: false, required: ['seeds'], properties: {
+  purpose: { type: 'string', maxLength: 160, description: 'Short task name the user will recognize when asking to resume.' },
   seeds: { type: 'array', minItems: 1, maxItems: 256, items: string }, followLinks: boolean,
   scope: { type: 'array', minItems: 1, maxItems: 32, items: string,
     description: 'Absolute HTTP(S) origin/path prefixes, e.g. https://example.org/reports/. Exact origin and path-segment boundary. Defaults to seed origins.' },
@@ -64,6 +65,7 @@ const crawlProject = { type: 'object', additionalProperties: false, required: ['
   concurrency: integer(1, 16), perOrigin: integer(1, 8), maxBytes: integer(1024, 8388608), retries: integer(0, 4),
   deadlineMs: integer(1000, 43200000), requestTimeoutMs: integer(500, 120000),
   render: { enum: ['http', 'browser'], description: 'http is the fast default for public HTML, JSON and text. browser runs JavaScript in an isolated Chromium session. Neither shares Profile cookies or login.' },
+  strategy: { enum: ['auto', 'fast', 'cautious'], description: 'Default auto starts fast. In Chromium only, if a successful page misses readySelector after optional media was blocked, retry once with ordinary loading and limit subsequent work on that origin to one page at a time. fast pins the light policy. cautious allows all resources and at most one page per origin and two overall. Verification always needs the user.' },
   readySelector: { type: 'string', maxLength: 300, description: 'Wait for this CSS selector in browser mode' },
   maxOutputBytes: integer(1024, 536870912),
 } };
@@ -251,19 +253,19 @@ const tools = [
   tool('browser_wait_handoff', 'waitHandoff', 'Wait for automatic or manual handback. Retry short wait timeouts with the cursor. On expired:true stop polling and wait for explicit user confirmation in chat. When ready observe again. resumedJobId means the job already resumed.', {
     id, after: integer(0, Number.MAX_SAFE_INTEGER), timeoutMs: integer(50, 30000),
   }, ['id'], true),
-  tool('browser_resume_verification', 'resumeVerification', 'Hand back the same paused tab only after the user explicitly tells you in this conversation that they completed human verification. After the observation expires, this action resumes without a Desktop click. Returns the handback receipt.', {
-    id, userConfirmed: { type: 'boolean', const: true },
+  tool('browser_resume_verification', 'resumeVerification', 'Hand back the same paused tab only after the user explicitly tells you here that they completed human verification. For an expired Chromium crawl verification, supply its jobId with the owning window id. This resumes the same session without a Desktop click.', {
+    id, jobId: string, userConfirmed: { type: 'boolean', const: true },
   }, ['id', 'userConfirmed']),
   tool('browser_crawl', 'crawl', 'Start a bounded public-page crawl in a Profile in 批量采集. Default HTTP extracts page text and links or returns the JSON/text body. Use browser render for JavaScript. Neither renderer inherits Profile login. Use extract/feed on a signed-in tab.', {
     id, project: crawlProject,
   }, ['id', 'project']),
-  tool('browser_crawl_rows', 'crawlRows', 'Read a bounded NDJSON page. Rows report requestedUrl, url, status, attempts, elapsedMs and title/text/links for HTML, data for JSON, text for plain text, or error. Set includeLinks:false or maxTextChars to reduce the reply. Saved results are unchanged. Continue with next as after. done becomes true when the job ends and all rows are read.', {
+  tool('browser_crawl_rows', 'crawlRows', 'Read a bounded NDJSON page. Rows report requestedUrl, url, status, attempts, elapsedMs, strategy, fallbackReason when the policy changed, and title/text/links for HTML, data for JSON, text for plain text, or error. Set includeLinks:false or maxTextChars to reduce the reply. Saved results are unchanged. Continue with next as after. done becomes true when the job ends and all rows are read.', {
     id, jobId: string, after: integer(0, 5000), limit: integer(1, 100),
     includeLinks: { type: 'boolean', description: 'Defaults to true. Set false to omit each row’s links.' },
     maxTextChars: { ...integer(0, 65536), description: 'Maximum text length per row. 0 returns empty text when the row has text. Truncated text is marked with truncated:true.' },
   }, ['id', 'jobId'], true),
   tool('browser_jobs', 'jobs', 'List jobs or look up one job. Includes status, timestamps, progress, hasCheckpoint, error and resultFile when ready. Use browser_wait_job to wait and browser_job_result for MJS JSON output.', { id, jobId: string }, [], true),
-  tool('browser_wait_job', 'waitJob', 'Wait up to 30 seconds for this job to settle. Returns ready and job status. If ready is false, the job is still running; repeat with the same jobId if needed.', {
+  tool('browser_wait_job', 'waitJob', 'Wait up to 30 seconds for this job to settle. Inspect job.verification on a Chromium crawl. If its state is expired, stop polling and wait for the user to confirm in chat, then call browser_resume_verification with the owning window and jobId. Otherwise repeat when ready is false.', {
     jobId: string, timeoutMs: integer(50, 30000),
   }, ['jobId'], true),
   tool('browser_job_result', 'jobResult', 'Read a completed MJS job’s managed JSON result in bounded text chunks. Continue with next as offset until done. For crawl jobs use browser_crawl_rows.', {
@@ -272,9 +274,9 @@ const tools = [
   tool('browser_submit_job', 'submitJob', 'Run custom offline steps after user enables 批量采集. Read taskmaster://docs/job-contract first. Named run({observe,act,extract,wait,feed,checkpoint,progress,recovered}) export, no imports.', {
     id, filename: { ...string, description: 'Absolute path to a local UTF-8 .mjs file of at most 256 KiB.' }, project, diagnostics,
   }, ['id', 'filename', 'project']),
-  tool('browser_resume_job', 'resumeJob', 'Resume from a checkpoint after the user switches the Profile to collection mode.', {
+  tool('browser_resume_job', 'resumeJob', 'Resume a previously approved task from its checkpoint in the original Profile, including after app restart. Pass its jobId from browser_jobs. A new mode switch is unnecessary. If supplied, id must be the original owning window.', {
     id, jobId: string,
-  }, ['id', 'jobId']),
+  }, ['jobId']),
   tool('browser_script_versions', 'scriptVersions', 'List retained reusable MJS versions for this window Profile.', { id }, ['id'], true),
   tool('browser_rerun_script', 'rerunScript', 'Start one historical script version as a fresh job in the same Profile in collection mode.', {
     id, jobId: string,

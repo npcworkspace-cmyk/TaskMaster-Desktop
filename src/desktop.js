@@ -87,6 +87,15 @@ function announce(message, error = false) {
 function showError(error) { announce(errorText(error), true); }
 function invoke(action, args) { return api.request(action, args).catch(showError); }
 
+async function paintDefaultBrowser() {
+  const state = await api.request('defaultBrowserStatus').catch(() => undefined);
+  if (!state) return;
+  const button = byId('setDefaultBrowser');
+  button.hidden = !state.supported;
+  button.disabled = state.isDefault;
+  button.textContent = state.isDefault ? '已是默认浏览器' : '设为默认浏览器';
+}
+
 function node(tag, className, text = '') {
   const element = document.createElement(tag);
   if (className) element.className = className;
@@ -169,6 +178,19 @@ function windowIdOf(job) { return job.windowId || job.browserId || job.idWindow;
 
 function runningJob(id) {
   return jobList.find(job => windowIdOf(job) === id && ['running', 'queued', 'stopping'].includes(job.status));
+}
+
+function crawlVerificationNotice(id) {
+  if (!id) return '';
+  const job = jobList.find(item => windowIdOf(item) === id && item.kind === 'crawl');
+  if (job?.status === 'running' && job.verification?.state === 'watching') {
+    return '需要人工验证 · 请在已打开的验证窗口完成';
+  }
+  if (job?.verification?.state === 'expired') {
+    if (job.status === 'running') return '验证观察已结束 · 完成验证后请告诉 Agent 继续';
+    if (job.status === 'interrupted') return '验证观察已结束';
+  }
+  return '';
 }
 
 function jobProgress(job) {
@@ -369,14 +391,15 @@ function paintProfileCard(profileId) {
   const candidates = [...windows.values()].filter(entry => entry.profileId === profileId)
     .map(entry => ({ entry, job: runningJob(entry.id) }));
   const collecting = candidates.find(({ job }) => job?.status === 'running');
-  const selected = candidates.find(({ entry }) => entry.verification) || collecting ||
+  const selected = candidates.find(({ entry, job }) => entry.verification || job?.verification?.state === 'watching') || collecting ||
     candidates.find(({ entry, job }) => job || realtimeRunning(entry)) ||
     candidates.find(({ entry }) => entry.collectionRequest && !entry.collectionEnabled) ||
+    candidates.find(({ entry }) => crawlVerificationNotice(entry.id)) ||
     candidates.find(({ entry }) => entry.id === lastTabs.get(profileId)) || candidates[0];
   const { entry, job } = selected || {};
   const item = cards.get(profileId) || createCard(profileId);
   const state = job?.status || entry?.status || 'closed';
-  const needsVerification = Boolean(entry?.verification);
+  const needsVerification = Boolean(entry?.verification || job?.verification?.state === 'watching');
   item.windowId = entry?.id;
   item.closeTabs.disabled = closingTabs || !entry;
   item.closeTabs.setAttribute('aria-label', '关闭「' + profile.name + '」的全部标签');
@@ -405,7 +428,8 @@ function paintProfileCard(profileId) {
   const page = entry?.url === 'about:blank' ? '等待输入网页地址' : entry?.title;
   const tabCount = candidates.length > 1 ? candidates.length + ' 个标签页' :
     !entry && profile.savedTabs ? profile.savedTabs + ' 个标签页已保留' : '';
-  item.description.textContent = [jobProgress(job) || entry?.task || page, tabCount].filter(Boolean).join(' · ');
+  item.description.textContent = [crawlVerificationNotice(entry?.id) || jobProgress(job) || entry?.task || page, tabCount]
+    .filter(Boolean).join(' · ');
   const displayStatus = needsVerification ? 'verification' : collecting ? 'collecting'
     : entry?.collectionRequest && !entry.collectionEnabled && !job ? 'collection-requested' : state;
   badge(item.jobStatus, displayStatus);
@@ -415,8 +439,9 @@ function paintProfileCard(profileId) {
 
 function paintTab(entry) {
   const tab = tabs.get(entry.id) || createTab(entry.id);
-  const state = runningJob(entry.id)?.status || entry.status;
-  const needsVerification = Boolean(entry.verification);
+  const job = runningJob(entry.id);
+  const state = job?.status || entry.status;
+  const needsVerification = Boolean(entry.verification || job?.verification?.state === 'watching');
   const title = entry.title || '新标签页';
   const profile = profileName(entry.profileId) || entry.profileName;
   tab.tab.hidden = !active || entry.profileId !== windows.get(active)?.profileId;
@@ -451,7 +476,7 @@ function removeWindow(id) {
 function paintFocused(entry) {
   window.surfaceUI?.select(entry);
   const running = runningJob(entry.id);
-  const activity = entry.verification ? 'verification' :
+  const activity = entry.verification || running?.verification?.state === 'watching' ? 'verification' :
     running?.status === 'running' ? 'collection' : realtimeRunning(entry) ? 'realtime' : '';
   if (activity) byId('focused').dataset.activity = activity;
   else delete byId('focused').dataset.activity;
@@ -479,9 +504,10 @@ function paintFocused(entry) {
     : '确认地址栏的网站后，点账号栏，再按 Ctrl + Shift + 空格，在 1Password 中选择登录项并使用 Auto-Type。';
   const notice = entry.privateLogin ? instructions + ' 登录后点「登录完成，继续」。' : verificationExpired
     ? '观察已停止。完成验证后，在 Agent 对话里通知继续。'
-    : '请在此页完成人工验证。检测到页面恢复后会自动继续，最长观察 30 分钟。';
+    : entry.verification ? '请在此页完成人工验证。检测到页面恢复后会自动继续，最长观察 30 分钟。'
+      : crawlVerificationNotice(entry.id);
   if (verificationNotice.textContent !== notice) verificationNotice.textContent = notice;
-  verificationNotice.hidden = !entry.verification;
+  verificationNotice.hidden = !notice;
   const reason = entry.collectionRequest?.reason;
   byId('collectionAdvice').hidden = !reason || entry.collectionEnabled;
   byId('collectionReason').textContent = reason ? [entry.collectionRequest?.instruction, reason].filter(Boolean).join(' · ') : '';
@@ -543,53 +569,11 @@ async function createWindow(profileId, url) {
   }
 }
 
-function paintJobs(list) {
+function applyJobs(list) {
   jobList = list || [];
-  const area = byId('jobList');
-  const items = jobList.map(job => {
-    const block = node('article', 'job');
-    const id = job.jobId || job.id;
-    const label = job.purpose || job.project?.purpose || (job.kind === 'crawl' ? '页面采集' : '批量脚本');
-    const state = (job.kind === 'crawl' ? '采集 · ' : '脚本 · ') + (statusText[job.status] || job.status);
-    block.append(node('strong', '', label), node('p', 'helper', state));
-    if (job.error) block.append(node('p', 'form-error', job.error));
-    else if (jobProgress(job) && job.progress) block.append(node('p', '', jobProgress(job)));
-    const canResume = job.hasCheckpoint && ['stopped', 'interrupted', 'failed'].includes(job.status);
-    if (['running', 'queued'].includes(job.status) || canResume) {
-      const footer = node('footer');
-      footer.append(control(canResume ? '继续任务' : '停止任务', () => invoke(canResume ? 'resumeJob' : 'stopJob', {
-        id: windowIdOf(job), jobId: id
-      })));
-      block.append(footer);
-    }
-    return block;
-  });
-  area.replaceChildren(...(items.length ? items : [node('p', 'helper', '暂无后台任务。')]));
   for (const entry of windows.values()) paintTab(entry);
   for (const profile of profiles) paintProfileCard(profile.id);
   if (active && windows.has(active)) paintFocused(windows.get(active));
-}
-
-async function paintScriptHistory() {
-  const select = byId('scriptWindow');
-  const area = byId('scriptVersions');
-  const id = select.value;
-  if (!id) { area.replaceChildren(node('p', 'helper', '暂无窗口。')); return; }
-  const list = await invoke('scriptVersions', { id });
-  if (!list || select.value !== id) return;
-  const items = list.workflows.flatMap(workflow => workflow.versions.map(version => {
-    const item = node('article', 'job');
-    item.append(node('strong', '', workflow.purpose), node('p', 'helper',
-      `${version.filename} · ${new Date(version.createdAt).toLocaleString()} · ${version.hash.slice(0, 8)}`));
-    const run = control('从这版重新运行', async () => {
-      if (await invoke('rerunScript', { id, jobId: version.jobId })) announce('已按选定版本启动。');
-    });
-    run.disabled = !windows.get(id)?.collectionEnabled;
-    if (run.disabled) run.title = '切到批量采集后可以运行';
-    item.append(run);
-    return item;
-  }));
-  area.replaceChildren(...(items.length ? items : [node('p', 'helper', '此 Profile 暂无可用的脚本版本。')]));
 }
 
 function profileOption(value, text) {
@@ -641,7 +625,7 @@ function applyState(state) {
   const present = new Set(state.windows.map(entry => entry.id));
   for (const id of windows.keys()) if (!present.has(id)) removeWindow(id);
   state.windows.forEach(paintWindow);
-  paintJobs(state.jobs);
+  applyJobs(state.jobs);
   setActive(Object.hasOwn(state, 'activeId') ? state.activeId : active);
 }
 
@@ -800,7 +784,6 @@ function paintScene() {
   byId('settings').hidden = !page;
   byId('overview').hidden = Boolean(active || page);
   byId('focused').hidden = !active || Boolean(page);
-  byId('gmailShortcut').hidden = !active || Boolean(page);
   byId('tabStrip').hidden = !active || Boolean(page);
   byId('tabList').hidden = !active || Boolean(page);
   byId('tabNew').hidden = !active || Boolean(page);
@@ -1453,7 +1436,6 @@ byId('createProfile').addEventListener('click', () => {
   byId('newProfileName').focus();
 });
 byId('tabNew').addEventListener('click', () => createWindow(windows.get(active)?.profileId));
-byId('gmailShortcut').addEventListener('click', () => createWindow(windows.get(active)?.profileId, 'https://mail.google.com/'));
 byId('tabMore').addEventListener('click', toggleTabPicker);
 byId('tabPicker').addEventListener('toggle', ({ newState }) => {
   byId('tabMore').setAttribute('aria-expanded', String(newState === 'open'));
@@ -1474,7 +1456,7 @@ byId('npcWebsite').addEventListener('click', event => {
   invoke('openNpcWebsite');
 });
 byId('overviewLink').addEventListener('click', goOverview);
-byId('minimize').addEventListener('click', () => selectWindow());
+byId('minimize').addEventListener('click', goOverview);
 byId('back').addEventListener('click', () => invoke('act', { id: active, type: 'back' }));
 byId('reload').addEventListener('click', () => invoke('act', { id: active, type: 'reload' }));
 byId('addressForm').addEventListener('submit', event => {
@@ -1719,6 +1701,12 @@ byId('historyQuery').addEventListener('input', event => {
   clearTimeout(historySearchTimer);
   historySearchTimer = setTimeout(paintBrowserHistory, 140);
 });
+byId('setDefaultBrowser').addEventListener('click', async () => {
+  const state = await invoke('openDefaultBrowserSettings');
+  if (state?.instruction) announce(state.instruction);
+});
+window.addEventListener('focus', () => void paintDefaultBrowser());
+void paintDefaultBrowser();
 byId('browserImportLink').addEventListener('click', chooseBrowserImport);
 byId('browserImportFolder').addEventListener('click', async () => {
   const selected = await invoke('chooseBrowserImportFolder');
@@ -1745,16 +1733,6 @@ onSave(byId('browserImportForm'), async form => {
 byId('bookmarkAdd').addEventListener('click', saveCurrentBookmark);
 byId('bookmarkCurrent').addEventListener('click', saveCurrentBookmark);
 byId('extensionsLink').addEventListener('click', () => showProfileExtensions(windows.get(active)?.profileId));
-byId('jobsLink').addEventListener('click', () => openSettings('jobsPage'));
-byId('scriptHistoryLink').addEventListener('click', () => {
-  const select = byId('scriptWindow');
-  select.replaceChildren(...[...windows.values()].map(entry => profileOption(entry.id,
-    `${entry.profileName || profileName(entry.profileId)} · ${entry.title}`)));
-  if (active) select.value = active;
-  openSettings('scriptHistory');
-  void paintScriptHistory();
-});
-byId('scriptWindow').addEventListener('change', paintScriptHistory);
 
 new ResizeObserver(positionPage).observe(byId('browserPanel'));
 new ResizeObserver(queueTabLayout).observe(byId('tabStrip'));
@@ -1778,7 +1756,7 @@ api.subscribe(({ topic, data }) => {
   else if (topic === 'focusWindow') setActive(data.id, true);
   else if (topic === 'state') applyState(data);
   else if (topic === 'profiles') applyProfiles(data);
-  else if (topic === 'jobs') paintJobs(data);
+  else if (topic === 'jobs') applyJobs(data);
   else if (topic === 'agents') updateObservedAgents(data);
   else if (topic === 'libraryCatalogChanged') {
     libraryCatalog = data.extensions || [];

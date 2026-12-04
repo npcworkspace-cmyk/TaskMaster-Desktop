@@ -7,6 +7,8 @@ const { app } = require('electron');
 const { CrawlBrowserPool } = require('../src/crawl-browser.cjs');
 const { withinScope } = require('../src/crawl-url.cjs');
 
+if (process.env.TASKMASTER_DATA_DIR) app.setPath('userData', process.env.TASKMASTER_DATA_DIR);
+
 async function until(check) {
   const deadline = Date.now() + 6000;
   while (Date.now() < deadline) {
@@ -96,6 +98,7 @@ async function main() {
   let slowResponses = 0;
   const holds = new Map();
   const requests = new Map();
+  const assets = new Set();
   const server = createServer((request, response) => {
     const pathname = new URL(request.url, 'http://127.0.0.1').pathname;
     const send = (status, content) => {
@@ -115,6 +118,40 @@ async function main() {
       });
       return;
     }
+    if (pathname.startsWith('/catalog/assets/')) {
+      assets.add(pathname);
+      const file = pathname.split('/').at(-1);
+      if (file === 'style.css') {
+        response.writeHead(200, { 'content-type': 'text/css' });
+        response.end("@font-face{font-family:fixture;src:url('font.woff2')} body{font-family:fixture, sans-serif}");
+      } else if (file === 'script.js') {
+        response.writeHead(200, { 'content-type': 'application/javascript' });
+        response.end("document.body.dataset.script = 'ran';");
+      } else if (file === 'nested') {
+        send(200, '<audio src="nested.wav" preload="auto" controls></audio>');
+      } else response.writeHead(404).end();
+      return;
+    }
+    if (pathname.startsWith('/catalog/resource-check/')) {
+      const set = pathname.split('/').at(-1);
+      const base = '/catalog/assets/' + set + '/';
+      send(200, `<title>Resource fixture</title><link rel="stylesheet" href="${base}style.css">
+        <main><p>Resource requests retained</p><img src="${base}image.png" alt="test image"></main>
+        <script src="${base}script.js"></script>
+        <audio src="${base}main.wav" preload="auto" controls></audio><iframe src="${base}nested"></iframe>`);
+      return;
+    }
+    if (pathname.endsWith('/challenge')) {
+      send(403, '<title>Fixture gate</title><main><form id="challenge-form"><button>Mock verification</button></form></main>' +
+        '<!--' + 'fixture'.repeat(100) + '-->');
+      return;
+    }
+    if (pathname.endsWith('/after-check') || pathname.endsWith('/queued-check') || pathname.endsWith('/cancelled-check')) {
+      assets.add(pathname);
+      send(200, '<title>Fixture data</title><main><h1 class="ready">Data available</h1></main>');
+      return;
+    }
+    if (pathname.endsWith('/plain-forbidden')) return send(403, '<title>Denied</title><main><h1>Access denied</h1></main>');
     if (pathname.endsWith('/slow')) {
       const timer = setTimeout(() => {
         slowResponses += 1;
@@ -175,9 +212,85 @@ async function main() {
     await assert.rejects(read('/catalog/never-ready', { readySelector: '.ready', signal: AbortSignal.timeout(250) }));
     const recovered = await read('/catalog/recover', { readySelector: '.ready' });
     assert.match(recovered.text, /Inventory 37/);
+    await read('/catalog/resource-check/fast');
+    await read('/catalog/resource-check/cautious', { strategy: 'cautious' });
+    for (const strategy of ['fast', 'cautious']) {
+      for (const name of ['style.css', 'font.woff2', 'script.js', 'image.png', 'nested.wav']) {
+        assert.ok(assets.has(`/catalog/assets/${strategy}/${name}`), `${strategy} must retain ${name}`);
+      }
+    }
+    assert.ok(!assets.has('/catalog/assets/fast/main.wav'), 'Fast skips only main-document media');
+    assert.ok(assets.has('/catalog/assets/cautious/main.wav'), 'Cautious permits main-document media');
+    await assert.rejects(read('/catalog/resource-check/fast-timeout', { readySelector: '#missing', requestTimeoutMs: 850 }),
+      { code: 'readiness_timeout', mediaBlocked: true });
+    await assert.rejects(read('/catalog/never-ready', { readySelector: '#missing', requestTimeoutMs: 850 }),
+      { code: 'readiness_timeout', mediaBlocked: false });
+    const forbidden = await read('/catalog/plain-forbidden', { readySelector: '.ready', onVerification() {
+      assert.fail('An ordinary HTTP 403 must not create a verification handoff');
+    } });
+    assert.equal(forbidden.status, 403);
+
+    const handoff = new CrawlBrowserPool(2, () => 8 * 1024 ** 3);
+    const visits = [];
+    const render = (pathname, options = {}) => handoff.page({ jobId: 'gate-smoke', url: origin + pathname,
+      inScope: url => withinScope(url, scope), scope, maxBytes: 64000, requestTimeoutMs: 1400, ...options });
+    try {
+      const challenged = render('/catalog/challenge', { readySelector: '.ready', onVerification: event => visits.push(event.state) });
+      challenged.catch(() => {});
+      await Promise.race([
+        until(() => visits.includes('watching') && handoff.workers.some(worker => worker.window.isVisible())),
+        challenged.then(result => { throw Error(`Expected a manual handoff, received status ${result.status}.`); }),
+      ]);
+      const visible = handoff.workers.find(worker => worker.window.isVisible());
+      assert.equal(visible.window.getTitle(), '需要人工验证');
+      const queued = render('/catalog/queued-check');
+      queued.catch(() => {});
+      await render('/catalog/after-check', { jobId: 'independent-job' });
+      assert.ok(!assets.has('/catalog/queued-check'), 'The challenged job stays paused while a different job proceeds');
+      // A controlled fixture navigation stands in for the user's interaction in this same native window.
+      await visible.window.webContents.loadURL(origin + '/catalog/after-check');
+      const resumed = await challenged;
+      assert.equal(resumed.status, 200);
+      assert.match(resumed.text, /Data available/);
+      assert.deepEqual(visits, ['watching', 'cleared']);
+      assert.equal((await queued).status, 200);
+      assert.equal(visible.window.isVisible(), false);
+
+      const cancelled = render('/catalog/challenge', { onVerification: event => visits.push(event.state) });
+      cancelled.catch(() => {});
+      await until(() => visits.length === 3 && handoff.workers.some(worker => worker.window.isVisible()));
+      const pending = render('/catalog/cancelled-check');
+      pending.catch(() => {});
+      handoff.workers.find(worker => worker.window.isVisible()).window.close();
+      await assert.rejects(cancelled, { code: 'verification_required' });
+      await assert.rejects(pending, { code: 'verification_required' });
+      assert.ok(!assets.has('/catalog/cancelled-check'));
+      assert.deepEqual(visits, ['watching', 'cleared', 'watching', 'expired']);
+    } finally { handoff.close(); }
+
+    const expiryPool = new CrawlBrowserPool(1, () => 8 * 1024 ** 3, { verificationWaitMs: 70 });
+    const expiredStages = [];
+    try {
+      const pending = expiryPool.page({ jobId: 'expiry-smoke', url: origin + '/catalog/challenge', scope,
+        inScope: url => withinScope(url, scope), maxBytes: 64000, requestTimeoutMs: 1400, readySelector: '.ready',
+        onVerification: event => expiredStages.push(event.state) });
+      pending.catch(() => {});
+      await until(() => expiredStages.includes('expired'));
+      const visible = expiryPool.workers.find(worker => worker.window.isVisible());
+      assert.ok(visible, 'The same verification window stays available after the observation expires');
+      assert.equal(await expiryPool.confirmVerification('expiry-smoke'), false, 'Confirmation refuses a still-blocked page');
+      await visible.window.webContents.loadURL(origin + '/catalog/after-check');
+      await delay(1800);
+      assert.deepEqual(expiredStages, ['watching', 'expired'], 'Automatic observation has stopped');
+      assert.equal(await expiryPool.confirmVerification('expiry-smoke'), true);
+      assert.match((await pending).text, /Data available/);
+      assert.deepEqual(expiredStages, ['watching', 'expired', 'cleared']);
+      assert.equal(await expiryPool.confirmVerification('expiry-smoke'), false);
+    } finally { expiryPool.close(); }
     const scheduling = await checkFairQueue(origin, scope, holds, requests);
     console.log(JSON.stringify({ readyMs: ready.elapsedMs, fullMs: full.elapsedMs, failureMs: unavailable.elapsedMs,
-      scopedUniqueLinks: ready.result.links.length, slowResponses, recovered: true, scheduling }));
+      scopedUniqueLinks: ready.result.links.length, slowResponses, recovered: true, strategies: true,
+      typedTimeout: true, verificationHandoff: true, confirmationAfterExpiry: true, scheduling }));
   } finally {
     pool.close();
     server.closeAllConnections();

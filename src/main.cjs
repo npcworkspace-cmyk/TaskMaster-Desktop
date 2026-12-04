@@ -27,7 +27,7 @@ const { fillSavedLogin } = require('./login-fill.cjs');
 const { forwardSurfaceInput } = require('./surface-input.cjs');
 const { Handoff } = require('./handoff.cjs');
 const { MAX_VERIFICATION_WATCH_MS, validVerificationWatch, observeVerification, startVerificationWatch } = require('./verification-watch.cjs');
-const { addressUrl, navigationFailure, webUrl } = require('./navigation.cjs');
+const { addressUrl, navigationFailure, systemWebLink, webUrl } = require('./navigation.cjs');
 const { openBrowserLibrary } = require('./browser-library.cjs');
 const { createExtensionCatalog } = require('./extension-catalog.cjs');
 const { createChromeStore } = require('./chrome-store.cjs');
@@ -81,6 +81,8 @@ let quitting = false;
 let shellObscured = false;
 let suspendBlocker;
 const backgroundStart = process.argv.includes('--background');
+const systemLinks = [];
+let systemLinkReady = false, openingSystemLinks = false;
 
 function dataPath(name) { return path.join(app.getPath('userData'), name); }
 async function readJson(filename, fallback) {
@@ -495,7 +497,7 @@ async function loadBrowserPage(entry, url) {
   }
 }
 
-async function createWindow({ url = 'about:blank', profileId, restore = false, ...options } = {}) {
+async function createWindow({ url = 'about:blank', profileId, restore = false, waitForLoad = !restore, ...options } = {}) {
   const profile = options.temporaryProfile ?? profiles.get(profileId);
   if (!profile) throw Error('找不到此 Profile。');
   const destination = url === '@demo' ? demoBase : webUrl(url);
@@ -524,7 +526,7 @@ async function createWindow({ url = 'about:blank', profileId, restore = false, .
     const entry = mountWindow({ ...options, profileId: profile.id, restoringHistory: restore });
     if (restore) entry.url = destination;
     const loaded = loadBrowserPage(entry, destination);
-    if (!restore) await loaded;
+    if (waitForLoad) await loaded;
     if (!entry.temporaryProfile) saveWindows();
     return publicWindow(entry);
   }
@@ -772,7 +774,7 @@ function canClose(entry, keepTabs) {
   if (backgroundOwns(entry.id) || entry.downloads) throw Error('请先等此窗口的任务或下载结束。');
   if (entry.handoff.verification) throw Error('此窗口正在等待人工验证。');
   if (!keepTabs && allJobs(entry.id).some(job => job.hasCheckpoint && ['stopped', 'interrupted', 'failed'].includes(job.status))) {
-    throw Error('此窗口有可恢复的断点，请先在「后台任务」处理它。');
+    throw Error('此窗口有可恢复的断点。请让 Agent 继续原任务。');
   }
 }
 
@@ -1048,7 +1050,7 @@ async function deleteProfile(id) {
   const affected = [...windows.values(), ...closedTabs.values()].filter(entry => entry.profileId === id);
   if (affected.some(entry => allJobs(entry.id).some(job =>
     job.hasCheckpoint && ['stopped', 'interrupted', 'failed'].includes(job.status)))) {
-    throw Error('此 Profile 有可恢复的任务，请先在后台任务中处理。');
+    throw Error('此 Profile 有可恢复的任务。请让 Agent 继续原任务。');
   }
   await closeProfile(id);
   const local = profileSession(id);
@@ -1109,6 +1111,7 @@ function waitJob({ jobId, timeoutMs = 25000 }) {
   const job = allJobs().find(item => item.id === jobId);
   if (!job) throw Error('找不到此后台任务。');
   if (!['queued', 'running', 'stopping'].includes(job.status)) return { ready: true, job };
+  if (job.verification?.state === 'expired') return { ready: false, job };
   if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 50 || timeoutMs > 30000) throw Error('等待时限应为 50 至 30000 毫秒。');
   const waiters = jobWaiters.get(jobId) || new Set();
   if (waiters.size >= 16) throw Error('此任务的等待连接已满。');
@@ -1150,9 +1153,9 @@ function backgroundChanged(job) {
     }
     failureDiagnostics.failure('job:' + job.id, { jobId: job.id, capture, kind: crawl ? 'crawl' : 'job' });
   }
-  if (!activeJob) {
+  if (!activeJob || job.verification?.state === 'expired') {
     const waiters = jobWaiters.get(job.id);
-    if (waiters) for (const finish of waiters) finish(true, jobDiagnostic(isCrawl(job.id) ? crawlSummary(job) : job));
+    if (waiters) for (const finish of waiters) finish(!activeJob, jobDiagnostic(isCrawl(job.id) ? crawlSummary(job) : job));
   }
   emit('jobs', allJobs());
   const progress = job.progress;
@@ -1291,7 +1294,45 @@ async function dispatchBrowser(action, args, source, client) {
   if (action === 'waitJob') return waitJob(args);
   if (action === 'jobResult') return jobs.result(args);
   if (action === 'crawlRows') return crawls.rows(args);
-  if (action === 'stopJob') return isCrawl(args.jobId) ? crawls.stop(args.jobId).then(crawlSummary) : jobs.stop(args.jobId);
+  if (action === 'stopJob') {
+    const job = allJobs().find(item => item.id === args.jobId);
+    const entry = job && windows.get(job.windowId);
+    if (entry) checkEntry(entry);
+    return isCrawl(args.jobId) ? crawls.stop(args.jobId).then(crawlSummary) : jobs.stop(args.jobId);
+  }
+  if (action === 'resumeJob') {
+    const job = allJobs().find(item => item.id === args.jobId);
+    if (!job || (args.id && args.id !== job.windowId)) throw Error('找不到该窗口可恢复的任务。');
+    const id = job.windowId;
+    const previous = windows.get(id) || closedTabs.get(id);
+    const profileId = job.profileId || previous?.profileId;
+    if (!profileId || !profiles.get(profileId) || (previous && previous.profileId !== profileId)) {
+      throw Error('任务原来的 Profile 已不可用，请检查原 Profile。');
+    }
+    if (external) checkAgentProfile(profileId, sessionId);
+    if (job.status === 'running') return job;
+    if (!job.hasCheckpoint || !['stopped', 'interrupted', 'failed'].includes(job.status)) {
+      throw Error('这项任务没有可用的续跑断点。');
+    }
+    const resume = async () => {
+      let entry = windows.get(id);
+      if (!entry) {
+        const saved = closedTabs.get(id);
+        if (!saved && job.kind !== 'crawl') throw Error('找不到任务原来的标签页，无法从这里恢复脚本。');
+        await createWindow({ id, profileId, url: saved?.url, title: saved?.title, offscreen: true,
+          openedForJob: job.id, external, ...(sessionId && { taskScope: { sessionId, taskId: args.taskId } }) });
+        closedTabs.delete(id);
+        saveWindows();
+        entry = entryFor(id);
+      }
+      checkEntry(entry);
+      return dispatchWindowAction(action, { ...args, id }, source, client, sessionId, entry);
+    };
+    if (!external || !sessionId) return resume();
+    checkAgentConnection(sessionId);
+    const taskId = args.taskId ?? (previous?.taskScope?.sessionId === sessionId ? previous.taskScope.taskId : undefined);
+    return agentProfileLeases.run(profileId, scopeFor(taskId), resume);
+  }
   const entry = entryFor(args.id);
   checkEntry(entry);
   const execute = () => dispatchWindowAction(action, args, source, client, sessionId, entry);
@@ -1340,6 +1381,14 @@ async function dispatchWindowAction(action, args, source, client, sessionId, ent
   }
   if (action === 'waitHandoff') return entry.handoff.wait(args.after, args.timeoutMs);
   if (action === 'resumeVerification') {
+    if (!entry.handoff.verification && args.userConfirmed === true) {
+      const job = allJobs(entry.id).find(job => job.id === (args.jobId || entry.activeJobId) &&
+        job.kind === 'crawl' && job.status === 'running' && job.verification?.state === 'expired');
+      if (job) {
+        if (!await crawlBrowser.confirmVerification(job.id)) throw Error('验证码仍然存在，请在验证窗口完成后再确认。');
+        return { ready: true, resumedJobId: job.id };
+      }
+    }
     if (entry.privateLogin || !entry.handoff.verification || args.userConfirmed !== true) {
       throw Error('仅在用户明确确认此验证码已完成后才能恢复任务。');
     }
@@ -1370,6 +1419,7 @@ async function dispatchWindowAction(action, args, source, client, sessionId, ent
   if (source === 'external' && LIVE_FEEDBACK.has(action)) markRealtimeActivity(entry);
   if (action === 'submitJob' || action === 'resumeJob' || action === 'rerunScript' || action === 'crawl') {
     return withWindow(entry, async () => {
+      if (profileChanges.has(entry.profileId)) throw Error('此 Profile 正在更新，请稍后启动采集任务。');
       const verifiedHandoff = source === 'human' && action === 'resumeJob' && entry.finishingVerification &&
         args.verification === entry.handoff.verification && args.verification?.jobId === args.jobId
         ? args.verification : undefined;
@@ -1382,9 +1432,9 @@ async function dispatchWindowAction(action, args, source, client, sessionId, ent
         throw Error(advisory.instruction);
       }
       if (action === 'crawl') return crawls.submit(args).then(crawlSummary);
-      if (action === 'resumeJob' && isCrawl(args.jobId)) return crawls.resume(args).then(crawlSummary);
+      if (action === 'resumeJob' && isCrawl(args.jobId)) return crawls.resume(args, { priorApproval: true }).then(crawlSummary);
       if (action === 'rerunScript') return jobs.rerunScript(args);
-      return action === 'submitJob' ? jobs.submit(args) : jobs.resume(args, { verifiedHandoff });
+      return action === 'submitJob' ? jobs.submit(args) : jobs.resume(args, { verifiedHandoff, priorApproval: true });
     });
   }
   if (action === 'observe') return readPage(() => entry.engine.observe(args));
@@ -1474,7 +1524,7 @@ async function serveDemo() {
     if (/^\/sample\/rendered(?:\?row=\d{1,2})?$/.test(req.url)) {
       const row = new URL(req.url, 'http://127.0.0.1').searchParams.get('row') || '0';
       res.setHeader('content-type', 'text/html; charset=utf-8');
-      return res.end('<meta charset=utf-8><title>渲染样本</title><img src="/sample/media"><main></main><script>setTimeout(() => {const row=document.createElement("p");row.id="generated";row.textContent="Chromium 生成记录 ' +
+      return res.end('<meta charset=utf-8><title>渲染样本</title><video preload="auto" src="/sample/media"></video><main></main><script>setTimeout(() => {const row=document.createElement("p");row.id="generated";row.textContent="Chromium 生成记录 ' +
         row + '";document.querySelector("main").append(row);},55);</script>');
     }
     if (req.url === '/sample/media') {
@@ -1570,6 +1620,8 @@ async function shellRequest(action, args = {}) {
 async function handleShellRequest(action, args) {
   switch (action) {
     case 'init': return publicState();
+    case 'defaultBrowserStatus': return defaultBrowserStatus();
+    case 'openDefaultBrowserSettings': return openDefaultBrowserSettings();
     case 'activityLogRecent': return { entries: await activityLog.recent({ limit: args.limit }), directory: activityLog.directory };
     case 'activityLogFolder': {
       await mkdir(activityLog.directory, { recursive: true, mode: 0o700 });
@@ -1831,6 +1883,57 @@ function revealHost() {
   updateView();
 }
 
+function defaultBrowserStatus() {
+  const supported = ['win32', 'darwin'].includes(process.platform);
+  const isDefault = supported && app.isPackaged && ['http', 'https'].every(protocol =>
+    process.platform === 'win32'
+      ? app.isDefaultProtocolClient(protocol, process.execPath, ['--open-url'])
+      : app.isDefaultProtocolClient(protocol));
+  return { supported, isDefault };
+}
+
+async function openDefaultBrowserSettings() {
+  const state = defaultBrowserStatus();
+  if (!state.supported || state.isDefault) return state;
+  if (!app.isPackaged) throw Error('请先安装 TaskMaster Desktop，再把它设为默认浏览器。');
+  if (process.platform === 'win32') {
+    const settings = 'ms-settings:defaultapps';
+    await shell.openExternal(settings + '?registeredAppUser=TaskMaster%20Desktop').catch(() => shell.openExternal(settings));
+    return { ...state, instruction: '在系统设置中选择 TaskMaster Desktop，再点「设为默认值」。' };
+  }
+  await shell.openExternal('x-apple.systempreferences:com.apple.Desktop-Settings.extension')
+    .catch(() => shell.openExternal('x-apple.systempreferences:'));
+  return { ...state, instruction: '在「系统设置 → 桌面与程序坞 → 默认网页浏览器」中选择 TaskMaster Desktop。' };
+}
+
+function enqueueSystemLink(raw) {
+  const url = systemWebLink(raw);
+  if (!url || systemLinks.length >= 32) return false;
+  systemLinks.push(url);
+  void openSystemLinks();
+  return true;
+}
+
+async function openSystemLinks() {
+  if (!systemLinkReady || openingSystemLinks || quitting) return;
+  openingSystemLinks = true;
+  try {
+    while (systemLinks.length && !quitting) {
+      const url = systemLinks.shift();
+      revealHost();
+      try {
+        const tab = await createWindow({ url, profileId: profiles.list().defaultId, waitForLoad: false });
+        selectWindow(tab.id);
+        emit('focusWindow', { id: tab.id });
+      } catch {
+        emit('error', '无法在默认 Profile 打开外部链接，请检查 Profile 的网络设置后重试。');
+      }
+    }
+  } finally {
+    openingSystemLinks = false;
+  }
+}
+
 function startTray() {
   const icon = nativeImage.createFromPath(path.join(__dirname, 'app-icon.png'));
   tray = new Tray(icon);
@@ -1951,6 +2054,8 @@ async function start() {
     endpointFile: process.env.TASKMASTER_ENDPOINT_FILE || dataPath('endpoint.json') });
   activityLog.record({ source: 'system', action: 'startup', phase: 'finished', status: 'completed' });
   emit('state', publicState());
+  systemLinkReady = true;
+  void openSystemLinks();
   if (!isSmoke && !backgroundStart) host.show();
   setTimeout(() => refreshPreview(windows.values().next().value), 350);
   previewTimer = setInterval(() => {
@@ -2012,9 +2117,16 @@ app.on('before-quit', event => {
   });
 });
 app.on('window-all-closed', () => app.quit());
-if (app.requestSingleInstanceLock()) {
-  app.on('second-instance', (_event, argv) => {
-    if (!argv.includes('--background')) revealHost();
+const systemLinkArg = process.argv.indexOf('--open-url');
+const startupLink = systemLinkArg === -1 ? undefined : systemWebLink(process.argv[systemLinkArg + 1]);
+if (app.requestSingleInstanceLock({ startupLink })) {
+  if (startupLink) enqueueSystemLink(startupLink);
+  app.on('open-url', (event, url) => {
+    event.preventDefault();
+    enqueueSystemLink(url);
+  });
+  app.on('second-instance', (_event, argv, _workingDirectory, launch) => {
+    if (!enqueueSystemLink(launch?.startupLink) && !argv.includes('--background')) revealHost();
   });
   app.whenReady().then(start).catch(async error => {
     activityLog?.record({ source: 'system', action: 'startup', phase: 'finished', status: 'failed',

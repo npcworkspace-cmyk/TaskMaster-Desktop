@@ -34,11 +34,16 @@ async function checkBrowserChrome({ host, windows, createWindow, shellRequest, e
       const bounds = element.getBoundingClientRect();
       const metrics = [element.scrollWidth, element.clientWidth, document.querySelector('#tabStrip').clientWidth];
       const horizontalOverflow = shown.some(tab => tab.getBoundingClientRect().right > bounds.right + 1);
-      return { hidden, visible: shown.length, horizontalOverflow, metrics,
-        gmail: !document.querySelector('#gmailShortcut').hidden, bookmark: !document.querySelector('#bookmarkCurrent').disabled };
+      const overview = document.querySelector('#minimize');
+      const normalBack = document.querySelector('#back');
+      return { hidden, visible: shown.length, horizontalOverflow, metrics, noGmail: !document.querySelector('#gmailShortcut'),
+        bookmark: !document.querySelector('#bookmarkCurrent').disabled,
+        overviewButton: overview.textContent.includes('返回总览') && !overview.closest('.browser-nav') &&
+          overview.getBoundingClientRect().height > normalBack.getBoundingClientRect().height };
     })()`);
     assert.equal(strip.hidden + strip.visible, opened.length);
-    assert.ok(strip.hidden > 0 && strip.visible > 0 && !strip.horizontalOverflow && strip.gmail && strip.bookmark, JSON.stringify(strip));
+    assert.ok(strip.hidden > 0 && strip.visible > 0 && !strip.horizontalOverflow && strip.noGmail &&
+      strip.bookmark && strip.overviewButton, JSON.stringify(strip));
     const displayed = await execute(`document.querySelector('#tabList [aria-current="page"]').getAttribute('title')`);
     const selected = opened.find((_, index) => displayed.startsWith(title(index + 1)));
     assert.ok(selected);
@@ -75,22 +80,13 @@ async function checkBrowserChrome({ host, windows, createWindow, shellRequest, e
       'widening the browser shows additional full-width tabs');
     for (const tab of opened.filter(tab => tab.id !== other.id)) await shellRequest('closeWindow', { id: tab.id });
     await until(() => execute('document.querySelector("#tabMore").hidden'), 'overflow closes when tabs fit');
-    const network = windows.get(other.id).view.webContents.session.webRequest;
-    const localGmail = address + '/99';
-    let gmailAddress;
-    network.onBeforeRequest({ urls: ['https://mail.google.com/*'] }, (request, reply) => {
-      gmailAddress = request.url;
-      reply({ redirectURL: localGmail });
-    });
-    try {
-      await click('#gmailShortcut');
-      const gmail = await until(() => [...windows.values()].find(entry =>
-        entry.profileId === profile.id && entry.url === localGmail && entry.engine.presented),
-      'Gmail opens in a new tab in the same Profile');
-      opened.push(gmail);
-      assert.equal(gmailAddress, 'https://mail.google.com/');
-      assert.notEqual(gmail.id, other.id);
-    } finally { network.onBeforeRequest(null); }
+    await click('#minimize');
+    await until(() => execute('!document.querySelector("#overview").hidden && document.querySelector("#focused").hidden && ' +
+      'document.activeElement.id === "overviewLink"'), 'return to the Profile overview with focus restored');
+    assert.ok(windows.has(other.id), 'returning to the overview keeps the browser tab open');
+    assert.equal(windows.get(other.id).engine.presented, false);
+    await click(`.card[data-profile-id="${profile.id}"] .open-card`);
+    await until(() => windows.get(other.id)?.engine.presented, 'the Profile returns to the same browser tab');
     const shortcut = (keyCode, modifiers) => {
       host.webContents.focus();
       host.webContents.sendInputEvent({ type: 'keyDown', keyCode, modifiers });
@@ -103,7 +99,7 @@ async function checkBrowserChrome({ host, windows, createWindow, shellRequest, e
     shortcut(mac ? 'B' : 'O', mac ? ['meta', 'alt'] : ['control', 'shift']);
     await until(() => execute('!document.querySelector("#bookmarksPage").hidden'), 'Chrome shortcut opens shared bookmarks');
     return { horizontal: strip.visible, folded: strip.hidden, allTitlesListed: menu.titles.length,
-      nativeSurfaceRestored: true, resizedInlineTabs: true, addBookmark: true, gmailUsesCurrentProfile: true, chromeShortcuts: true };
+      nativeSurfaceRestored: true, resizedInlineTabs: true, addBookmark: true, workspaceMinimize: true, chromeShortcuts: true };
   } finally {
     for (const tab of opened) if (windows.has(tab.id)) await shellRequest('closeWindow', { id: tab.id }).catch(() => {});
     host.setSize(...originalSize);

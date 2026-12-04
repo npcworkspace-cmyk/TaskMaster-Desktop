@@ -111,6 +111,8 @@ test('resumes the accepted script from a durable checkpoint in its original wind
       await new Promise(() => {});
     }
   `);
+  windows.a.profileId = 'original';
+  windows.b.profileId = 'original';
   windows.a.batchEnabled = true;
   windows.b.batchEnabled = true;
   const first = await jobs.submit({ id: 'a', filename, project });
@@ -121,11 +123,25 @@ test('resumes the accepted script from a durable checkpoint in its original wind
   const replacement = create();
   t.after(() => replacement.close());
   assert.equal(replacement.list()[0].status, 'interrupted');
-  await assert.rejects(replacement.resume({ id: 'b', jobId: first.id }), /找不到此窗口/);
   windows.a.batchEnabled = false;
+  windows.b.batchEnabled = false;
+  await assert.rejects(replacement.resume({ id: 'b', jobId: first.id }, { priorApproval: true }), /找不到此窗口/);
   await assert.rejects(replacement.resume({ id: 'a', jobId: first.id }), /批量采集/);
-  windows.a.batchEnabled = true;
-  await replacement.resume({ id: 'a', jobId: first.id });
+  await assert.rejects(replacement.submit({ id: 'a', filename, project, priorApproval: true }), /批量采集/);
+  await assert.rejects(replacement.rerunScript({ id: 'a', jobId: first.id, priorApproval: true }), /批量采集/);
+  windows.a.profileId = 'foreign';
+  await assert.rejects(replacement.resume({ id: 'a', jobId: first.id }, { priorApproval: true }), /原 Profile/);
+  windows.a.profileId = 'original';
+  windows.a.handoff = { verification: {} };
+  await assert.rejects(replacement.resume({ id: 'a', jobId: first.id }, { priorApproval: true }), /人工验证/);
+  delete windows.a.handoff;
+  const snapshot = replacement.scriptFile(first.id);
+  const acceptedScript = await fs.readFile(snapshot);
+  await fs.writeFile(snapshot, 'export async function run() { return "changed"; }');
+  await assert.rejects(replacement.resume({ id: 'a', jobId: first.id }, { priorApproval: true }), /脚本版本/);
+  await fs.writeFile(snapshot, acceptedScript);
+  await replacement.resume({ id: 'a', jobId: first.id }, { priorApproval: true });
+  assert.equal(windows.a.batchEnabled, false);
   const done = await until(() => replacement.list()[0].status !== 'running' && replacement.list()[0]);
   assert.equal(done.status, 'completed', done.error);
   assert.deepEqual(JSON.parse(await fs.readFile(done.resultFile)), { next: 71 });

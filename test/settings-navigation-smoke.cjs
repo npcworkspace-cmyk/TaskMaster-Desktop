@@ -79,6 +79,11 @@ async function checkSettingsNavigation({ host, windows, createWindow, shellReque
     const second = await createWindow({ url: demoBase, profileId: target.id });
     await click('#overviewLink');
     await expectOverview();
+    const supportsDefaultBrowser = ['win32', 'darwin'].includes(process.platform);
+    if (supportsDefaultBrowser) {
+      await eventually(() => shown('setDefaultBrowser'), 'default browser action on the homepage');
+      assert.match(await execute('document.getElementById("setDefaultBrowser").textContent'), /^(设为默认浏览器|已是默认浏览器)$/);
+    }
 
     const pages = [
       ['#libraryLink', 'libraryPanel'],
@@ -86,13 +91,41 @@ async function checkSettingsNavigation({ host, windows, createWindow, shellReque
       ['#activityLogLink', 'activityLogPanel'],
       ['#createProfile', 'newProfilePage'],
       ['#passwordLink', 'passwordPage'],
-      ['#jobsLink', 'jobsPage'],
     ];
     for (const [button, id] of pages) {
       await openPage(button, id);
       await click(id === 'activityLogPanel' ? '#settingsClose' : '#settingsBack');
       await expectOverview();
     }
+
+    assert.equal(await execute('!document.querySelector("#jobsPage, #collectionRecordsLink, #scriptHistory") && ' +
+      '!document.querySelector(".top-actions").textContent.includes("后台任务")'), true);
+    const storedJobs = await shellRequest('jobs', {});
+    const privateVerificationUrl = 'https://verification.example/challenge?private=fixture';
+    const updateJobs = data => host.webContents.send('taskmaster:update', { topic: 'jobs', data });
+    try {
+      updateJobs([
+        { id: 'fixture-watching', windowId: first.id, kind: 'crawl', status: 'running',
+          verification: { state: 'watching', url: privateVerificationUrl } },
+        { id: 'fixture-expired', windowId: second.id, kind: 'crawl', status: 'interrupted', hasCheckpoint: true,
+          verification: { state: 'expired', url: privateVerificationUrl } },
+      ]);
+      await eventually(() => execute(`(() => {
+        const watching = document.querySelector('[data-profile-id="${source.id}"]');
+        const expired = document.querySelector('[data-profile-id="${target.id}"]');
+        return watching.hasAttribute('data-verification') &&
+          watching.textContent.includes('需要人工验证 · 请在已打开的验证窗口完成') &&
+          !expired.hasAttribute('data-verification') && expired.textContent.includes('验证观察已结束');
+      })()`), 'Profile cards show current verification and expiry states');
+      await click(`#grid [data-profile-id="${source.id}"] .open-card`);
+      await expectBrowser(first);
+      assert.equal(await execute(`document.querySelector('#focused').dataset.activity === 'verification' &&
+        document.querySelector('#verificationNotice').textContent.includes('请在已打开的验证窗口完成') &&
+        document.querySelector('#manual').hidden`), true);
+      assert.equal(await execute(`document.body.innerHTML.includes(${JSON.stringify(privateVerificationUrl)})`), false);
+      await click('#overviewLink');
+      await expectOverview();
+    } finally { updateJobs(storedJobs); }
 
     await click(`#grid [data-profile-id="${source.id}"] .open-card`);
     await expectBrowser(first);
@@ -238,7 +271,8 @@ async function checkSettingsNavigation({ host, windows, createWindow, shellReque
     await expectOverview();
     return { dedicatedSettings: true, focusedBrowserRestored: true, explicitModeSave: true,
       explicitProfileRename: true, passwordBackDiscards: true, explicitPasswordSave,
-      explicitProfileTargets: true, profileUninstall: true, globalUninstall: true };
+      explicitProfileTargets: true, profileUninstall: true, globalUninstall: true, agentOnlyCollectionControls: true,
+      collectionVerificationNotices: true, ...(supportsDefaultBrowser && { defaultBrowserAction: true }) };
   } finally {
     if (imported && await libraryItem(imported.id)) {
       await shellRequest('libraryRemoveExtension', { id: imported.id }).catch(() => {});

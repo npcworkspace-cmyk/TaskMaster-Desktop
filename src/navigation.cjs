@@ -16,6 +16,11 @@ function webUrl(raw) {
   return url.href;
 }
 
+function systemWebLink(raw) {
+  if (typeof raw !== 'string' || raw.length > 65536 || !/^https?:\/\//i.test(raw)) return;
+  try { return webUrl(raw); } catch { return undefined; }
+}
+
 function addressUrl(raw) {
   const input = typeof raw === 'string' ? raw.trim() : '';
   if (!input) throw Error('请输入网址或搜索词。');
@@ -62,4 +67,4 @@ function navigationFailure(cause) {
   return message + '（' + code + '）';
 }
 
-module.exports = { addressUrl, navigationFailure, webUrl };
+module.exports = { addressUrl, navigationFailure, systemWebLink, webUrl };

@@ -285,28 +285,30 @@ class JobManager {
     }
   }
 
-  async resume({ id, jobId } = {}, { verifiedHandoff } = {}) {
-    this.checkGate(id, verifiedHandoff);
+  async resume({ id, jobId } = {}, { verifiedHandoff, priorApproval } = {}) {
+    this.checkGate(id, verifiedHandoff, priorApproval);
     if (this.owns(id)) throw new Error('当前窗口已有后台任务。');
     const record = this.records.get(jobId);
     if (!record || record.windowId !== id || !RESUMABLE_STATES.has(record.status)) {
       throw new Error('找不到此窗口可继续的后台任务。');
     }
+    const profileId = record.profileId || this.profileForWindow(id);
     const checkProfile = () => {
-      if (record.profileId && this.profileForWindow(id) !== record.profileId) {
+      if (this.profileForWindow(id) !== profileId) {
         throw new Error('当前窗口的 Profile 已切换，请返回原 Profile。');
       }
-      return this.checkGate(id, verifiedHandoff);
+      return this.checkGate(id, verifiedHandoff, priorApproval);
     };
     checkProfile();
-    if (record.checkpoint === null) throw new Error('此任务没有已保存的断点。');
+    if (record.checkpoint == null) throw new Error('此任务没有已保存的断点。');
     const pending = Promise.withResolvers();
     this.pending.set(id, pending.promise);
     try {
       const source = await readScript(this.scriptFile(jobId), checkProfile);
-      const expectedHash = this.scriptCopies.get(jobId);
+      const expectedHash = this.scriptCopies.get(jobId) || (/^[a-f0-9]{64}$/.test(record.scriptHash) ? record.scriptHash : undefined);
       if (expectedHash && hashScript(source) !== expectedHash) throw new Error('保存的脚本版本已发生变化。');
       const engine = checkProfile();
+      record.profileId = profileId;
       record.status = 'running';
       record.error = null;
       await this.save(record);
@@ -339,11 +341,11 @@ class JobManager {
 
   scriptFile(id) { return path.join(this.directory(id), 'script.mjs'); }
 
-  checkGate(id, verifiedHandoff) {
+  checkGate(id, verifiedHandoff, priorApproval) {
     if (this.closing) throw new Error('TaskMaster Desktop 正在关闭。');
     const window = typeof id === 'string' && id ? this.getWindow(id) : null;
     if (!window) throw new Error('找不到指定的浏览器窗口。');
-    if (window.batchEnabled !== true) throw new Error('请先将此 Profile 切换到「批量采集」。');
+    if (window.batchEnabled !== true && priorApproval !== true) throw new Error('请先将此 Profile 切换到「批量采集」。');
     if (window.handoff?.verification && window.handoff.verification !== verifiedHandoff) {
       throw new Error('请先完成人工验证再启动后台任务。');
     }

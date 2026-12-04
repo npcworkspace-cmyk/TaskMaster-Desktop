@@ -172,11 +172,13 @@ Agent 可以用 `browser_request_collection` 留下应用内提醒，回执提�
 
 先用 MCP 的路由指引判断采集方式。当前页面的字段用 `browser_extract`，用返回的 `next` 作为下一次 `offset`。页面自己加载的 JSON 用 `browser_feed`。多张公开网页优先用 `browser_crawl`。仅复杂离线步骤使用 MJS。MCP 资源 `taskmaster://docs/job-contract` 提供可运行模板、参数及断点契约。提交后用 `browser_wait_job` 等待，再用 `browser_job_result` 读可分页的 JSON 结果。
 
-「后台任务」里的「最近 MJS 版本」按 Profile 和任务保留最多五个不同的可用版本。任务结束 30 天后可以清理已归档的脚本副本。清理会保留任务记录、采集结果及仍用于恢复断点的脚本。可以从选中的版本重新启动，也可以用 `script-versions` 和 `rerun-script` 操作。
+最近 MJS 版本按 Profile 和任务保留最多五个不同的可用版本，Agent 可以用 `browser_script_versions` 查看。任务结束 30 天后可以清理已归档的脚本副本。清理会保留任务记录、采集结果及仍用于恢复断点的脚本。
 
-对应 Profile 开启「批量采集」后，可用一次 `browser_resume_job`（参数 `id` 和 `jobId`）恢复有保存断点的任务。短命令为 `taskmaster.cmd resume-job <窗口ID> <任务ID>`。
+软件重启后，在 Agent 对话中说「继续某个采集任务」即可。Agent 用 `browser_jobs` 找到匹配的任务，再用 `browser_resume_job` 传入 `jobId`，在原 Profile 恢复已批准任务的断点。
 
 Agent 选择 `render:"http"` 并指定 URL，就能直接处理公开 HTML、JSON 和文本。对必须执行 JavaScript 的网页可选 `render:"browser"`，设 `readySelector` 来等待数据就绪。两种采集都使用独立会话。登录页面可在已有 Profile 的标签页直接用 `extract` 和 `feed`。完整结果保存在 NDJSON，`crawl-rows` 用行游标分页。
+
+采集默认使用快速策略。Chromium 快速档跳过顶层网页的音视频请求，保留脚本、样式、图片和内嵌页面。明确的数据就绪信号遗漏且本次确实过滤过媒体时，软件会用完整资源重试一次。指定「只能快速采集」会固定快速策略，「谨慎采集」会保留网页资源并降低并发。可见的人工验证会在原 Chromium 采集窗口打开，由用户操作。
 
 ```powershell
 $crawlConfig = @{ seeds = @('https://your-site.example/feed.json'); render = 'http'; maxPages = 10; concurrency = 4 } | ConvertTo-Json -Compress

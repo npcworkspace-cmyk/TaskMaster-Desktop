@@ -18,7 +18,6 @@
       <button class="overview-button" id="overviewLink" type="button" aria-current="page">
         <span class="grid-mark" aria-hidden="true"></span><span>主页</span>
       </button>
-      <button id="gmailShortcut" class="top-button gmail-shortcut" type="button" title="在当前 Profile 的新标签页打开 Gmail" hidden><svg class="chrome-icon" viewBox="0 0 20 20" aria-hidden="true"><rect x="3" y="5" width="14" height="10" rx="2"/><path d="m4 6 6 4.5L16 6"/></svg><span>Gmail</span></button>
       <div id="tabStrip" class="tab-strip" hidden>
         <div id="tabList" class="tab-list" role="list" aria-label="当前 Profile 的标签页" hidden></div>
         <button id="tabNew" class="icon add-tab" type="button" aria-label="在当前 Profile 新建标签页" title="在当前 Profile 新建标签页" hidden><svg class="chrome-icon" viewBox="0 0 20 20" aria-hidden="true"><path d="M10 4.5v11M4.5 10h11"/></svg></button>
@@ -29,7 +28,6 @@
       <button class="top-button" id="sharedBookmarksLink" type="button" aria-controls="bookmarksPage">书签</button>
       <button class="top-button" id="historyLink" type="button" aria-controls="historyPage">历史记录</button>
       <button class="top-button" id="passwordLink" type="button">密码中心</button>
-      <button class="top-button" id="jobsLink" type="button">后台任务</button>
     </nav>
   </header>
   <section id="tabPicker" class="tab-picker" aria-labelledby="tabPickerTitle" popover="auto">
@@ -46,6 +44,7 @@
       </div>
     </header>
     <div class="home-actions">
+      <button id="setDefaultBrowser" class="quiet" type="button" hidden>设为默认浏览器</button>
       <button id="browserImportLink" class="quiet" type="button" aria-controls="browserImportPage">导入浏览器数据</button>
       <button id="libraryLink" class="quiet" type="button" aria-controls="libraryPanel">扩展和书签</button>
       <button id="cleanupLink" class="quiet" type="button" aria-controls="cleanupPanel">清理文件</button>
@@ -59,10 +58,12 @@
   <main id="focused" hidden>
     <span class="activity-robot" aria-hidden="true"><span class="robot-track"><span class="robot-body"></span></span></span>
     <header class="toolbar" aria-label="浏览器工具栏">
-      <div class="browser-nav" role="group" aria-label="页面导航">
-        <button id="minimize" class="icon" type="button" aria-label="返回 Profile 总览" title="返回 Profile 总览"><span class="grid-mark" aria-hidden="true"></span></button>
-        <button id="back" class="icon" type="button" aria-label="返回上一页" title="返回上一页"><svg class="chrome-icon" viewBox="0 0 20 20" aria-hidden="true"><path d="M15.5 10h-11m4.6-4.5L4.5 10l4.6 4.5"/></svg></button>
-        <button id="reload" class="icon" type="button" aria-label="刷新网页" title="刷新网页"><svg class="chrome-icon" viewBox="0 0 20 20" aria-hidden="true"><path d="M15.8 8a6 6 0 1 0 .2 3.6M15.8 4.3V8H12"/></svg></button>
+      <div class="toolbar-leading">
+        <button id="minimize" class="quiet workspace-overview" type="button" aria-controls="overview"><span class="grid-mark" aria-hidden="true"></span>返回总览</button>
+        <div class="browser-nav" role="group" aria-label="页面导航">
+          <button id="back" class="icon" type="button" aria-label="返回上一页" title="返回上一页"><svg class="chrome-icon" viewBox="0 0 20 20" aria-hidden="true"><path d="M15.5 10h-11m4.6-4.5L4.5 10l4.6 4.5"/></svg></button>
+          <button id="reload" class="icon" type="button" aria-label="刷新网页" title="刷新网页"><svg class="chrome-icon" viewBox="0 0 20 20" aria-hidden="true"><path d="M15.8 8a6 6 0 1 0 .2 3.6M15.8 4.3V8H12"/></svg></button>
+        </div>
       </div>
       <form id="addressForm" class="address">
         <label class="sr" for="address">搜索或输入网址</label>
@@ -367,12 +368,6 @@
     </form>
   </section>
 
-  <section id="jobsPage" class="settings-page" data-settings-page hidden aria-labelledby="jobsTitle">
-    <div class="modal-header"><h1 id="jobsTitle">后台任务</h1></div>
-    <div id="jobList"></div>
-    <button id="scriptHistoryLink" class="quiet" type="button">最近 MJS 版本</button>
-    <p class="feedback" data-notice role="status" hidden></p>
-  </section>
 <section id="passwordEditPage" class="settings-page" data-settings-page aria-labelledby="passwordEditTitle" hidden>    <form id="passwordForm" class="settings-form">
       <h1 id="passwordEditTitle">新增密码</h1>
       <label for="passwordOrigin">网站地址</label><input id="passwordOrigin" type="url" required placeholder="https://example.com">
@@ -384,11 +379,6 @@
       <h1 id="passwordRevealTitle">已保存的密码</h1><label for="revealedValue">密码</label>
       <input type="text" id="revealedValue" readonly autocomplete="off" spellcheck="false">
       <footer><button type="button" id="passwordHide" class="quiet">返回密码中心</button></footer>
-    </section>
-    <section id="scriptHistory" class="settings-page" data-settings-page aria-labelledby="scriptHistoryTitle" hidden>
-      <h1 id="scriptHistoryTitle">最近 MJS 版本</h1>
-      <label class="field">浏览窗口<select id="scriptWindow"></select></label>
-      <div id="scriptVersions"></div>
     </section>
     </div>
   </main>

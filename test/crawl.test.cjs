@@ -9,14 +9,14 @@ const http = require('node:http');
 const { setTimeout: delay } = require('node:timers/promises');
 const { CrawlManager } = require('../src/crawl.cjs');
 
-async function until(check, limit = 5000) {
+async function until(check, limit = 5000, describeTimeout = () => 'Crawl state did not settle') {
   const stop = Date.now() + limit;
   while (Date.now() < stop) {
     const value = await check();
     if (value) return value;
     await delay(20);
   }
-  assert.fail('Crawl state did not settle');
+  assert.fail(describeTimeout());
 }
 
 async function fixture(t, route, options) {
@@ -47,10 +47,14 @@ function json(response, body) {
 }
 
 function completed(manager, id) {
+  // Completion includes durable disk writes, which can queue behind other test files on CI.
+  const settleLimit = 15_000;
+  let last;
   return until(() => {
-    const row = manager.list().find((job) => job.id === id);
-    return row && !['running', 'stopping'].includes(row.status) && row;
-  });
+    last = manager.list().find((job) => job.id === id);
+    return last && !['running', 'stopping'].includes(last.status) && last;
+  }, settleLimit, () => `Crawl ${id} did not finish within ${settleLimit}ms ` +
+    `(${last?.status || 'not listed'}, ${last?.progress?.done ?? 0} committed rows)`);
 }
 
 test('manual per-window gate, streamed JSON and HTML, scoped links and redirects', async (t) => {
@@ -101,7 +105,7 @@ test('manual per-window gate, streamed JSON and HTML, scoped links and redirects
   assert.equal(rows.find((row) => row.url.endsWith('/site/index')).data.access_token, '[已隐藏]');
   assert.match(rows.find((row) => row.url.endsWith('/site/jump')).error, /超出采集范围/);
   assert.match(rows.find((row) => row.url.endsWith('/site/large')).error, /字节上限/);
-  assert.deepEqual(crawler.summaries('a')[0].project, { render: 'http', seedCount: 1, maxPages: 10, concurrency: 8 });
+  assert.deepEqual(crawler.summaries('a')[0].project, { render: 'http', strategy: 'auto', seedCount: 1, maxPages: 10, concurrency: 8 });
   await assert.rejects(crawler.rows({ id: 'b', jobId: job.id }), /找不到/);
 });
 
@@ -197,8 +201,10 @@ test('resume repairs an incomplete WAL tail and ignores stale metadata without c
     const value = Number(req.url.split('/').pop());
     setTimeout(() => json(res, { value, next: value < 6 ? '/rows/' + (value + 1) : null }), 100);
   });
+  windows.a.profileId = 'original-test-profile';
   const job = await crawler.submit({ id: 'a', project: {
     seeds: [base + '/rows/1'], scope: [base + '/rows'], followLinks: true, maxPages: 6, concurrency: 1,
+    purpose: 'Weekly report collection',
   } });
   await until(() => crawler.list('a')[0].progress.done >= 2);
   const stopped = await crawler.stop(job.id);
@@ -214,12 +220,17 @@ test('resume repairs an incomplete WAL tail and ignores stale metadata without c
   const recovered = create();
   t.after(() => recovered.close());
   assert.equal(recovered.list('a')[0].status, 'interrupted');
+  assert.equal(recovered.summaries('a')[0].purpose, 'Weekly report collection');
+  assert.equal(recovered.summaries('a')[0].profileId, 'original-test-profile');
   windows.b.collectionEnabled = true;
   await assert.rejects(recovered.resume({ id: 'b', jobId: job.id }), /找不到此窗口/);
   windows.a.collectionEnabled = false;
   await assert.rejects(recovered.resume({ id: 'a', jobId: job.id }), /打开采集模式/);
-  windows.a.collectionEnabled = true;
-  await recovered.resume({ id: 'a', jobId: job.id });
+  windows.a.profileId = 'other-test-profile';
+  await assert.rejects(recovered.resume({ id: 'a', jobId: job.id }, { priorApproval: true }), /返回原 Profile/);
+  windows.a.profileId = 'original-test-profile';
+  await recovered.resume({ id: 'a', jobId: job.id }, { priorApproval: true });
+  assert.equal(windows.a.collectionEnabled, false, 'resume does not change the Profile mode');
   const finish = await completed(recovered, job.id);
   assert.equal(finish.status, 'completed', finish.error);
   const { rows } = await recovered.rows({ id: 'a', jobId: job.id });
@@ -289,4 +300,62 @@ test('only invokes the explicitly selected Chromium bridge and checks the bridge
   assert.equal(calls[0].requestTimeoutMs, 4000);
   assert.equal(calls[0].readySelector, '.data');
   assert.equal(counts.size, 0);
+});
+
+test('fast starts immediately, compatibility repair persists per origin and strict fast never switches', async t => {
+  const calls = [];
+  const { crawler, base } = await fixture(t, (_req, res) => json(res, {}), {
+    browserPage: async ({ url, strategy }) => {
+      const label = new URL(url).pathname;
+      calls.push([label, strategy]);
+      if (strategy === 'fast' && ['/dependent', '/strict'].includes(label)) {
+        throw Object.assign(Error('Required content did not load'), { code: 'readiness_timeout', mediaBlocked: true });
+      }
+      if (label === '/denied') return { url, status: 403 };
+      return { url, status: 200, text: 'Verified page data', links: [] };
+    },
+  });
+  const crawl = async (paths, strategy) => {
+    const job = await crawler.submit({ id: 'a', project: {
+      seeds: paths.map(label => base + label), render: 'browser', strategy, readySelector: '.data',
+      concurrency: 1, maxPages: paths.length, retries: 0,
+    } });
+    await completed(crawler, job.id);
+    return (await crawler.rows({ id: 'a', jobId: job.id })).rows;
+  };
+  const rows = await crawl(['/dependent', '/next']);
+  assert.deepEqual(calls.splice(0), [['/dependent', 'fast'], ['/dependent', 'cautious'], ['/next', 'cautious']]);
+  assert.equal(rows[0].attempts, 2);
+  assert.equal(rows[0].fallbackReason, 'media_filtered_readiness_timeout');
+  assert.equal(rows[1].strategy, 'cautious');
+  assert.equal((await crawl(['/strict'], 'fast'))[0].attempts, 1);
+  assert.equal((await crawl(['/denied']))[0].status, 403);
+  assert.equal((await crawl(['/normal'], 'cautious'))[0].strategy, 'cautious');
+  assert.deepEqual(calls, [['/strict', 'fast'], ['/denied', 'fast'], ['/normal', 'cautious']]);
+});
+
+test('pauses the frontier during manual verification and preserves a checkpoint when observation ends', async t => {
+  const calls = [];
+  const release = Promise.withResolvers();
+  const { crawler, base } = await fixture(t, (_req, res) => json(res, {}), {
+    browserPage: async ({ url, onVerification, signal }) => {
+      calls.push(url);
+      onVerification({ url, state: 'watching' });
+      await Promise.race([release.promise, delay(10_000, undefined, { signal, ref: false })]);
+      onVerification({ url, state: 'expired' });
+      throw Object.assign(Error('Verification ended'), { code: 'verification_required' });
+    },
+  });
+  const job = await crawler.submit({ id: 'a', project: {
+    seeds: [base + '/manual', base + '/next'], render: 'browser', retries: 4, concurrency: 1,
+  } });
+  await until(() => crawler.summaries()[0]?.verification?.state === 'watching');
+  assert.deepEqual(calls, [base + '/manual']);
+  release.resolve();
+  const terminal = await completed(crawler, job.id);
+  assert.equal(terminal.status, 'interrupted');
+  assert.equal(terminal.verification.state, 'expired');
+  assert.equal(terminal.hasCheckpoint, true);
+  assert.equal(terminal.progress.done, 0);
+  assert.equal(calls.length, 1);
 });
