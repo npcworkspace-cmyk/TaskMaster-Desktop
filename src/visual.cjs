@@ -2,6 +2,12 @@
 
 const MAX_IMAGE_BYTES = 160 * 1024;
 const MAX_IMAGE_SIDE = 1280;
+const MAX_LONG_IMAGE_HEIGHT = 4096;
+const MAX_DOCUMENT_SIDE = 16_384;
+const MAX_DOCUMENT_PIXELS = 24_000_000;
+const MIN_VIEWPORT_SIDE = 320;
+const MAX_VIEWPORT_WIDTH = 1920;
+const MAX_VIEWPORT_HEIGHT = 1600;
 const DEFAULT_IMAGE_BYTES = 96 * 1024;
 const DEFAULT_IMAGE_SIDE = 768;
 const SCREENSHOT_TIMEOUT_MS = 3000;
@@ -32,6 +38,22 @@ function clipToViewport(rect, viewport) {
   const bottom = Math.min(height, rect.y + rect.height);
   if (right <= x || bottom <= y) throw captureError('capture_not_visible', 'The selected region is outside the viewport');
   return { x, y, width: right - x, height: bottom - y };
+}
+
+function validViewportOptions({ width, height, reset } = {}) {
+  if (reset === true) return width === undefined && height === undefined;
+  return reset === undefined && Number.isInteger(width) && width >= MIN_VIEWPORT_SIDE && width <= MAX_VIEWPORT_WIDTH &&
+    Number.isInteger(height) && height >= MIN_VIEWPORT_SIDE && height <= MAX_VIEWPORT_HEIGHT;
+}
+
+function boundedDocument(rect) {
+  if (!rect || ![rect.x, rect.y, rect.width, rect.height].every(Number.isFinite) || rect.width <= 0 || rect.height <= 0) {
+    throw captureError('capture_invalid', 'The page has no available document bounds');
+  }
+  if (rect.width > MAX_DOCUMENT_SIDE || rect.height > MAX_DOCUMENT_SIDE || rect.width * rect.height > MAX_DOCUMENT_PIXELS) {
+    throw captureError('capture_limit', 'The document is too large for a full-page screenshot. Capture a viewport or a crop.');
+  }
+  return rect;
 }
 
 function jpegDimensions(buffer) {
@@ -92,11 +114,13 @@ async function copyParkedRegion(contents, rect, viewport, deadline) {
 }
 
 async function captureRegion({ engine, options = {} }) {
-  const { ref, rect: requested, revision } = options;
+  const { ref, rect: requested, revision, fullPage } = options;
   if (typeof revision !== 'string' || !revision || revision.length > 128 ||
+      (fullPage !== undefined && typeof fullPage !== 'boolean') ||
+      (fullPage && (ref !== undefined || requested !== undefined)) ||
       (ref !== undefined && requested !== undefined) ||
       (ref !== undefined && (typeof ref !== 'string' || !ref || ref.length > 128))) {
-    throw captureError('capture_invalid', 'Provide the current revision and at most one ref or rect');
+    throw captureError('capture_invalid', 'Provide the current revision and at most one of fullPage, ref or rect');
   }
   if (requested && ![requested.x, requested.y, requested.width, requested.height].every(Number.isFinite)) {
     throw captureError('capture_invalid', 'Crop coordinates must be finite numbers');
@@ -106,15 +130,16 @@ async function captureRegion({ engine, options = {} }) {
   }
   let quality = bounded(options.quality, 60, 35, 85, 'quality');
   const maxWidth = bounded(options.maxWidth, DEFAULT_IMAGE_SIDE, 16, MAX_IMAGE_SIDE, 'maxWidth');
-  const maxHeight = bounded(options.maxHeight, DEFAULT_IMAGE_SIDE, 16, MAX_IMAGE_SIDE, 'maxHeight');
+  const maxHeight = bounded(options.maxHeight, fullPage ? 2048 : DEFAULT_IMAGE_SIDE, 16,
+    fullPage ? MAX_LONG_IMAGE_HEIGHT : MAX_IMAGE_SIDE, 'maxHeight');
   const maxBytes = bounded(options.maxBytes, DEFAULT_IMAGE_BYTES, 4096, MAX_IMAGE_BYTES, 'maxBytes');
 
   const resolved = await engine.resolveCaptureRegion(options);
   if (resolved?.revision !== revision) throw captureError('stale_ref', 'Read the latest snapshot before capturing');
   const { viewport, scroll, verify } = resolved;
-  const rect = clipToViewport(resolved.rect, viewport);
-  const scrollX = scroll?.x ?? viewport.pageX ?? 0;
-  const scrollY = scroll?.y ?? viewport.pageY ?? 0;
+  const rect = fullPage ? boundedDocument(resolved.rect) : clipToViewport(resolved.rect, viewport);
+  const scrollX = fullPage ? 0 : scroll?.x ?? viewport.pageX ?? 0;
+  const scrollY = fullPage ? 0 : scroll?.y ?? viewport.pageY ?? 0;
   const x = scrollX + rect.x;
   const y = scrollY + rect.y;
   if (![x, y].every(Number.isFinite)) throw captureError('capture_invalid', 'Invalid viewport position');
@@ -123,7 +148,7 @@ async function captureRegion({ engine, options = {} }) {
   const dpr = Number.isFinite(resolved.dpr) && resolved.dpr >= 1 ? resolved.dpr : 1;
   let scale = Math.min(1, maxWidth / (dpr * rect.width), maxHeight / (dpr * rect.height));
   const deadline = performance.now() + SCREENSHOT_TIMEOUT_MS;
-  let tryParked = engine.presented === false && typeof engine.contents?.capturePage === 'function';
+  let tryParked = !fullPage && !options.preferCDP && engine.presented === false && typeof engine.contents?.capturePage === 'function';
   let image;
   for (let attempt = 0; attempt < 3; attempt++) {
     await verify?.();
@@ -147,7 +172,7 @@ async function captureRegion({ engine, options = {} }) {
       data = raster.toJPEG(quality).toString('base64');
     } else {
       ({ data } = await beforeDeadline(() => send('Page.captureScreenshot', {
-        format: 'jpeg', quality, fromSurface: true, captureBeyondViewport: false, optimizeForSpeed: true,
+        format: 'jpeg', quality, fromSurface: true, captureBeyondViewport: Boolean(fullPage), optimizeForSpeed: true,
         clip: { x, y, width: rect.width, height: rect.height, scale },
       }), deadline));
     }
@@ -161,9 +186,9 @@ async function captureRegion({ engine, options = {} }) {
     const { width, height } = dimensions;
     const bytes = buffer.length;
     if (width <= maxWidth && height <= maxHeight && bytes <= maxBytes) {
-      const captureId = engine.rememberVisualCapture?.({ revision, rect, width, height, verify });
+      const captureId = fullPage ? undefined : engine.rememberVisualCapture?.({ revision, rect, width, height, verify });
       return { type: 'image', mimeType: 'image/jpeg', data, width, height, bytes, revision, rect, ...(captureId && { captureId }),
-        ...(ref ? { ref } : {}) };
+        ...(ref && { ref }), ...(fullPage && { fullPage: true }) };
     }
     const ratio = Math.min(maxWidth / width, maxHeight / height, Math.sqrt(maxBytes / bytes));
     scale *= 0.9 * ratio;
@@ -172,4 +197,5 @@ async function captureRegion({ engine, options = {} }) {
   throw captureError('capture_limit', 'The region could not fit the image limits. Use a smaller crop.');
 }
 
-module.exports = { MAX_IMAGE_BYTES, MAX_IMAGE_SIDE, captureRegion, jpegDimensions };
+module.exports = { MAX_IMAGE_BYTES, MAX_IMAGE_SIDE, MAX_LONG_IMAGE_HEIGHT, MIN_VIEWPORT_SIDE, MAX_VIEWPORT_WIDTH,
+  MAX_VIEWPORT_HEIGHT, validViewportOptions, captureRegion, jpegDimensions };

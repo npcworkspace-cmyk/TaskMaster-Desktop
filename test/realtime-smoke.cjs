@@ -91,7 +91,7 @@ async function checkRealtimeOutcomes({ dispatch, windows }) {
     assert.equal(satisfied.outcome.state, 'already_satisfied');
     assert.equal(satisfied.outcome.dispatched, false);
     assert.equal(await browser.executeJavaScript("document.querySelector('#pause').dataset.count"), '1');
-    await assert.rejects(dispatch('batch', { id: correct.id, steps: [{ type: 'reload' }, { type: 'reload' }] }), /每次执行一个动作/);
+    await assert.rejects(dispatch('batch', { id: correct.id, steps: [{ type: 'reload' }, { type: 'reload' }] }), /名称明确的填表动作/);
 
     const changed = await open('changed');
     const changedRead = await find(changed.id);

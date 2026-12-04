@@ -11,15 +11,17 @@ const { parseArgs } = require('node:util');
 const { HOST, ROUTE, MAX_REQUEST, MAX_RESPONSE, CLICK_MATCH_ROLES, PROFILE_VALUE_LIMIT, COLLECTION_REASON_LIMIT,
   agentName: sanitizeAgentName, defaultEndpointFile } = require('../src/gateway.cjs');
 const { createEndpointResolver, desktopLauncher } = require('../src/client-wake.cjs');
-const { MAX_IMAGE_BYTES, MAX_IMAGE_SIDE } = require('../src/visual.cjs');
+const { MAX_IMAGE_BYTES, MAX_IMAGE_SIDE, MAX_LONG_IMAGE_HEIGHT, MIN_VIEWPORT_SIDE, MAX_VIEWPORT_WIDTH,
+  MAX_VIEWPORT_HEIGHT } = require('../src/visual.cjs');
+const { MAX_READ: MAX_PAGE_ERRORS_READ } = require('../src/page-errors.cjs');
 const { MAX_UPLOAD_FILES, MAX_UPLOAD_PATH, validUploadPaths } = require('../src/file-upload.cjs');
 const { alternatePointerTypes, coordinateTypes, pressKeys } = require('../src/realtime-input.cjs');
 const { currentFocusActions, MAX_FOCUS_TEXT } = require('../src/focus-input.cjs');
+const { FORM_TARGET_ROLES, MAX_FORM_STEPS, MAX_FORM_TEXT, MAX_FORM_OPTION, validFormBatch } = require('../src/form-batch.cjs');
 const { mcpGuides } = require('./mcp-guides.cjs');
 const { version } = require('../package.json');
 
 const PROTOCOLS = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05'];
-const MAX_BATCH_STEPS = 1;
 const TASK_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,79}$/;
 const coordinateCommands = { 'click-at': 'clickAt', 'hover-at': 'hoverAt', drag: 'drag', 'wheel-at': 'wheelAt' };
 const RECEIPT_COMMANDS = new Set(['wait', 'click', 'click-match', 'set-checked', 'upload', 'upload-chooser', 'fill', 'press',
@@ -91,6 +93,26 @@ const actionProperties = {
   ] },
 };
 
+const formValues = {
+  text: { ...actionProperties.text, maxLength: MAX_FORM_TEXT },
+  option: { oneOf: ['value', 'label'].map(key => ({
+    type: 'object', additionalProperties: false, required: [key],
+    properties: { [key]: { type: 'string', maxLength: MAX_FORM_OPTION, ...(key === 'label' && { minLength: 1 }) } },
+  })) },
+  checked: boolean,
+};
+const formStep = (type, property) => ({
+  type: 'object', additionalProperties: false, required: ['type', 'match', property],
+  properties: {
+    type: { const: type },
+    match: { type: 'object', additionalProperties: false, required: ['name', 'role'], properties: {
+      name: { type: 'string', minLength: 1, maxLength: 200 }, role: { enum: FORM_TARGET_ROLES[type] },
+      context: groupName, frameId: { ...frameId, maxLength: 128 },
+    } },
+    [property]: formValues[property],
+  },
+});
+
 const project = {
   type: 'object', additionalProperties: false,
   required: ['background', 'customLogic', 'purpose', 'range', 'stop', 'output', 'recovery'],
@@ -121,7 +143,8 @@ const tools = [
   tool('browser_open', 'open', 'Open a temporary tab owned by this MCP connection. Use a unique taskId for each user task, including in concurrent chats. Choose an existing Profile or name a new one.', {
     url: string,
     profile: { type: 'string', minLength: 1, maxLength: PROFILE_VALUE_LIMIT, description: 'Existing profile name or ID' },
-    newProfile: { type: 'string', minLength: 1, maxLength: PROFILE_VALUE_LIMIT, description: 'New profile name' },
+    newProfile: { type: 'string', minLength: 1, maxLength: PROFILE_VALUE_LIMIT, description: 'Name of a new persistent Profile.' },
+    ephemeral: { type: 'boolean', description: 'Use a task-local in-memory Profile. Requires taskId, and omit profile and newProfile. Finish the task to release it.' },
     taskId,
   }),
   tool('browser_close', 'close', 'Close one finished tab by ID. Active jobs, resumable checkpoints, verification, downloads and pages that ask to keep unsaved changes are protected.', { id }, ['id']),
@@ -149,15 +172,26 @@ const tools = [
   tool('browser_wait', 'wait', 'Wait for text, a URL, selector state, a download, or a scene change since an observe or find cacheKey.', {
     id, condition: waitCondition, frameId, timeoutMs: integer(1, 30000), since: string, scope: string, limit: integer(1, 120), geometry, receiptOnly,
   }, ['id', 'condition'], true),
-  tool('browser_capture', 'capture', 'Capture one visible viewport JPEG. Set ref or a top-viewport CSS rect to crop. Reuse captureId with image-pixel coordinates for visual actions.', {
+  tool('browser_capture', 'capture', 'Capture a viewport JPEG and reuse captureId with image-pixel coordinates. Use ref or a top-viewport CSS rect to crop. Use fullPage alone for a bounded document JPEG without a coordinate action ID.', {
     id, ref: string, rect: crop, revision: string, quality: integer(35, 85), maxWidth: integer(16, MAX_IMAGE_SIDE),
-    maxHeight: integer(16, MAX_IMAGE_SIDE), maxBytes: integer(4096, MAX_IMAGE_BYTES),
+    fullPage: { type: 'boolean', description: 'Capture the rendered document without scrolling. Exclusive with ref and rect.' },
+    maxHeight: { ...integer(16, MAX_LONG_IMAGE_HEIGHT), description: 'Pixel limit. Heights over 1280 require fullPage.' },
+    maxBytes: integer(4096, MAX_IMAGE_BYTES),
     frameId: { ...frameId, description: 'Top frame ID only. Use a top-page rect for cross-process frames.' },
   }, ['id', 'revision'], true),
+  tool('browser_set_viewport', 'setViewport', 'Set the current tab’s responsive layout with both width and height in CSS pixels, or reset it to the native window size. Obtain a fresh snapshot and capture after changing size.', {
+    id, width: integer(MIN_VIEWPORT_SIDE, MAX_VIEWPORT_WIDTH), height: integer(MIN_VIEWPORT_SIDE, MAX_VIEWPORT_HEIGHT),
+    reset: { type: 'boolean', const: true, description: 'Restore the native window size. Omit width and height.' },
+  }, ['id']),
   tool('browser_diagnostic', 'diagnostic', 'Read a local failure diagnostic by the ID returned in diagnostic.id. Returns up to five action summaries with no typed values. Records expire after 15 minutes or on app exit. Request image only when needed. Sensitive or unavailable views omit the image.', {
     id: { ...string, description: 'Opaque ID from a failed action or background job.' },
     image: { type: 'boolean', description: 'Include the local JPEG if one was retained.' },
   }, ['id'], true),
+  tool('browser_page_errors', 'pageErrors', 'On demand, observe same-origin console errors and HTTP 3xx–5xx subresource statuses for up to two minutes. Returns active, rows, next and dropped. Rows contain only status/method/resourceType or console category/line, with opaque route/source IDs when available. Pass next as after. Stop or navigate to discard the buffer.', {
+    id, mode: { enum: ['start', 'read', 'stop'] },
+    after: { ...integer(0, Number.MAX_SAFE_INTEGER), description: 'Read only. Pass next from the latest response to continue without repeats.' },
+    limit: { ...integer(1, MAX_PAGE_ERRORS_READ), description: 'Read only. Maximum rows, defaults to 8.' },
+  }, ['id', 'mode'], true),
   tool('browser_extract', 'extract', 'Read typed CSS-selected rows in the current tab. Returns rows, total count, and next. Pass next as offset with the same selector, fields, frame and revision until next is null.', {
     id, selector: string, fields, frameId, revision: string, limit: integer(1, 200),
     offset: { ...integer(0, Number.MAX_SAFE_INTEGER), description: 'Zero-based row offset. Use next from the preceding result.' },
@@ -193,11 +227,17 @@ const tools = [
       items: { type: 'string', minLength: 1, maxLength: MAX_UPLOAD_PATH },
       description: 'For upload or uploadChooser. Explicit absolute paths to regular local files, up to 100 MiB total. Selects files for a separate submission.' },
   }, ['id', 'type']),
-  tool('browser_batch', 'batch', 'Compatibility wrapper for one real-time action. Read its outcome before sending another action.', {
-    id, geometry,
-    steps: { type: 'array', minItems: 1, maxItems: MAX_BATCH_STEPS, items: {
-      type: 'object', properties: actionProperties, required: ['type'], additionalProperties: false,
-    } },
+  tool('browser_batch', 'batch', 'Apply up to five known form edits in one window. For multiple steps choose exact names and roles for fill, selectOption or setChecked. The batch stops at the first unsafe or unverified result and reports progress. Use browser_act for navigation or submission.', {
+    id, geometry, taskId,
+    steps: { type: 'array', minItems: 1, maxItems: MAX_FORM_STEPS,
+      if: { maxItems: 1 },
+      then: { items: { type: 'object', properties: actionProperties, required: ['type'], additionalProperties: false } },
+      else: { items: { oneOf: [
+        formStep('fill', 'text'),
+        formStep('selectOption', 'option'),
+        formStep('setChecked', 'checked'),
+      ] } },
+    },
   }, ['id', 'steps']),
   tool('browser_status', 'status', 'Check a window, its Profile collection mode, and its jobs.', { id }, ['id'], true),
   tool('browser_request_verification', 'requestVerification', 'Pause for human verification. Optionally attach an interruptible job ID so the app can resume its checkpoint on handback. Returns an after cursor.', {
@@ -236,7 +276,7 @@ const tools = [
 
 const toolsets = {
   interactive: new Set(['list', 'profiles', 'open', 'close', 'finishTask', 'service', 'requestCollection', 'waitCollection',
-    'observe', 'find', 'wait', 'capture', 'diagnostic', 'extract', 'feed', 'act', 'batch', 'status', 'requestVerification', 'waitHandoff']),
+    'observe', 'find', 'wait', 'capture', 'setViewport', 'diagnostic', 'extract', 'feed', 'pageErrors', 'act', 'batch', 'status', 'requestVerification', 'waitHandoff']),
   crawl: new Set(['list', 'profiles', 'open', 'close', 'finishTask', 'service', 'requestCollection', 'waitCollection',
     'feed', 'status', 'crawl', 'crawlRows', 'jobs', 'waitJob', 'diagnostic', 'resumeJob', 'stopJob', 'requestVerification', 'waitHandoff']),
   full: null,
@@ -276,9 +316,11 @@ function makeClient(endpointFile, { launch, identity: defaultIdentity } = {}) {
   let connectedEndpoint;
 
   async function send(action, args, identity = defaultIdentity, { connectedOnly = false, signal } = {}) {
+    signal?.throwIfAborted();
     const body = JSON.stringify({ action, args });
     if (Buffer.byteLength(body) > MAX_REQUEST) throw Error('Command exceeds the input limit');
     const endpoint = connectedOnly ? connectedEndpoint : await resolveEndpoint();
+    signal?.throwIfAborted();
     if (!endpoint) throw Error('There is no active TaskMaster Desktop connection');
     connectedEndpoint = endpoint;
     return new Promise((resolve, reject) => {
@@ -306,7 +348,8 @@ function makeClient(endpointFile, { launch, identity: defaultIdentity } = {}) {
           try {
             const data = JSON.parse(Buffer.concat(chunks, bytes).toString('utf8'));
             if (response.statusCode !== 200) {
-              reject(Object.assign(Error(data.error || 'Browser command failed'), { code: data.code, diagnostic: data.diagnostic }));
+              reject(Object.assign(Error(data.error || 'Browser command failed'),
+                { code: data.code, diagnostic: data.diagnostic, httpStatus: response.statusCode }));
             } else {
               resolve(data.result);
             }
@@ -335,7 +378,8 @@ async function serveMcp(client, input = process.stdin, output = process.stdout, 
   const taskBoundaries = new Map();
   const identity = { id: 'mcp-' + randomUUID(), name: agentName || 'MCP Agent' };
   let initialized = false;
-  let openedTab = false;
+  let mayOwnTabs = false;
+  let tabRequests = 0;
   let outputClosed = false;
   const closeOutput = () => {
     outputClosed = true;
@@ -354,15 +398,36 @@ async function serveMcp(client, input = process.stdin, output = process.stdout, 
 
   async function sendTaskBoundary(action, args) {
     const group = args.taskId;
-    const previous = taskBoundaries.get(group) || Promise.resolve();
-    const work = previous.catch(() => {}).then(() => client.send(action, args, identity));
-    taskBoundaries.set(group, work);
+    let state = taskBoundaries.get(group);
+    if (!state) {
+      state = { work: new Set(), barrier: Promise.resolve() };
+      taskBoundaries.set(group, state);
+    }
+    const finish = action === 'finishTask';
+    // A finish waits for this wave. New opens and actions wait behind that finish.
+    const ready = finish ? Promise.allSettled(state.work) : state.barrier;
+    const work = ready.then(async () => {
+      terminate?.throwIfAborted();
+      const options = terminate && { signal: terminate };
+      if (finish) return client.send(action, args, identity, options);
+      tabRequests += 1;
+      try {
+        const result = await client.send(action, args, identity, options);
+        mayOwnTabs = true;
+        return result;
+      } catch (error) {
+        // A transport or execution failure may follow a partially completed open.
+        if (error.httpStatus !== 400) mayOwnTabs = true;
+        throw error;
+      } finally { tabRequests -= 1; }
+    });
+    if (finish) state.barrier = work.then(() => {}, () => {});
+    state.work.add(work);
     try {
-      const data = await work;
-      if (action === 'open' && typeof data?.id === 'string' && data.id) openedTab = true;
-      return data;
+      return await work;
     } finally {
-      if (taskBoundaries.get(group) === work) taskBoundaries.delete(group);
+      state.work.delete(work);
+      if (!state.work.size) taskBoundaries.delete(group);
     }
   }
 
@@ -416,17 +481,22 @@ async function serveMcp(client, input = process.stdin, output = process.stdout, 
     try {
       const args = params.arguments ?? {};
       if (typeof args !== 'object' || Array.isArray(args)) return error(-32602, 'Expected a tool argument object');
-      const taskBoundary = entry.action === 'open' || entry.action === 'finishTask' || (entry.action === 'act' && args.taskId !== undefined);
+      const taskBoundary = entry.action === 'open' || entry.action === 'finishTask' ||
+        (['act', 'batch'].includes(entry.action) && args.taskId !== undefined);
       if (taskBoundary && args.taskId !== undefined && (typeof args.taskId !== 'string' || !TASK_ID.test(args.taskId))) {
         return error(-32602, 'Expected taskId to contain 1–80 letters, digits, hyphens or underscores, starting with a letter or digit');
       }
       if (entry.action === 'finishTask' && Object.keys(args).some(key => key !== 'taskId')) {
         return error(-32602, 'Only taskId is accepted when finishing a browser task');
       }
+      if (entry.action === 'open' && (args.ephemeral !== undefined && typeof args.ephemeral !== 'boolean' ||
+          args.ephemeral === true && (!args.taskId || args.profile !== undefined || args.newProfile !== undefined))) {
+        return error(-32602, 'Ephemeral Profiles require taskId and cannot be combined with profile or newProfile');
+      }
       const data = taskBoundary ? await sendTaskBoundary(entry.action, args)
         : await client.send(entry.action, entry.action === 'list' ? { limit: 20, ...args } : args, identity);
       if (data?.openedWindowId || (Array.isArray(data?.results) && data.results.some(result => result?.openedWindowId))) {
-        openedTab = true;
+        mayOwnTabs = true;
       }
       return result({ content: mcpContent(entry.action, data) });
     } catch (cause) {
@@ -451,7 +521,7 @@ async function serveMcp(client, input = process.stdin, output = process.stdout, 
     const settled = Promise.allSettled(pending);
     if (terminate) await Promise.race([settled, termination.promise.then(() => delay(1250, undefined, { ref: false }))]);
     else await settled;
-    if (openedTab) {
+    if (mayOwnTabs || tabRequests) {
       const signal = AbortSignal.timeout(terminate?.aborted ? 2500 : 5000);
       await client.send('disconnectTaskSession', {}, identity, { connectedOnly: true, signal }).catch(() => {});
     }
@@ -473,10 +543,12 @@ const usage = `TaskMaster Desktop browser commands
   observe <id> [--since <revision>] [--scope <text>] [--frame <frame-id>] [--limit <count>]
   find <id> <query> [--role <role>] [--scope <text>] [--frame <frame-id>] [--limit <count>] [--focused] [--exact] [--context <name>] [--task]
   wait <id> <text-or-json> [--frame <frame-id>] [--timeout <milliseconds>] [--since <revision>] [--scope <text>] [--limit <count>]
-  capture <id> [<ref> | --rect '<json>'] --revision <revision> [--frame <top-frame-id>] [--output <file>]
+  capture <id> [<ref> | --rect '<json>' | --full-page] --revision <revision> [--frame <top-frame-id>] [--output <file>]
+  viewport <id> <width> <height> | viewport <id> reset
     [--quality <number>] [--max-width <pixels>] [--max-height <pixels>] [--max-bytes <bytes>]
   extract <id> <selector> --fields '<json>' [--frame <frame-id>] [--offset <row>] [--limit <rows>] [--revision <revision>]
   feed <id> <start|read|stop> [--prefix <path>] [--after <cursor>] [--limit <rows>] [--max-bytes <bytes>]
+  errors <id> <start|read|stop> [--after <cursor>] [--limit <rows>]
   click <id> <ref> [--revision <revision>] [--wait-for <text-or-json>] [--scope <text>]
   click-match <id> <name> --role <${CLICK_MATCH_ROLES.join('|')}> [--context <name>] [--frame <frame-id>] --wait-for <text-or-json>
   set-checked <id> --name <name> --checked <true|false> [--context <name>] [--frame <frame-id>] [--receipt]
@@ -544,7 +616,7 @@ function conditionValue(condition, label) {
 function getCommand(command, positionals, values) {
   const [window, arg, text] = positionals;
   const withWindow = {
-    observe: 1, find: 2, wait: 2, extract: 2, feed: 2, crawl: 2, 'crawl-rows': 2,
+    observe: 1, find: 2, wait: 2, extract: 2, feed: 2, errors: 2, crawl: 2, 'crawl-rows': 2,
     click: 2, 'click-match': 2, 'set-checked': 1, fill: 3, press: 2, hover: 2, dblclick: 2, 'right-click': 2, 'select-option': 3, navigate: 2, back: 1,
     reload: 1, scroll: 1, batch: 2, status: 1, 'submit-job': 2, 'resume-job': 2, 'stop-job': 1,
     'request-verification': 2, 'wait-handoff': 1, 'wait-collection': 1, 'script-versions': 1, 'rerun-script': 2,
@@ -579,14 +651,23 @@ function getCommand(command, positionals, values) {
   }
   if (command === 'capture') {
     if (positionals.length < 1 || positionals.length > 2 || arg === '' ||
-        (arg !== undefined && values.rect !== undefined) || !values.revision) {
-      throw Error('capture needs a window ID, --revision and at most one ref or --rect');
+        (arg !== undefined && values.rect !== undefined) ||
+        (values['full-page'] && (arg !== undefined || values.rect !== undefined)) || !values.revision) {
+      throw Error('capture needs a window ID, --revision and at most one of ref, --rect and --full-page');
     }
     return [command, { id: window, ...(arg ? { ref: arg } : values.rect !== undefined ? { rect: objectValue(values.rect, '--rect') } : {}),
+      ...(values['full-page'] && { fullPage: true }),
       revision: values.revision, frameId: values.frame, quality: optionInteger(values.quality, '--quality', 35, 85),
       maxWidth: optionInteger(values['max-width'], '--max-width', 16, MAX_IMAGE_SIDE),
-      maxHeight: optionInteger(values['max-height'], '--max-height', 16, MAX_IMAGE_SIDE),
+      maxHeight: optionInteger(values['max-height'], '--max-height', 16, values['full-page'] ? MAX_LONG_IMAGE_HEIGHT : MAX_IMAGE_SIDE),
       maxBytes: optionInteger(values['max-bytes'], '--max-bytes', 4096, MAX_IMAGE_BYTES) }];
+  }
+  if (command === 'viewport') {
+    if (window && arg === 'reset' && positionals.length === 2) return ['setViewport', { id: window, reset: true }];
+    if (!window || positionals.length !== 3) throw Error('viewport needs a window ID and either width and height or reset');
+    return ['setViewport', { id: window,
+      width: optionInteger(arg, 'width', MIN_VIEWPORT_SIDE, MAX_VIEWPORT_WIDTH),
+      height: optionInteger(text, 'height', MIN_VIEWPORT_SIDE, MAX_VIEWPORT_HEIGHT) }];
   }
   if (Object.hasOwn(coordinateCommands, command)) {
     const expected = command === 'drag' ? 5 : 3;
@@ -635,6 +716,14 @@ function getCommand(command, positionals, values) {
       limit: optionInteger(values.limit, '--limit', 1, 20),
       maxBytes: optionInteger(values['max-bytes'], '--max-bytes', 512, 65536) }];
   }
+  if (command === 'errors') {
+    if (!['start', 'read', 'stop'].includes(arg)) throw Error('errors mode must be start, read or stop');
+    if (arg !== 'read' && (values.after !== undefined || values.limit !== undefined)) {
+      throw Error('Only errors read accepts --after and --limit');
+    }
+    return ['pageErrors', { ...args, mode: arg, after: optionInteger(values.after, '--after', 0, Number.MAX_SAFE_INTEGER),
+      limit: optionInteger(values.limit, '--limit', 1, MAX_PAGE_ERRORS_READ) }];
+  }
   if (command === 'crawl') return [command, { ...args, project: objectValue(arg, 'crawl project') }];
   if (command === 'crawl-rows') return ['crawlRows', { ...args, jobId: arg,
     after: optionInteger(values.after, '--after', 0, 5000), limit: optionInteger(values.limit, '--limit', 1, 100),
@@ -650,7 +739,8 @@ function getCommand(command, positionals, values) {
   if (command === 'rerun-script') return ['rerunScript', { id: window, jobId: arg }];
   if (command === 'batch') {
     const steps = jsonValue(arg, 'actions');
-    if (!Array.isArray(steps) || !steps.length || steps.length > MAX_BATCH_STEPS) throw Error(`Supply 1 to ${MAX_BATCH_STEPS} actions`);
+    if (!Array.isArray(steps) || !steps.length || steps.length > MAX_FORM_STEPS) throw Error(`Supply 1 to ${MAX_FORM_STEPS} actions`);
+    if (steps.length > 1 && !validFormBatch(steps)) throw Error('A multi-step batch only accepts exact named fill, selectOption and setChecked edits.');
     return [command, { ...args, steps }];
   }
   if (command === 'submit-job') {
@@ -705,7 +795,7 @@ async function runCli(argv = process.argv.slice(2)) {
       direction: { type: 'string' }, amount: { type: 'string' }, op: { type: 'string' },
       'delta-x': { type: 'string' }, 'delta-y': { type: 'string' }, focus: { type: 'boolean' },
       role: { type: 'string' }, timeout: { type: 'string' }, rect: { type: 'string' }, capture: { type: 'string' }, quality: { type: 'string' },
-      'max-width': { type: 'string' }, 'max-height': { type: 'string' }, 'max-bytes': { type: 'string' },
+      'max-width': { type: 'string' }, 'max-height': { type: 'string' }, 'max-bytes': { type: 'string' }, 'full-page': { type: 'boolean' },
       fields: { type: 'string' }, after: { type: 'string' }, offset: { type: 'string' },
       'no-links': { type: 'boolean' }, 'max-text-chars': { type: 'string' },
       prefix: { type: 'string' }, output: { type: 'string' }, toolset: { type: 'string' },
@@ -730,6 +820,7 @@ async function runCli(argv = process.argv.slice(2)) {
       throw Error('--profile and --new-profile are only available for open');
     }
     if (values.focused !== undefined && command !== 'find') throw Error('--focused is only available for find');
+    if (values['full-page'] !== undefined && command !== 'capture') throw Error('--full-page is only available for capture');
     if (values.exact !== undefined && command !== 'find') throw Error('--exact is only available for find');
     if (values.task !== undefined && command !== 'find') throw Error('--task is only available for find');
     if (values.ref !== undefined && command !== 'press') throw Error('--ref is only available for press');

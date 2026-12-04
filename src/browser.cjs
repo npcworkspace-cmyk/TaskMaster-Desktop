@@ -1,10 +1,13 @@
 'use strict';
 
+const { FORM_TARGET_ROLES } = require('./form-batch.cjs');
+
 const { createHash, randomUUID } = require('node:crypto');
 const { isAbsolute } = require('node:path');
 const { setTimeout: delay } = require('node:timers/promises');
 const { PageSignals } = require('./page-signals.cjs');
 const { FrameSessions, flattenFrames } = require('./frame-sessions.cjs');
+const { loadWithinDeadline } = require('./navigation-admission.cjs');
 const { extractionOptions, readRows, checkSelector, selectorValue } = require('./dom-read.cjs');
 const { classifyPageResource, RESOURCE_EVIDENCE_ATTRIBUTES } = require('./page-resources.cjs');
 const { canFocus, measureFocusedCandidates, focusSignature } = require('./focused-find.cjs');
@@ -12,6 +15,7 @@ const { uploadFiles } = require('./file-upload.cjs');
 const { chooserCandidate, chooserControls, ownedUploadInput } = require('./file-chooser.cjs');
 const { alternatePointerTypes, keyInput, scrollChain, sendPointer, usesCoordinates, validGesture } = require('./realtime-input.cjs');
 const { activeNode, currentFocusActions, editorState, imageFile, selectedImage, validFocusInput } = require('./focus-input.cjs');
+const { validViewportOptions } = require('./visual.cjs');
 const { normalized, includesIdentity, recordIds, recordFields, rowId, rowIdentity, rowTextEvidence,
   stateField, exactRowState, readLiveRow } = require('./action-evidence.cjs');
 
@@ -123,14 +127,19 @@ function layoutIndex(response, viewport, sessionId, wantedByFrame, choosersByFra
     const editorProxies = new Map();
     for (const [nodeIndex, backendId] of (document.nodes?.backendNodeId || []).entries()) {
       const fileChooser = choosers.has(backendId);
-      if (!wanted.get(backendId) && !fileChooser) continue;
+      const tag = strings[document.nodes.nodeName?.[nodeIndex]];
+      if (!wanted.get(backendId) && !fileChooser && (tag !== 'INPUT' || !wanted.has(backendId))) continue;
       const attributes = document.nodes.attributes?.[nodeIndex] || [];
       let password = false;
+      let fileInput = false;
       let editorBackendId;
       const key = nodeLocationKey(sessionId, frameId, backendId);
       for (let index = 0; index + 1 < attributes.length; index += 2) {
         const attribute = strings[attributes[index]], value = strings[attributes[index + 1]];
-        if (attribute === 'type' && value?.toLowerCase() === 'password') password = true;
+        if (attribute === 'type') {
+          password = value?.toLowerCase() === 'password';
+          fileInput = tag === 'INPUT' && value?.toLowerCase() === 'file';
+        }
         if (wanted.get(backendId) && attribute === 'class' && /(?:^|\s)(?:native-edit-context|inputarea)(?:\s|$)/.test(value)) {
           const parent = monacoContainer(document.nodes, strings, nodeIndex);
           if (parent === undefined) continue;
@@ -139,7 +148,7 @@ function layoutIndex(response, viewport, sessionId, wantedByFrame, choosersByFra
           editorProxies.get(parent).push(key);
         }
       }
-      result.set(key, { password, fileChooser, editorBackendId });
+      result.set(key, { password, fileInput, fileChooser, nativeFileLabel: fileChooser && tag === 'LABEL', editorBackendId });
     }
     // Child-frame bounds are relative to their own document and may be outside the parent viewport.
     if (document !== root) continue;
@@ -173,6 +182,24 @@ function supportedRole(node, byId) {
   for (let depth = 0; parent?.ignored && depth < 32; depth += 1) parent = byId.get(parent.parentId);
   if (parent?.properties?.some(property => property.name === 'editable')) return undefined;
   return 'textbox';
+}
+
+function duplicateFileLabels(nodes, frame, geometry) {
+  const position = id => geometry.get(nodeLocationKey(frame.sessionId, frame.id, id));
+  const duplicates = new Set();
+  for (const field of nodes) {
+    if (field.ignored || !ACTIONABLE.has(field.role?.value?.toLowerCase())) continue;
+    const native = position(field.backendDOMNodeId);
+    if (!native?.fileInput) continue;
+    for (const source of field.name?.sources || []) {
+      if (!['label', 'labelfor', 'labelwrapped'].includes(source.nativeSource)) continue;
+      for (const related of (source.nativeSourceValue || source.value)?.relatedNodes || []) {
+        const label = position(related.backendDOMNodeId);
+        if (label?.nativeFileLabel && !(label.inView && native.inView === false)) duplicates.add(related.backendDOMNodeId);
+      }
+    }
+  }
+  return duplicates;
 }
 
 function liveRegionText(node, byId) {
@@ -797,6 +824,7 @@ class BrowserEngine {
       this.refs.clear();
       this.cache.clear();
       this.focusedFinds.clear();
+      this.focusAnchor = undefined;
       this.visualCaptures.clear();
       this.focusAnchor = undefined;
       this.revisionFrames.clear();
@@ -842,6 +870,7 @@ class BrowserEngine {
     const bodyText = [];
     const textByFrame = new Map();
     const activeKeys = new Set();
+    const hasFileInput = geometry.values().some(position => position.fileInput);
 
     for (const [index, frame] of frames.entries()) {
       const frameDocument = documentKey(frame);
@@ -850,6 +879,7 @@ class BrowserEngine {
       const frameText = [];
       const byId = nodeMaps[index];
       const cardTitles = new Map();
+      const fileLabels = hasFileInput && duplicateFileLabels(nodes, frame, geometry);
       for (const node of nodes) {
         if (node.ignored) continue;
         const role = node.role?.value || '';
@@ -860,6 +890,7 @@ class BrowserEngine {
           if (bodyText.length < 2500) bodyText.push(name);
           if (frameText.length < 1200) frameText.push(name);
         }
+        if (fileLabels && role.toLowerCase() === 'labeltext' && fileLabels.has(node.backendDOMNodeId)) continue;
         const normalizedRole = supportedRole(node, byId) || (position?.fileChooser ? 'button' : undefined);
         if (!normalizedRole && role.toLowerCase() !== 'row') continue;
         const context = axContext(node, byId, cardTitles);
@@ -888,6 +919,7 @@ class BrowserEngine {
         const inferredEditor = normalizedRole === 'textbox' && role.toLowerCase() !== normalizedRole;
         const data = { ref, role: normalizedRole, name: name || (inferredEditor ? 'Editable text' : '') };
         if (position?.fileChooser) data.fileChooser = true;
+        if (position?.fileInput) data.fileInput = true;
         // Values need corroborating DOM evidence that the field is not a password.
         const protectedValue = (node.properties || []).some(property => property.name === 'protected' && property.value?.value);
         let value = !semanticsOnly && FIELDS.has(normalizedRole) && !protectedValue && position?.password === false
@@ -920,7 +952,7 @@ class BrowserEngine {
     const url = this.contents.getURL() || main.url;
     const title = this.contents.getTitle();
     const text = bodyText.join('\n');
-    const revision = semanticsOnly ? undefined : digest([this.id, key, url, title, frameId,
+    const revision = semanticsOnly ? undefined : digest([this.id, key, url, title, frameId, this.viewportGeneration,
       elements.map(({ data, card }) => card ? [data, card.containerId, card.labelId, card.name] : data)]);
     const effect = semanticsOnly ? undefined : digest([key, url, title, text, elements.map(({ data }) => {
       const { focused, ...state } = data.state || {};
@@ -1252,8 +1284,9 @@ class BrowserEngine {
     if (!viewport?.clientWidth || !viewport?.clientHeight) throw contextError('unavailable', 'The viewport is unavailable.');
     const bounds = { x: 0, y: 0, width: viewport.clientWidth, height: viewport.clientHeight };
     const scroll = { x: viewport.pageX || 0, y: viewport.pageY || 0 };
+    const documentRect = options.fullPage && (await this.command('Page.getLayoutMetrics')).cssContentSize;
     let target, quad;
-    let rect = options.rect || bounds;
+    let rect = options.fullPage ? documentRect : options.rect || bounds;
     if (options.ref) {
       target = current.elements.find(entry => entry.data.ref === options.ref);
       if (!target) throw contextError('stale_ref', 'The screenshot reference is no longer attached.');
@@ -1268,10 +1301,12 @@ class BrowserEngine {
       rect = { x, y, width: Math.ceil(Math.max(quad[0], quad[2], quad[4], quad[6])) - x + 12,
         height: Math.ceil(Math.max(quad[1], quad[3], quad[5], quad[7])) - y + 12 };
     }
-    const x = Math.max(0, rect.x), y = Math.max(0, rect.y);
-    rect = { x, y, width: Math.min(bounds.width, rect.x + rect.width) - x,
-      height: Math.min(bounds.height, rect.y + rect.height) - y };
-    if (!(rect.width > 0 && rect.height > 0)) throw contextError('unavailable', 'The requested region is outside the viewport.');
+    if (!options.fullPage) {
+      const x = Math.max(0, rect.x), y = Math.max(0, rect.y);
+      rect = { x, y, width: Math.min(bounds.width, rect.x + rect.width) - x,
+        height: Math.min(bounds.height, rect.y + rect.height) - y };
+      if (!(rect.width > 0 && rect.height > 0)) throw contextError('unavailable', 'The requested region is outside the viewport.');
+    }
     const viewportFields = ['pageX', 'pageY', 'clientWidth', 'clientHeight', 'scale', 'offsetX', 'offsetY', 'zoom'];
     const transform = { scale: viewport.scale, offsetX: viewport.offsetX, offsetY: viewport.offsetY, zoom: viewport.zoom };
     return { title: current.title, url: current.url, revision: current.revision, rect, viewport: { ...bounds, ...transform }, scroll,
@@ -1282,6 +1317,9 @@ class BrowserEngine {
         if (!refreshed || viewportFields.some(field => refreshed[field] !== viewport[field])) {
           throw contextError('stale_ref', 'The viewport changed during capture.');
         }
+        if (options.fullPage && ['x', 'y', 'width', 'height'].some(field => metrics.cssContentSize?.[field] !== documentRect?.[field])) {
+          throw contextError('stale_ref', 'The document size changed during capture.');
+        }
         if (target) {
           const result = await this.command('DOM.getContentQuads', { backendNodeId: target.backendId });
           if (!result.quads.some(points => points.length === 8 && points.every((value, index) => Math.abs(value - quad[index]) < 1))) {
@@ -1289,6 +1327,24 @@ class BrowserEngine {
           }
         }
       } };
+  }
+
+  async setViewport(options) {
+    if (!validViewportOptions(options)) throw contextError('invalid_viewport', 'Use a bounded width and height or reset the viewport.');
+    return this.enqueue(async () => {
+      const { reset, width, height } = options;
+      if (reset) await this.command('Emulation.clearDeviceMetricsOverride');
+      else await this.command('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 0, mobile: false });
+      this.viewportGeneration = (this.viewportGeneration || 0) + 1;
+      this.currentRevision = null;
+      this.cache.clear();
+      this.focusedFinds.clear();
+      this.visualCaptures.clear();
+      this.revisionFrames.clear();
+      this.signals.changed();
+      const { cssLayoutViewport } = await this.command('Page.getLayoutMetrics');
+      return { ok: true, viewport: { width: cssLayoutViewport.clientWidth, height: cssLayoutViewport.clientHeight, overridden: !reset } };
+    });
   }
 
   rememberVisualCapture(capture) {
@@ -1886,10 +1942,10 @@ class BrowserEngine {
     });
   }
 
-  async act(options = {}, owner) {
+  async act(options = {}, owner, { formBatch = false } = {}) {
     const run = () => this.nativeDialogs
-      ? this.nativeDialogs.runAction(options, signal => this.runAction(options, signal))
-      : this.runAction(options);
+      ? this.nativeDialogs.runAction(options, signal => this.runAction(options, signal, formBatch))
+      : this.runAction(options, undefined, formBatch);
     const { operationId } = options;
     if (operationId !== undefined) {
       if (typeof operationId !== 'string' || !/^[a-z\d_-]{4,120}$/i.test(operationId)) {
@@ -1919,7 +1975,7 @@ class BrowserEngine {
     return run();
   }
 
-  async runAction(options, signal) {
+  async runAction(options, signal, formBatch = false) {
     const start = performance.now();
     return this.enqueue(async () => {
       const { type, ref, text, url, revision, waitFor, direction, amount, match, checked, operationId, key, option } = options;
@@ -2016,7 +2072,7 @@ class BrowserEngine {
         const condition = parseCondition(waitFor);
         const { explicit } = condition;
         if (type === 'type' && options.receiptOnly === true && waitFor === undefined) {
-          releaseSurface = this.nativeSurface?.();
+          releaseSurface = await this.nativeSurface?.();
           if (!releaseSurface && (this.presented === false || this.view.getVisible?.() === false)) {
             throw contextError('input_surface_unavailable', 'The trusted input surface is unavailable.');
           }
@@ -2036,8 +2092,9 @@ class BrowserEngine {
         if (settingCheckbox && (!match || typeof checked !== 'boolean' || waitFor !== undefined)) {
           throw contextError('invalid_target', 'Setting a checkbox requires one exact checkbox and a boolean checked state.');
         }
-        const matchRoles = settingCheckbox ? ['checkbox'] : ['button', 'link', 'disclosuretriangle'];
-        if (match !== undefined && ((!settingCheckbox && (type !== 'click' || !explicit)) || ref !== undefined || !match ||
+        const exactFormEdit = formBatch && Object.hasOwn(FORM_TARGET_ROLES, type);
+        const matchRoles = exactFormEdit ? FORM_TARGET_ROLES[type] : settingCheckbox ? ['checkbox'] : ['button', 'link', 'disclosuretriangle'];
+        if (match !== undefined && ((!exactFormEdit && !settingCheckbox && (type !== 'click' || !explicit)) || ref !== undefined || !match ||
             !matchRoles.includes(match.role) || typeof match.name !== 'string' ||
             !labelKey(match.name) || match.name.length > 200 ||
             (match.context !== undefined && (typeof match.context !== 'string' || !labelKey(match.context) || match.context.length > 200)) ||
@@ -2077,7 +2134,7 @@ class BrowserEngine {
         };
         // A parked tab's visible input lease restores the same viewport used
         // for its screenshot. Compare revisions after acquiring that surface.
-        if (visualPointer) releaseSurface = this.nativeSurface?.();
+        if (visualPointer) releaseSurface = await this.nativeSurface?.();
         await this.signals.start();
         const last = this.currentRevision;
         beforeSignals = this.signals.version;
@@ -2125,7 +2182,7 @@ class BrowserEngine {
           if (selectingFiles) {
             const onDispatch = () => { attempted = dispatched = true; };
             if (usingChooser) {
-              releaseSurface = this.nativeSurface?.();
+              releaseSurface = await this.nativeSurface?.();
               if (!releaseSurface && (this.presented === false || this.view.getVisible?.() === false)) {
                 throw contextError('input_surface_unavailable', 'The trusted input surface is unavailable.');
               }
@@ -2207,7 +2264,7 @@ class BrowserEngine {
         signal?.throwIfAborted();
         downloads.attach();
         if (!visualPointer && (selectsTarget || editsFocus || type === 'scroll' || type === 'press')) {
-          releaseSurface = this.nativeSurface?.();
+          releaseSurface = await this.nativeSurface?.();
         }
         const nativeInput = Boolean(releaseSurface) || (this.presented !== false && this.view.getVisible?.() !== false);
         if ((selectsTarget || visualPointer || editsFocus || type === 'press') && !nativeInput) {
@@ -2260,7 +2317,7 @@ class BrowserEngine {
         } else if (type === 'navigate') {
           const destination = originUrl(url);
           attempted = true;
-          await this.contents.loadURL(destination);
+          await loadWithinDeadline(this.contents, destination);
           verified = true;
         } else if (type === 'back') {
           if (!this.contents.navigationHistory.canGoBack()) throw contextError('no_history', 'No previous page is available.');

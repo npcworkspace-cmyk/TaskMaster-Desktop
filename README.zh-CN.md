@@ -87,6 +87,8 @@ node tools/taskmaster.cjs click <窗口ID> <元素引用> --revision <快照版�
 
 CLI/MCP 共用窗口和引用版本。安装版可运行 `taskmaster.cmd wake` 查询或静默启动后台服务。`browser_profiles` 列出资料，`browser_open` 可指定 `profile` 或 `newProfile`，打开页面时无需切换前台。MCP 工具返回小结果，可用 `since` 请求增量。Windows 的端点路径默认为 `%APPDATA%/TaskMaster Desktop/endpoint.json`，设置 `TASKMASTER_ENDPOINT_FILE` 可切换到隔离实例。支持本地 stdio MCP 的 Agent 客户端可以接入这套浏览器；客户端已有浏览器工具的默认路由由客户端配置管理。
 
+短时任务可用 `browser_open({taskId:"research", ephemeral:true, url:"https://example.org"})`。同一 MCP 连接和 `taskId` 下的临时标签共享独立内存会话。并行开页完成后用 `browser_finish_task` 清理，MCP 断开时也会自动回收。需要保存登录、人工验证或断点续跑时使用常规 Profile。
+
 每个客户端添加一次。软件收到已验证的浏览器请求后，会在主页的添加指引下显示来访 Agent、动作、Profile 和窗口状态。多个 Agent 可各用自己的 Profile 并行操作。窗口较多时，`browser_list` 可按 `profile`、`offset` 和 `limit` 分页。完成后可用 `browser_close` 按 ID 关闭闲置窗口。
 
 打开页面后可以直接使用鼠标和键盘。遇到人工验证时，在页面上完成验证，再点「验证完成，继续」。通过 MCP 接入的 Agent 也可以用 `browser_wait` 等待具体文字、元素或页面状态变化。
@@ -96,6 +98,8 @@ CLI/MCP 共用窗口和引用版本。安装版可运行 `taskmaster.cmd wake` �
 操作打开新标签时，回执的 `openedWindow` 提供 `id`、落地网址及标题。延迟打开的页面可用 `waitFor: {openedWindow: true}` 等待。在用户原有标签上操作时，可传本次 `taskId`，让明确关联的子标签在任务收尾时一起关闭。
 
 实时动作失败和后台任务失败时，可凭回执里的 `diagnostic.id` 调用 `browser_diagnostic`，读取最近五步动作摘要。记录在本机保留 15 分钟，也会在退出软件时清除。对允许采集的普通页面，可传 `diagnostics: true` 生成小截图，再按需读取图片。
+
+怀疑网页脚本或接口报错时，先用 `browser_page_errors` 的 `start` 开启记录，重做需要检查的操作，再用 `read` 取回控制台错误类别和同源 HTTP 错误状态。继续读取时把返回的 `next` 传给 `after`，结束时用 `stop`。回包只含排障所需的元数据。
 
 `find` 按当前任务查找少量候选，带回控件所在行的上下文和页面版本。`click --op` 可携带调用方生成的动作 ID，超时重连时同一 ID 只重放已有回执。近期回执保存在当前执行器内。`wait` 可等待文本、页面地址、元素状态或文件完成。`capture` 给出按元素或视口矩形裁切的 JPEG。`extract` 按 CSS 选择器和字段类型读当前页的数据，支持分批读取。
 
@@ -123,11 +127,15 @@ MCP 和 CLI 默认保留遮挡等异常命中证据，省略正常命中控件�
 
 复选框可以用 `set-checked <窗口ID> --name "只显示有库存" --checked true --receipt`。MCP 使用 `type: "setChecked"`、`match: {name, role: "checkbox", context?, frameId?}` 和布尔值 `checked`，省略 `ref` 和 `waitFor`。同名复选框可按快照中的同行文字填写 `context`。浏览器确认唯一控件和当前选中状态，必要时点击一次，并回传核验过的状态。控件已经处于目标状态时，回传 `changed: false`。
 
+已经看清同一表单的各个字段时，可用 `browser_batch` 连续执行 2–5 个动作。每步用 `match` 指明唯一字段，支持 `fill`、`selectOption` 和 `setChecked`。出现重名、弹窗、导航或结果无法核验时停在原处，回传已核验步数 `completed` 和逐步结果 `results`。遇到需要重新判断的页面时继续用 `browser_act` 单步操作。
+
 为原生文件选择框选文件时，用 `browser_act` 的 `type: "upload"`，传当前的 `ref`、`revision` 和本机绝对路径数组 `files`。一次最多 10 个文件，总大小不超过 100 MiB。单选输入框可选一个文件。回执会核对文件名称和大小，提交表单是下一步操作。下载可以用 `waitFor: {download: "report.csv"}` 核验，完成回执含 `download.path` 和 `download.bytes`。
 
 上传区在普通快照中带有 `fileChooser: true` 时，用 `type: "uploadChooser"` 和同一套参数。浏览器会拦截这个控件实际打开的文件选择器，并核对它是否属于目标上传区。
 
 画布或只在悬停时展开的页面可用 `browser_capture` 获取带 `captureId` 的 JPEG。用 `clickAt`、`hoverAt` 或 `drag`，传该 ID 和 `point: {x, y}`。点位从 JPEG 左上角按像素计算，拖拽还需要 `to`。双击 `dblclick` 和右键 `rightClick` 也支持元素引用。截图过期就重新拍，操作后通过 `waitFor` 核验预期变化。扩展键盘输入支持方向键、Tab、退格和常用编辑快捷键。
+
+用 `browser_set_viewport` 指定 `width` 和 `height`，可以查看网页的窄屏布局。传 `reset: true` 恢复窗口尺寸。`browser_capture` 的 `fullPage: true` 可查看整页，长页面受截图高度上限约束。坐标操作前重新拍当前视口。
 
 点击或双击进入编辑区后，回执中的 `focus.focusId` 可直接用于 `type`，在当前光标或选区插入文字。已有人工焦点可用 `browser_observe({focus: true})` 获取。焦点移动后旧 ID 会失效。`pasteImage` 用同一焦点和一个明确的本机图片路径，把图片交给页面的粘贴处理，系统剪贴板保持原样。用 `waitFor` 核验图片出现在编辑区。
 

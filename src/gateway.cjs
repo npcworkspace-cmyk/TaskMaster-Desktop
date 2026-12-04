@@ -9,6 +9,9 @@ const { SNAPSHOT_ACTIONS, RECEIPT_ACTIONS, projectBrowserResponse } = require('.
 const { MAX_UPLOAD_FILES, validUploadPaths } = require('./file-upload.cjs');
 const { coordinateTypes, usesCoordinates, validGesture } = require('./realtime-input.cjs');
 const { currentFocusActions, validFocusInput } = require('./focus-input.cjs');
+const { MAX_FORM_STEPS, validFormBatch } = require('./form-batch.cjs');
+const { MAX_READ: MAX_PAGE_ERRORS_READ } = require('./page-errors.cjs');
+const { MAX_IMAGE_SIDE, validViewportOptions } = require('./visual.cjs');
 
 const HOST = '127.0.0.1';
 const ROUTE = '/command';
@@ -20,7 +23,7 @@ const PROFILE_VALUE_LIMIT = 80;
 const COLLECTION_REASON_LIMIT = 400;
 const AGENT_NAME_LIMIT = 64;
 const ACTIONS = new Set(['list', 'profiles', 'open', 'close', 'finishTask', 'disconnectTaskSession', 'service', 'requestCollection', 'waitCollection',
-  'observe', 'find', 'wait', 'capture', 'extract', 'feed', 'act', 'batch', 'status', 'requestVerification', 'waitHandoff',
+  'observe', 'find', 'wait', 'capture', 'setViewport', 'extract', 'feed', 'pageErrors', 'act', 'batch', 'status', 'requestVerification', 'waitHandoff',
   'crawl', 'crawlRows', 'jobs', 'waitJob', 'jobResult', 'submitJob', 'resumeJob', 'stopJob', 'scriptVersions', 'rerunScript', 'diagnostic']);
 
 function defaultEndpointFile(env = process.env) {
@@ -101,6 +104,22 @@ function validateServiceAction(action, args) {
       (args.image !== undefined && typeof args.image !== 'boolean'))) {
     return 'Provide the diagnostic ID and an optional image boolean';
   }
+  if (action === 'pageErrors' && (Object.keys(args).some(key => !['id', 'mode', 'after', 'limit'].includes(key)) ||
+      !nonemptyText(args.id) || args.id.length > 128 || !['start', 'read', 'stop'].includes(args.mode) ||
+      (args.mode !== 'read' && (args.after !== undefined || args.limit !== undefined)) ||
+      (args.after !== undefined && (!Number.isSafeInteger(args.after) || args.after < 0)) ||
+      (args.limit !== undefined && (!Number.isSafeInteger(args.limit) || args.limit < 1 || args.limit > MAX_PAGE_ERRORS_READ)))) {
+    return 'Provide a tab ID and start, read or stop. Only read accepts after and limit.';
+  }
+  if (action === 'setViewport' && (Object.keys(args).some(key => !['id', 'width', 'height', 'reset'].includes(key)) ||
+      !nonemptyText(args.id) || args.id.length > 128 || !validViewportOptions(args))) {
+    return 'Provide a tab ID and a bounded width and height or reset: true.';
+  }
+  if (action === 'capture' && ((args.fullPage !== undefined && typeof args.fullPage !== 'boolean') ||
+      (args.fullPage && (args.ref !== undefined || args.rect !== undefined)) ||
+      (!args.fullPage && typeof args.maxHeight === 'number' && args.maxHeight > MAX_IMAGE_SIDE))) {
+    return 'A full-page capture is exclusive with ref and rect. Heights over 1280 pixels require fullPage.';
+  }
   if (args.diagnostics !== undefined && (typeof args.diagnostics !== 'boolean' || !['act', 'submitJob'].includes(action))) {
     return 'Provide diagnostics as a boolean on act or submitJob';
   }
@@ -110,10 +129,13 @@ function validateServiceAction(action, args) {
   if (action === 'finishTask' && (!validTaskId(args.taskId) || Object.keys(args).some(key => key !== 'taskId'))) {
     return 'finishTask expects only an optional taskId';
   }
-  if (action === 'open' && (Object.keys(args).some(key => !['url', 'profile', 'newProfile', 'taskId'].includes(key)) ||
+  if (action === 'open' && (Object.keys(args).some(key => !['url', 'profile', 'newProfile', 'taskId', 'ephemeral'].includes(key)) ||
       !validTaskId(args.taskId) ||
       !optionalText(args.url, 4096) || !optionalText(args.profile, PROFILE_VALUE_LIMIT) ||
-      !optionalText(args.newProfile, PROFILE_VALUE_LIMIT) || (args.profile !== undefined && args.newProfile !== undefined))) {
+      !optionalText(args.newProfile, PROFILE_VALUE_LIMIT) || (args.profile !== undefined && args.newProfile !== undefined) ||
+      (args.ephemeral !== undefined && typeof args.ephemeral !== 'boolean') ||
+      (args.ephemeral === true && (!args.taskId || args.profile !== undefined || args.newProfile !== undefined)))) {
+    if (args.ephemeral === true) return 'A temporary Profile requires taskId and is exclusive with profile and newProfile';
     return 'open expects at most one existing profile or new profile name and an optional URL';
   }
   if (['act', 'batch'].includes(action) && !validTaskId(args.taskId)) return 'Use a taskId of up to 80 letters, digits, hyphens or underscores';
@@ -256,7 +278,17 @@ async function startGateway({ dispatch, endpointFile = defaultEndpointFile(), on
         invalid('Use match with one named button, link, or disclosuretriangle and an explicit waitFor outcome. Supply exactly one target.');
         return;
       }
-      if (action === 'batch' && Array.isArray(browserArgs.steps)) {
+      if (action === 'batch') {
+        const steps = browserArgs.steps;
+        if (!Array.isArray(steps) || steps.length < 1 || steps.length > MAX_FORM_STEPS || steps.some(step =>
+          !step || Array.isArray(step) || typeof step !== 'object')) {
+          invalid(`A batch accepts 1–${MAX_FORM_STEPS} browser actions.`);
+          return;
+        }
+        if (steps.length > 1 && !validFormBatch(steps)) {
+          invalid('A multi-step batch only accepts exact named fill, selectOption and setChecked edits.');
+          return;
+        }
         if (browserArgs.steps.some(step => step && (Object.hasOwn(step, 'files') || ['upload', 'uploadChooser'].includes(step.type)))) {
           invalid('Use browser_act for upload or uploadChooser.');
           return;
@@ -266,7 +298,7 @@ async function startGateway({ dispatch, endpointFile = defaultEndpointFile(), on
           invalid('Use browser_act for image-coordinate or current-focus input.');
           return;
         }
-        if (browserArgs.steps.some(step => step &&
+        if (steps.length === 1 && browserArgs.steps.some(step => step &&
             (Object.hasOwn(step, 'match') || Object.hasOwn(step, 'checked') || step.type === 'setChecked'))) {
           invalid('Use match with a single click or setChecked action');
           return;

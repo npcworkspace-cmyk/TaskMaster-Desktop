@@ -13,6 +13,8 @@ const { checkFirstPass } = require('./first-pass-smoke.cjs');
 const { checkGestures } = require('./gesture-smoke.cjs');
 const { checkFocusInput } = require('./focus-input-smoke.cjs');
 const { checkSettingsNavigation } = require('./settings-navigation-smoke.cjs');
+const { checkConcurrency } = require('./concurrency-smoke.cjs');
+const { checkFormBatch } = require('./form-batch-smoke.cjs');
 
 async function until(callback, label, timeout = 7500) {
   const deadline = Date.now() + timeout;
@@ -161,7 +163,8 @@ async function checkVisibleOffscreenClose({ gateway, windows, shellRequest, demo
     assert.equal(windows.has(tab.id), false);
     assert.equal(entry.screenLease, undefined);
     assert.equal(entry.surfaceLeases, 0);
-    assert.equal(quietHost.isDestroyed(), true);
+    assert.ok(quietHost.isDestroyed() || !quietHost.contentView.children.includes(entry.view),
+      'closing a preview removes its view even when the host is retained briefly for reuse');
     assert.ok((await client.send('list', {})).some(item => item.id !== tab.id));
     return { closed: true, previewReleased: true, mainProcessErrors: 0 };
   } finally {
@@ -571,6 +574,7 @@ async function checkTaskReclamation({ execute, shellRequest, windows, createWind
   const connection = name => makeClient(gateway.endpointFile, { identity: { id: 'mcp-' + randomUUID(), name } });
   const agent = connection('任务回收验收');
   const peer = connection('并行 Agent 验收');
+  const backgroundAgent = connection('后台任务回收验收');
   try {
     const first = await agent.send('open', { newProfile: '任务结束测试', url: demoBase, taskId: 'first' });
     const open = (client, taskId) => client.send('open', { profile: first.profileId, url: demoBase, taskId });
@@ -596,23 +600,23 @@ async function checkTaskReclamation({ execute, shellRequest, windows, createWind
     await agent.send('finishTask', { taskId: 'protected' });
 
     await shellRequest('profileMode', { id: first.profileId, mode: 'collection' });
-    const background = await open(agent, 'script-run');
-    const companion = await open(agent, 'script-run');
+    const background = await open(backgroundAgent, 'script-run');
+    const companion = await open(backgroundAgent, 'script-run');
     const filename = path.join(app.getPath('userData'), 'smoke-reclaim.mjs');
     await writeFile(filename, 'export async function run() { return { saved: true }; }');
-    const scriptJob = await agent.send('submitJob', { id: background.id, filename, project });
-    assert.equal((await agent.send('waitJob', { jobId: scriptJob.id })).job.status, 'completed');
+    const scriptJob = await backgroundAgent.send('submitJob', { id: background.id, filename, project });
+    assert.equal((await backgroundAgent.send('waitJob', { jobId: scriptJob.id })).job.status, 'completed');
     await until(() => !windows.has(background.id) && !windows.has(companion.id), 'finished script closes its whole task');
-    const scriptResult = await agent.send('jobResult', { jobId: scriptJob.id });
+    const scriptResult = await backgroundAgent.send('jobResult', { jobId: scriptJob.id });
     assert.deepEqual(JSON.parse(scriptResult.text), { saved: true });
 
-    const crawlTab = await open(agent, 'crawl-run');
-    const crawlJob = await agent.send('crawl', { id: crawlTab.id, project: {
+    const crawlTab = await open(backgroundAgent, 'crawl-run');
+    const crawlJob = await backgroundAgent.send('crawl', { id: crawlTab.id, project: {
       seeds: [new URL('sample/rendered?row=42', demoBase).href], render: 'browser', readySelector: '#generated',
     } });
-    assert.equal((await agent.send('waitJob', { jobId: crawlJob.id })).job.status, 'completed');
+    assert.equal((await backgroundAgent.send('waitJob', { jobId: crawlJob.id })).job.status, 'completed');
     await until(() => !windows.has(crawlTab.id), 'finished crawl closes the source tab');
-    const rows = await agent.send('crawlRows', { id: crawlTab.id, jobId: crawlJob.id });
+    const rows = await backgroundAgent.send('crawlRows', { id: crawlTab.id, jobId: crawlJob.id });
     assert.match(JSON.stringify(rows.rows), /Chromium 生成记录 42/);
     assert.ok(windows.has(anotherAgent.id) && windows.has(manual.id));
     return { taskAndPopup: true, concurrentTaskAndAgent: true, verificationProtected: true,
@@ -621,6 +625,7 @@ async function checkTaskReclamation({ execute, shellRequest, windows, createWind
     await execute('document.querySelector("#overviewLink").click()').catch(() => {});
     agent.close();
     peer.close();
+    backgroundAgent.close();
   }
 }
 
@@ -670,9 +675,7 @@ async function checkActionPopups({ gateway, createWindow, windows }) {
     const again = await peer.send('act', delayed);
     assert.equal(again.openedWindow.id, asynchronous.openedWindow.id);
     assert.equal(again.replayed, true);
-    const crossAgentReplay = await agent.send('act', delayed);
-    assert.equal(crossAgentReplay.code, 'operation_id_conflict');
-    assert.equal(crossAgentReplay.openedWindow, undefined);
+    await assert.rejects(agent.send('act', delayed), error => error.code === 'busy_by_agent');
 
     const script = await request(peer, manual, 'Open blank then navigate', 'button', { taskId: 'manual-popup' });
     const scripted = await peer.send('act', script);
@@ -682,6 +685,10 @@ async function checkActionPopups({ gateway, createWindow, windows }) {
     assert.ok(windows.has(manual.id) && windows.has(asynchronous.openedWindow.id) && windows.has(scripted.openedWindow.id));
     assert.deepEqual(await peer.send('finishTask', { taskId: 'manual-popup' }), { closed: 2, skipped: [] });
     assert.ok(windows.has(manual.id));
+    const crossAgentReplay = await agent.send('act', delayed);
+    assert.equal(crossAgentReplay.code, 'operation_id_conflict');
+    assert.equal(crossAgentReplay.openedWindow, undefined);
+    assert.deepEqual(await agent.send('finishTask', { taskId: 'manual-popup' }), { closed: 0, skipped: [] });
 
     const race = await request(peer, manual, 'Open delayed receipt', 'button', {
       taskId: 'close-during-open', waitFor: { openedWindow: true, timeoutMs: 1200 },
@@ -1402,6 +1409,14 @@ async function smoke({ host, windows, dispatch, createWindow, shellRequest, demo
     console.log(JSON.stringify(await checkSettingsNavigation({ host, windows, createWindow, shellRequest, execute, demoBase })));
     return;
   }
+  if (process.env.TASKMASTER_SMOKE_CONCURRENCY_ONLY === '1') {
+    console.log(JSON.stringify(await checkConcurrency({ gateway, windows })));
+    return;
+  }
+  if (process.env.TASKMASTER_SMOKE_BATCH_ONLY === '1') {
+    console.log(JSON.stringify(await checkFormBatch({ gateway, windows })));
+    return;
+  }
   if (process.env.TASKMASTER_SMOKE_RELEASE_CHECKS === '1') {
     const nativeDialogs = await checkNativeDialogs({ gateway, windows, shellRequest, createWindow });
     const visibleOffscreenClose = await checkVisibleOffscreenClose({ gateway, windows, shellRequest, demoBase });
@@ -1415,8 +1430,10 @@ async function smoke({ host, windows, dispatch, createWindow, shellRequest, demo
     const onePassword = await checkOnePasswordHandoff({ host, windows, createWindow, shellRequest, execute, gateway });
     const library = await checkBrowserLibrary({ shellRequest, createWindow, windows, demoBase, host, execute });
     const settingsNavigation = await checkSettingsNavigation({ host, windows, createWindow, shellRequest, execute, demoBase });
+    const concurrency = await checkConcurrency({ gateway, windows });
+    const formBatch = await checkFormBatch({ gateway, windows });
     console.log(JSON.stringify({ nativeDialogs, visibleOffscreenClose, operationLog, diagnostics, closeOutcomes,
-      drafts, gestures, focusInput, actionPopups, onePassword, library, settingsNavigation }));
+      drafts, gestures, focusInput, actionPopups, onePassword, library, settingsNavigation, concurrency, formBatch }));
     return;
   }
   if (process.env.TASKMASTER_SMOKE_LOGS_ONLY === '1') {

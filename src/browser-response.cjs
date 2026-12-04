@@ -37,7 +37,7 @@ function projectBrowserResponse(action, result, geometry, receiptOnly) {
   if (action === 'observe' || action === 'find') return projectSnapshot(result);
   if (RECEIPT_ACTIONS.has(action)) return projectReceipt(result, receiptOnly);
   if (action === 'batch' && Array.isArray(result?.results)) {
-    return { ...result, results: result.results.map(receipt => projectReceipt(receipt)) };
+    return { ...result, results: result.results.map(receipt => projectReceipt(receipt, result.microBatch === true)) };
   }
   return result;
 }

@@ -3,18 +3,22 @@
 const start = [
   'Get a window ID from browser_list. Filter by profile and use offset to read past the first 20 windows.',
   'Use browser_profiles to choose a Profile. For a temporary task, choose a unique taskId and pass it to every browser_open for that task. Reuse the tab IDs returned for this task.',
+  'For a task without an existing login, browser_open with ephemeral:true and taskId uses one in-memory Profile shared by that task’s ephemeral tabs. Omit profile and newProfile. Finish releases the temporary Profile after the tabs close.',
   'Before giving your final answer, call browser_finish_task with this task’s taskId. Use an empty argument object only for tabs you opened without a taskId.',
 ];
 const realtime = [
   'For real-time control, use browser_find with the task or target and surrounding row, then browser_act once.',
   'Read the action receipt before deciding the next step. Use a new revision after navigation or a stale-ref error.',
+  'For two to five known edits on one form, browser_batch accepts a fresh name/role match for each fill, selectOption or setChecked. Inspect its completed progress and blocker before continuing. Submit and navigate through separate browser_act calls.',
   'When an action opens a tab, continue from openedWindow.id and inspect its landing page. Use waitFor.openedWindow:true for a delayed popup. Keep the same taskId when working from an existing user tab.',
   'On failure, browser_diagnostic can read recent action summaries using diagnostic.id. To allow a small local screenshot on an eligible non-sensitive page, add diagnostics:true to the action and request the image when reading the diagnostic.',
+  'For page troubleshooting, start browser_page_errors before the action, read with after set to next, then stop. It returns same-origin HTTP statuses and console categories with opaque source IDs. Navigation clears the stream.',
   'A native JS dialog returns native_dialog with the message in blocker. Observe again before the next action.',
   'For a comment or post, open the editor, wait for that editable control, fill it, then check the rendered text and the submit control. An authorized publish is a separate click. Confirm the new content and its permalink or explicit success result before retrying.',
-  'For a native file input, use browser_act upload with its ref, current revision, and absolute local files. When a requested download completes, read download.path and download.bytes from the receipt.',
+  'For a native file input (fileInput:true), use browser_act upload with its ref, current revision, and absolute local files. When a requested download completes, read download.path and download.bytes from the receipt.',
   'When observation marks a label or drop zone fileChooser:true, use uploadChooser with a current ref, revision and absolute files. Keep form submission as a separate action.',
   'When semantics do not identify a target, use browser_capture. For clickAt, hoverAt or drag, pass its captureId and pixel coordinates relative to that JPEG. Drag uses a start point and a to point. Use waitFor to verify a visible result.',
+  'Use browser_set_viewport with width and height together to try a narrow layout, or reset:true to restore window size. Observe again after resizing. Use browser_capture fullPage:true for a bounded overview; take a separate viewport capture for pointer actions.',
   'With the focusId from clickAt, dblclick, or observe with focus:true, use type to insert text at the caret. pasteImage sends one explicit local image to that editor’s paste handler. Use waitFor to verify it appears.',
   'Use wheelAt with captureId, point and a nonzero deltaY or deltaX to scroll at the image point. For a virtual surface with no DOM scroll offsets, use waitFor to verify the content change.',
   '1. Visible rows or fields in the current, possibly signed-in tab: browser_extract.',

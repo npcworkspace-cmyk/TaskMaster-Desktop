@@ -1,0 +1,155 @@
+'use strict';
+
+const { createHmac, randomBytes } = require('node:crypto');
+
+const TTL_MS = 120_000;
+const MAX_RECORDS = 64;
+const MAX_READ = 20;
+const completedListeners = new WeakMap();
+const webFilter = { urls: ['http://*/*', 'https://*/*'] };
+const resourceTypes = new Set(['subFrame', 'stylesheet', 'script', 'image', 'font', 'object', 'xhr', 'ping', 'media', 'other']);
+const methods = new Set(['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS']);
+const errorName = /^(?:Uncaught (?:\(in promise\) )?)?(Error|TypeError|ReferenceError|RangeError|SyntaxError|URIError|EvalError|AggregateError|DOMException|AbortError|SecurityError)(?=:|$)/;
+
+function webUrl(value) {
+  if (typeof value !== 'string' || value.length > 4096) return;
+  const url = URL.parse(value);
+  if (url && ['http:', 'https:'].includes(url.protocol) && !url.username && !url.password) return url;
+}
+
+// Electron subscriptions are per session. Multiplex one callback without
+// touching the separate Network CDP domain that the JSON feed owns.
+function subscribeNetwork(contents, listener) {
+  const network = contents.session.webRequest;
+  let listeners = completedListeners.get(network);
+  if (!listeners) {
+    listeners = new Map();
+    const emit = details => listeners.get(details.webContentsId ?? details.webContents?.id)?.(details);
+    network.onCompleted(webFilter, emit);
+    try { network.onBeforeRedirect(webFilter, emit); }
+    catch (error) { network.onCompleted(null); throw error; }
+    completedListeners.set(network, listeners);
+  }
+  const id = contents.id;
+  listeners.set(id, listener);
+  return () => {
+    if (listeners.get(id) !== listener) return;
+    listeners.delete(id);
+    if (listeners.size) return;
+    completedListeners.delete(network);
+    network.onCompleted(null);
+    network.onBeforeRedirect(null);
+  };
+}
+
+function opaqueRoute(state, path) {
+  return createHmac('sha256', state.key).update(path).digest('hex').slice(0, 12);
+}
+
+class PageErrorTap {
+  constructor(contents, { ttlMs = TTL_MS } = {}) {
+    this.contents = contents;
+    this.ttlMs = ttlMs;
+    this.sequence = 0;
+    this.onNavigate = (details, _url, _isInPlace, mainFrame) => {
+      if ((details?.isMainFrame ?? mainFrame) !== false) this.stop();
+    };
+    this.onNavigateInPage = (_event, _url, mainFrame) => {
+      if (mainFrame !== false) this.stop();
+    };
+    this.onGone = () => this.stop();
+    this.onConsole = this.onConsole.bind(this);
+  }
+
+  request({ mode, after, limit } = {}) {
+    switch (mode) {
+      case 'start': return this.start();
+      case 'stop': return this.stop();
+      case 'read': return this.read(after, limit);
+      default: throw Error('Choose start, read or stop for the page error stream.');
+    }
+  }
+
+  status() {
+    return { active: Boolean(this.current), rows: [], next: this.sequence, dropped: 0 };
+  }
+
+  start() {
+    this.stop();
+    if (this.contents.isDestroyed?.()) throw Error('The tab is closed.');
+    const page = webUrl(this.contents.getURL());
+    if (!page) throw Error('Open an HTTP or HTTPS page before observing browser errors.');
+    const state = {
+      origin: page.origin, key: randomBytes(32), rows: [], cursor: this.sequence, first: this.sequence,
+    };
+    state.document = opaqueRoute(state, page.href);
+    state.unsubscribe = subscribeNetwork(this.contents, details => this.onNetwork(state, details));
+    this.current = state;
+    this.contents.on('console-message', this.onConsole);
+    this.contents.on('did-start-navigation', this.onNavigate);
+    this.contents.on('did-navigate-in-page', this.onNavigateInPage);
+    this.contents.on('render-process-gone', this.onGone);
+    this.contents.on('destroyed', this.onGone);
+    state.timer = setTimeout(() => { if (this.current === state) this.stop(); }, this.ttlMs);
+    state.timer.unref();
+    return this.status();
+  }
+
+  stop() {
+    const state = this.current;
+    if (!state) return this.status();
+    this.current = undefined;
+    clearTimeout(state.timer);
+    state.rows.length = 0;
+    this.contents.off('console-message', this.onConsole);
+    this.contents.off('did-start-navigation', this.onNavigate);
+    this.contents.off('did-navigate-in-page', this.onNavigateInPage);
+    this.contents.off('render-process-gone', this.onGone);
+    this.contents.off('destroyed', this.onGone);
+    state.unsubscribe();
+    return this.status();
+  }
+
+  push(state, row) {
+    state.rows.push({ seq: ++this.sequence, ...row });
+    if (state.rows.length > MAX_RECORDS) state.rows.shift();
+  }
+
+  onNetwork(state, details) {
+    if (this.current !== state || !Number.isSafeInteger(details.statusCode) ||
+        details.statusCode < 300 || details.statusCode > 599 || !resourceTypes.has(details.resourceType)) return;
+    const url = webUrl(details.url);
+    if (url?.origin !== state.origin || details.initiatorOrigin !== state.origin) return;
+    this.push(state, { kind: 'http', status: details.statusCode, resourceType: details.resourceType,
+      ...(methods.has(details.method) && { method: details.method }), routeId: opaqueRoute(state, url.pathname) });
+  }
+
+  onConsole(details) {
+    const state = this.current;
+    if (!state || details?.level !== 'error') return;
+    let origin;
+    try { origin = webUrl(details.frame?.url)?.origin; }
+    catch { return; } // Electron may dispose a frame before its console event is handled.
+    if (origin !== state.origin) return;
+    const category = errorName.exec(typeof details.message === 'string' ? details.message.slice(0, 64) : '')?.[1];
+    const source = webUrl(details.sourceId);
+    const line = details.lineNumber;
+    this.push(state, { kind: 'console', ...(category && { category }),
+      ...(Number.isSafeInteger(line) && line >= 1 && line <= 10_000_000 && { line }),
+      ...(source?.origin === state.origin && { sourceId: opaqueRoute(state, source.pathname) }) });
+  }
+
+  read(after = this.current?.cursor, limit = 8) {
+    if ((after !== undefined && (!Number.isSafeInteger(after) || after < 0)) ||
+        !Number.isSafeInteger(limit) || limit < 1 || limit > MAX_READ) throw Error('Invalid page error cursor or row limit.');
+    const state = this.current;
+    if (!state || this.contents.isDestroyed?.() || opaqueRoute(state, this.contents.getURL()) !== state.document) return this.stop();
+    const previous = Math.max(state.first, Math.min(after, this.sequence));
+    const rows = state.rows.filter(row => row.seq > previous).slice(0, limit);
+    const next = rows.at(-1)?.seq ?? previous;
+    state.cursor = Math.max(state.cursor, next);
+    return { active: true, rows, next, dropped: Math.max(0, (rows[0]?.seq ?? previous + 1) - previous - 1) };
+  }
+}
+
+module.exports = { PageErrorTap, MAX_READ };

@@ -1,17 +1,22 @@
 const { app, BrowserWindow, WebContentsView, Menu, Tray, clipboard, dialog, ipcMain, nativeImage, powerSaveBlocker, safeStorage, session, shell } = require('electron');
 const { randomUUID } = require('node:crypto');
 const { createServer } = require('node:http');
-const { once } = require('node:events');
+const { EventEmitter, once } = require('node:events');
 const { readFile, writeFile, mkdir, rename } = require('node:fs/promises');
 const path = require('node:path');
+const { freemem, totalmem } = require('node:os');
 const { BrowserEngine } = require('./browser.cjs');
 const { JobManager } = require('./jobs.cjs');
 const { CrawlManager, crawlSummary } = require('./crawl.cjs');
 const { CrawlBrowserPool } = require('./crawl-browser.cjs');
 const { captureRegion } = require('./visual.cjs');
 const { NetworkJsonTap } = require('./network-json.cjs');
+const { PageErrorTap } = require('./page-errors.cjs');
 const { startGateway } = require('./gateway.cjs');
 const { loadProfiles } = require('./profiles.cjs');
+const { createTemporaryProfiles } = require('./temporary-profiles.cjs');
+const { validFormBatch } = require('./form-batch.cjs');
+const { createNavigationAdmission, loadWithinDeadline } = require('./navigation-admission.cjs');
 const { loadPasswordVault } = require('./password-vault.cjs');
 const { fillSavedLogin } = require('./login-fill.cjs');
 const { forwardSurfaceInput } = require('./surface-input.cjs');
@@ -47,6 +52,17 @@ let library, cleaning, previewGeneration = 0, previewsPaused = false;
 let extensionCatalog;
 let chromeStore;
 let activityLog;
+const temporaryProfiles = createTemporaryProfiles(partition => session.fromPartition(partition, { cache: false }));
+const navigationAdmission = createNavigationAdmission();
+const mib = 1024 ** 2;
+const externalTabLimit = Math.min(64, Math.max(20, Math.floor(totalmem() / (420 * mib))));
+const profileTabLimit = Math.min(32, externalTabLimit);
+const AGENT_WRITE_LEASE_MS = 2400;
+const BACKGROUND_IDLE_MS = 45_000;
+const MAX_QUIET_HOSTS = 4;
+const quietHosts = new Set();
+const idleQuietHosts = new Map();
+const quietHostEvents = new EventEmitter().setMaxListeners(0);
 const failureDiagnostics = createFailureDiagnostics();
 const diagnosticInputTabs = new WeakSet();
 let stateWrite = Promise.resolve();
@@ -104,7 +120,7 @@ async function diagnoseAction(action, args, client, run) {
   });
   try {
     const result = await run();
-    const outcome = action === 'batch' ? result?.results?.[0] : result;
+    const outcome = action === 'batch' ? result?.results?.at(-1) : result;
     const failed = outcome?.ok === false || outcome?.verified === false || Boolean(outcome?.blocker);
     note(failed, outcome);
     if (!failed || outcome.diagnostic || quitting) return result;
@@ -115,7 +131,7 @@ async function diagnoseAction(action, args, client, run) {
     }
     const diagnostic = failureDiagnostics.failure(scope, { capture });
     const enhanced = { ...outcome, diagnostic };
-    return action === 'batch' ? { ...result, results: [enhanced] } : enhanced;
+    return action === 'batch' ? { ...result, results: [...result.results.slice(0, -1), enhanced] } : enhanced;
   } catch (error) {
     note(true, error);
     if (!quitting && error instanceof Error) error.diagnostic = failureDiagnostics.failure(scope);
@@ -169,7 +185,7 @@ function storedWindow({ id, title, url, profileId, offscreen }) {
   return { id, title, profileId, offscreen, url: url.startsWith(demoBase) ? '@demo' : url };
 }
 function saveWindows() {
-  const state = [...windows.values()].map(storedWindow).concat([...closedTabs.values()]);
+  const state = [...windows.values()].filter(entry => !entry.temporaryProfile).map(storedWindow).concat([...closedTabs.values()]);
   stateWrite = stateWrite.catch(() => {}).then(() => saveJson(dataPath('windows.json'), state));
   stateWrite.catch(error => emit('error', error.message));
 }
@@ -181,7 +197,8 @@ function entryFor(id) {
 function publicWindow(entry) {
   const { id, title, url, profileId, offscreen, batchEnabled, collectionEnabled, collectionRequest, realtimeActive, status, task, download, navigation } = entry;
   const browserDialog = entry.engine.nativeDialogs?.last;
-  return { id, title, url, profileId, profileName: profiles.get(profileId)?.name, batchEnabled, collectionEnabled,
+  return { id, title, url, profileId, profileName: entry.temporaryProfile ? '临时资料' : profiles.get(profileId)?.name,
+    ...(entry.temporaryProfile && { ephemeral: true }), batchEnabled, collectionEnabled,
     mode: collectionEnabled ? 'collection' : 'realtime',
     offscreen, collectionRequest, realtimeActive, verification: entry.handoff.verification, handoffRevision: entry.handoff.revision,
     ...(entry.privateLogin && { privateLogin: true }),
@@ -195,7 +212,7 @@ function agentWindow(entry) {
 }
 function report(entry, change = {}) {
   Object.assign(entry, change);
-  if (windows.get(entry.id) !== entry || quitting) return;
+  if (windows.get(entry.id) !== entry || entry.temporaryProfile || quitting) return;
   emit('window', publicWindow(entry));
 }
 
@@ -206,6 +223,12 @@ function markRealtimeActivity(entry) {
   if (!entry.realtimeActive) report(entry, { realtimeActive: true });
   entry.activityTimer = setTimeout(() => report(entry, { realtimeActive: false }), 2400);
   entry.activityTimer.unref();
+}
+function wakeTab(entry) {
+  entry.lastUsed = performance.now();
+  if (!entry.idleThrottled) return;
+  entry.idleThrottled = false;
+  if (!entry.view.webContents.isDestroyed()) entry.view.webContents.setBackgroundThrottling(false);
 }
 function updateView() {
   if (!host || host.isDestroyed()) return;
@@ -265,10 +288,41 @@ function parkView(entry) {
   if (entry.surfaceLeases) entry.view.setVisible(true);
 }
 function disposeQuietHost(entry) {
-  clearTimeout(entry.quietIdleTimer);
   const auxiliary = entry.quietHost;
   entry.quietHost = undefined;
-  if (auxiliary && !auxiliary.isDestroyed()) auxiliary.destroy();
+  entry.quietLease = false;
+  if (!auxiliary || auxiliary.isDestroyed()) return;
+  if (auxiliary.contentView.children.includes(entry.view)) auxiliary.contentView.removeChildView(entry.view);
+  if (quitting) { auxiliary.destroy(); return; }
+  const timer = setTimeout(() => {
+    idleQuietHosts.delete(auxiliary);
+    if (!auxiliary.isDestroyed()) auxiliary.destroy();
+  }, 4500);
+  timer.unref();
+  idleQuietHosts.set(auxiliary, timer);
+  quietHostEvents.emit('available');
+  if (activeId !== entry.id) queueMicrotask(updateView);
+}
+
+function getQuietHost(width, height) {
+  const idle = idleQuietHosts.keys().next().value;
+  if (idle) {
+    clearTimeout(idleQuietHosts.get(idle));
+    idleQuietHosts.delete(idle);
+    return idle;
+  }
+  if (quietHosts.size >= MAX_QUIET_HOSTS || quitting) return null;
+  const auxiliary = new BrowserWindow({ show: false, focusable: false, skipTaskbar: true, frame: false,
+    useContentSize: true, enableLargerThanScreen: true, paintWhenInitiallyHidden: true, width, height,
+    webPreferences: { sandbox: true, backgroundThrottling: false } });
+  quietHosts.add(auxiliary);
+  auxiliary.once('closed', () => {
+    quietHosts.delete(auxiliary);
+    clearTimeout(idleQuietHosts.get(auxiliary));
+    idleQuietHosts.delete(auxiliary);
+    quietHostEvents.emit('available');
+  });
+  return auxiliary;
 }
 
 function useParkedSurface(entry) {
@@ -277,11 +331,9 @@ function useParkedSurface(entry) {
   if (!entry.offscreen && (!host.isVisible() || host.isMinimized())) return null;
   if (!entry.surfaceLeases) {
     if (entry.offscreen) {
-      clearTimeout(entry.quietIdleTimer);
       const { width, height } = entry.view.getBounds();
-      entry.quietHost ||= new BrowserWindow({ show: false, focusable: false, skipTaskbar: true, frame: false,
-        useContentSize: true, enableLargerThanScreen: true, paintWhenInitiallyHidden: true, width, height,
-        webPreferences: { sandbox: true, backgroundThrottling: false } });
+      entry.quietHost = getQuietHost(width, height);
+      if (!entry.quietHost) return null;
       const bounds = entry.quietHost.getContentBounds();
       if (bounds.width !== width || bounds.height !== height) entry.quietHost.setContentSize(width, height);
       host.contentView.removeChildView(entry.view);
@@ -306,8 +358,7 @@ function useParkedSurface(entry) {
       const { width, height } = entry.view.getBounds();
       entry.view.setBounds({ x: -width - 1, y: 0, width, height });
       host.contentView.addChildView(entry.view, 0);
-      entry.quietIdleTimer = setTimeout(() => disposeQuietHost(entry), 1500);
-      entry.quietIdleTimer.unref();
+      disposeQuietHost(entry);
     }
     if (update && activeId === entry.id) updateView();
   };
@@ -322,6 +373,7 @@ function selectWindow(id) {
     }
   }
   activeId = id ? entryFor(id).id : undefined;
+  if (activeId) wakeTab(windows.get(activeId));
   selectionRevision++;
   layout = undefined;
   host?.webContents.focus();
@@ -332,7 +384,7 @@ async function refreshPreview(entry) {
       !host.isVisible() || host.isMinimized() || entry.previewing || entry.url === 'about:blank') return;
   const page = entry.view.webContents;
   if (!page || page.isDestroyed()) return;
-  if (previewsPaused || entry.privateLogin || backgroundOwns(entry.id)) return;
+  if (previewsPaused || entry.privateLogin || entry.idleThrottled || backgroundOwns(entry.id)) return;
   const generation = previewGeneration;
   entry.previewing = true;
   try {
@@ -355,6 +407,28 @@ async function refreshPreview(entry) {
 function profilePartition(id) { return 'persist:taskmaster-' + id; }
 function profileSession(id) { return session.fromPartition(profilePartition(id)); }
 
+function checkExternalTabCapacity(profileId) {
+  if (windows.size >= externalTabLimit || [...windows.values()].filter(entry => entry.profileId === profileId).length >= profileTabLimit) {
+    throw Object.assign(Error('已达到并发标签上限，请结束一个任务释放标签。'), { code: 'tab_capacity' });
+  }
+  if (windows.size >= 12 && freemem() < 640 * mib) {
+    throw Object.assign(Error('当前可用内存不足，请结束空闲任务后重试。'), { code: 'memory_pressure' });
+  }
+}
+
+async function useAgentSurface(entry) {
+  const deadline = AbortSignal.timeout(5000);
+  while (!quitting && windows.get(entry.id) === entry) {
+    const release = useParkedSurface(entry);
+    if (release || !entry.offscreen || !entry.parked) return release;
+    try { await once(quietHostEvents, 'available', { signal: deadline }); }
+    catch {
+      throw Object.assign(Error('后台视觉操作正在排队，请缩小同时操作的标签数量。'), { code: 'surface_busy' });
+    }
+  }
+  return null;
+}
+
 function extensionWindow(profile, show = false) {
   const window = new BrowserWindow({ width: 520, height: 660, show, parent: show ? host : undefined,
     webPreferences: { session: profile, sandbox: true, contextIsolation: true, nodeIntegration: false } });
@@ -369,24 +443,27 @@ function extensionWindow(profile, show = false) {
 
 async function loadBrowserPage(entry, url) {
   try {
-    await entry.view.webContents.loadURL(url);
+    const page = entry.view.webContents;
+    if (entry.external) await loadWithinDeadline(page, url);
+    else await page.loadURL(url);
     return { ok: true, verified: true };
   } catch (error) {
-    const message = navigationFailure(error);
+    const timeout = error.code === 'navigation_timeout';
+    const message = timeout ? error.message : navigationFailure(error);
     if (!message) {
       if (entry.navigation?.loading && entry.navigation.url === url) report(entry, { navigation: undefined });
       return { ok: false, verified: false, code: 'navigation_interrupted' };
     }
     if (!entry.navigation?.error) report(entry, { navigation: { url, error: message } });
-    return { ok: false, verified: false, code: 'navigation_failed', error: message };
+    return { ok: false, verified: false, code: timeout ? error.code : 'navigation_failed', error: message };
   }
 }
 
 async function createWindow({ url = 'about:blank', profileId, restore = false, ...options } = {}) {
-  const profile = profiles.get(profileId);
+  const profile = options.temporaryProfile ?? profiles.get(profileId);
   if (!profile) throw Error('找不到此 Profile。');
   const destination = url === '@demo' ? demoBase : webUrl(url);
-  const extensions = library?.activate(profile.id);
+  const extensions = !options.temporaryProfile && library?.activate(profile.id);
   if (extensions) {
     openingProfiles.set(profile.id, (openingProfiles.get(profile.id) || 0) + 1);
     try {
@@ -397,22 +474,33 @@ async function createWindow({ url = 'about:blank', profileId, restore = false, .
       else openingProfiles.delete(profile.id);
     }
   }
-  const entry = mountWindow({ ...options, profileId: profile.id });
-  if (restore) entry.url = destination;
-  const loaded = loadBrowserPage(entry, destination);
-  if (!restore) await loaded;
-  saveWindows();
-  return publicWindow(entry);
+  async function open() {
+    if (options.external) {
+      checkAgentConnection(options.taskScope?.sessionId);
+      if (options.temporaryProfile?.closing) throw Object.assign(Error('此任务正在回收临时 Profile。'), { code: 'task_closing' });
+      if (!options.temporaryProfile && (!profiles.get(profile.id) || profileChanges.has(profile.id))) {
+        throw Error('此 Profile 正在打开或关闭，或已删除。');
+      }
+      checkExternalTabCapacity(profile.id);
+    }
+    const entry = mountWindow({ ...options, profileId: profile.id });
+    if (restore) entry.url = destination;
+    const loaded = loadBrowserPage(entry, destination);
+    if (!restore) await loaded;
+    if (!entry.temporaryProfile) saveWindows();
+    return publicWindow(entry);
+  }
+  return options.external ? navigationAdmission.run(profile.id, destination, open) : open();
 }
 
 function mountWindow({ id = randomUUID(), title = '新标签页', profileId, offscreen = false, guest,
-  taskScope, familyId = id, openedForJob } = {}) {
+  taskScope, familyId = id, openedForJob, temporaryProfile, external = false } = {}) {
   if (windows.has(id)) throw Error('此窗口已存在。');
   previewsPaused = false;
   const view = new WebContentsView({
     ...(guest ? { webContents: guest } : {}),
     webPreferences: {
-      partition: profilePartition(profileId),
+      partition: temporaryProfile?.slot.partition ?? profilePartition(profileId),
       sandbox: true, contextIsolation: true, nodeIntegration: false, backgroundThrottling: false, offscreen: offscreen === true
     }
   });
@@ -421,9 +509,10 @@ function mountWindow({ id = randomUUID(), title = '新标签页', profileId, off
     id, view, title, profileId, url: 'about:blank', engine: new BrowserEngine({ view, id }), offscreen: offscreen === true,
     batchEnabled: collectionProfiles.has(profileId), collectionEnabled: collectionProfiles.has(profileId),
     status: 'ready', task: '', queue: Promise.resolve(), handoff: new Handoff(), collectionGate: new Handoff(),
-    downloads: 0, taskScope, familyId, openedForJob
+    downloads: 0, taskScope, familyId, openedForJob, temporaryProfile, external, navigationVersion: 0,
+    lastUsed: performance.now(), pageWaits: 0
   };
-  entry.engine.nativeSurface = () => useParkedSurface(entry);
+  entry.engine.nativeSurface = () => useAgentSurface(entry);
   parkView(entry);
   windows.set(id, entry);
   const page = view.webContents;
@@ -458,6 +547,7 @@ function mountWindow({ id = randomUUID(), title = '新标签页', profileId, off
   page.on('will-redirect', onNavigation);
   page.on('did-start-navigation', (details, target, sameDocument, mainFrame) => {
     if (!(details.isMainFrame ?? mainFrame) || (details.isSameDocument ?? sameDocument)) return;
+    entry.navigationVersion++;
     const url = details.url ?? target;
     report(entry, { navigation: url === 'about:blank' ? undefined : { url, loading: true } });
   });
@@ -476,6 +566,13 @@ function mountWindow({ id = randomUUID(), title = '新标签页', profileId, off
       url = webUrl(target || 'about:blank');
     } catch { return { action: 'deny' }; }
     if (quitting || entry.closingTab || profileChanges.has(entry.profileId)) return { action: 'deny' };
+    if (entry.temporaryProfile?.closing || temporaryProfiles.disconnected((entry.actionTaskScope ?? entry.taskScope)?.sessionId)) {
+      return { action: 'deny' };
+    }
+    if (entry.external || entry.externalInput) {
+      try { checkExternalTabCapacity(profileId); }
+      catch { return { action: 'deny' }; }
+    }
     const front = activeId === entry.id && !entry.externalInput && !backgroundOwns(entry.id) &&
       disposition !== 'background-tab' && host.isVisible() && !host.isMinimized();
     return {
@@ -487,7 +584,8 @@ function mountWindow({ id = randomUUID(), title = '新标签页', profileId, off
         const triggeredBy = entry.actionTaskScope;
         const child = mountWindow({ profileId, offscreen: entry.offscreen, guest: options.webContents,
           taskScope: entry.taskScope, familyId: entry.familyId,
-          openedForJob: entry.activeJobId || entry.openedForJob });
+          openedForJob: entry.activeJobId || entry.openedForJob, temporaryProfile: entry.temporaryProfile,
+          external: entry.external || entry.externalInput });
         const childPage = child.view.webContents;
         entry.engine.openedWindow({ id: child.id, url }, { read: async () => {
           const signal = AbortSignal.timeout(350);
@@ -499,8 +597,8 @@ function mountWindow({ id = randomUUID(), title = '新标签页', profileId, off
           const loaded = childPage.getURL();
           return { id: child.id, url: loaded && loaded !== 'about:blank' ? loaded : url,
             title: childPage.getTitle() || child.title };
-        }, claim: () => { if (triggeredBy && windows.get(child.id) === child) child.taskScope = triggeredBy; } });
-        saveWindows();
+        }, claim: () => { if (triggeredBy && !child.temporaryProfile && windows.get(child.id) === child) child.taskScope = triggeredBy; } });
+        if (!child.temporaryProfile) saveWindows();
         if (front) {
           selectWindow(child.id);
           emit('focusWindow', { id: child.id });
@@ -511,13 +609,23 @@ function mountWindow({ id = randomUUID(), title = '新标签页', profileId, off
   });
   page.on('page-title-updated', (_event, value) => {
     report(entry, { title: page.getURL() === 'about:blank' ? '新标签页' : value || '浏览器窗口' });
-    saveWindows();
+    if (!entry.temporaryProfile) saveWindows();
   });
-  const updated = () => { report(entry, { url: page.getURL() || 'about:blank' }); saveWindows(); };
-  page.on('did-navigate', () => { updated(); logWindowEvent(entry, 'tab.navigate', 'completed'); });
+  const updated = () => {
+    report(entry, { url: page.getURL() || 'about:blank' });
+    if (!entry.temporaryProfile) saveWindows();
+  };
+  page.on('did-navigate', (_event, url, status) => {
+    if (status === 429) navigationAdmission.backOff(profileId, url);
+    updated();
+    logWindowEvent(entry, 'tab.navigate', 'completed');
+  });
   page.on('did-navigate-in-page', (_event, _url, mainFrame) => {
     updated();
-    if (mainFrame) logWindowEvent(entry, 'tab.navigateInPage', 'completed');
+    if (mainFrame) {
+      entry.navigationVersion++;
+      logWindowEvent(entry, 'tab.navigateInPage', 'completed');
+    }
   });
   page.on('input-event', (_event, input) => {
     if (entry.offscreen || entry.externalInput || backgroundOwns(id)) return;
@@ -574,8 +682,16 @@ function mountWindow({ id = randomUUID(), title = '新标签页', profileId, off
     entry.handoff.close();
     entry.collectionGate.close();
     entry.feed?.stop().catch(() => {});
+    entry.pageErrors?.stop();
     if (host && !host.isDestroyed()) host.contentView.removeChildView(entry.view);
     disposeQuietHost(entry);
+    if (entry.temporaryProfile) {
+      if (entry.temporaryProfile.closing && !entry.temporaryProfile.pending.size &&
+          ![...windows.values()].some(other => other.profileId === profileId)) {
+        void temporaryProfiles.release(entry.temporaryProfile);
+      }
+      return;
+    }
     if (!openingProfiles.has(profileId) && ![...windows.values()].some(other => other.profileId === profileId)) {
       try { library?.deactivate(profileId); }
       catch (error) { emit('error', error.message); }
@@ -604,8 +720,9 @@ function tabCloseError(code) {
   return Object.assign(new Error(message), { code });
 }
 
-async function closeWindow(id, keepTabs = false) {
+async function closeWindow(id, keepTabs = false, discardTemporary = false) {
   const entry = entryFor(id);
+  const discard = discardTemporary && Boolean(entry.temporaryProfile);
   const nativeDialogs = entry.engine.nativeDialogs;
   const started = performance.now();
   const deadline = started + TAB_CLOSE_TIMEOUT_MS;
@@ -635,7 +752,7 @@ async function closeWindow(id, keepTabs = false) {
         if (page.isDestroyed()) return { id, closed: true };
         const remaining = deadline - performance.now();
         if (remaining <= 0) throw tabCloseError('close_timeout');
-        if (keepTabs) {
+        if (keepTabs && !entry.temporaryProfile) {
           closedTabs.set(id, { ...storedWindow(entry), closed: true });
           savedTab = true;
         }
@@ -652,7 +769,7 @@ async function closeWindow(id, keepTabs = false) {
           const timer = setTimeout(() => finish(tabCloseError('close_timeout')), remaining);
           page.once('destroyed', destroyed);
           page.once('will-prevent-unload', blocked);
-          try { page.close({ waitForBeforeUnload: true }); }
+          try { page.close({ waitForBeforeUnload: !discard }); }
           catch (error) { finish(error); }
         });
         return { id, closed: true };
@@ -697,7 +814,7 @@ async function closeSelectedTabs(entries, mayClose, reclaim = false) {
       const { id } = entry;
       if (!mayClose(entry)) return { id, reason: '此 Profile 正在打开或关闭。' };
       try {
-        if (windows.has(id)) await closeWindow(id);
+        if (windows.has(id)) await closeWindow(id, false, reclaim);
         return null;
       } catch (error) {
         if (reclaim && entry.downloads) entry.reclaimAfterDownload = true;
@@ -719,19 +836,86 @@ function sameTask(left, right) {
   return left?.sessionId === right?.sessionId && left?.taskId === right?.taskId;
 }
 
+function checkAgentConnection(sessionId) {
+  if (temporaryProfiles.disconnected(sessionId)) throw Object.assign(Error('此 MCP 连接已结束。'), { code: 'task_closed' });
+}
+
 async function finishTask(sessionId, taskId, disconnect) {
+  const temporary = temporaryProfiles.prepareFinish(sessionId, taskId, disconnect);
   const belongs = scope => scope?.sessionId === sessionId && (disconnect || scope.taskId === taskId);
-  const producing = [...windows.values()].filter(entry => entry.actionTaskScope &&
-    (belongs(entry.actionTaskScope) || belongs(entry.taskScope)));
-  await Promise.allSettled(producing.map(entry => entry.queue));
-  const entries = [...windows.values()].filter(entry => belongs(entry.taskScope));
-  return closeSelectedTabs(entries, entry => !profileChanges.has(entry.profileId), true);
+  for (const entry of windows.values()) {
+    if (!temporary.includes(entry.temporaryProfile) && !(disconnect && belongs(entry.taskScope))) continue;
+    const page = entry.view.webContents;
+    if (page && !page.isDestroyed() && page.isLoadingMainFrame()) page.stop();
+  }
+  await Promise.allSettled(temporary.flatMap(lease => [...lease.pending]));
+  const producing = [...windows.values()].flatMap(entry => [...(entry.pendingInputs ?? [])]
+    .filter(([, scope]) => belongs(scope) || belongs(entry.taskScope)).map(([operation]) => operation));
+  await Promise.allSettled(producing);
+  const entries = [...windows.values()].filter(entry => belongs(entry.taskScope) || temporary.includes(entry.temporaryProfile));
+  const result = await closeSelectedTabs(entries, entry => !profileChanges.has(entry.profileId), true);
+  for (const entry of windows.values()) {
+    const lease = entry.writeLease;
+    if (lease?.owner === sessionId && !lease.active && (disconnect || lease.taskId === taskId)) entry.writeLease = undefined;
+  }
+  const completed = temporary.filter(lease => ![...windows.values()].some(entry => entry.temporaryProfile === lease));
+  const released = await Promise.all(completed.map(lease => temporaryProfiles.release(lease)));
+  return temporary.length ? { ...result, temporaryProfilesReleased: released.filter(Boolean).length,
+    ...(released.some(success => !success) && { temporaryProfileCleanupFailed: true }) } : result;
 }
 
 function withWindow(entry, callback) {
   const result = entry.queue.then(callback);
-  entry.queue = result.catch(() => {});
+  const tail = result.catch(() => {});
+  entry.queue = tail;
+  entry.queuedOperations = (entry.queuedOperations || 0) + 1;
+  void tail.then(() => { entry.queuedOperations--; });
   return result;
+}
+
+function acquireAgentWrite(entry, client, taskId) {
+  if (!client?.id?.startsWith('mcp-')) return () => {};
+  const now = performance.now();
+  const current = entry.writeLease;
+  if (current && current.owner !== client.id && (current.active || current.expires > now)) {
+    throw Object.assign(Error('这个标签正在由另一位 Agent 操作，请等待或打开自己的标签。'), { code: 'busy_by_agent' });
+  }
+  const lease = current?.owner === client.id ? current : { owner: client.id, active: 0, expires: 0 };
+  entry.writeLease = lease;
+  lease.taskId = taskId;
+  lease.active++;
+  return () => {
+    lease.active--;
+    lease.expires = performance.now() + AGENT_WRITE_LEASE_MS;
+  };
+}
+
+async function runFormBatch(entry, steps) {
+  if (!validFormBatch(steps)) throw Error('连续操作只接受 2 至 5 个名称明确的填表动作。');
+  const results = [];
+  const navigationVersion = entry.navigationVersion;
+  const page = entry.view.webContents;
+  const originalUrl = page.getURL();
+  let completed = 0;
+  let code;
+  for (const step of steps) {
+    if (entry.handoff.verification || entry.engine.nativeDialogs?.current) { code = 'dialog'; break; }
+    if (entry.navigationVersion !== navigationVersion || page.getURL() !== originalUrl) { code = 'navigation_changed'; break; }
+    const result = await entry.engine.act(step, entry.actionTaskScope, { formBatch: true });
+    results.push(result);
+    if (result.ok !== true || result.verified !== true) { code = result.code || 'unverified_step'; break; }
+    completed++;
+    if (result.blocker || result.dialog || result.snapshot?.dialogs?.length || entry.engine.nativeDialogs?.current) {
+      code = 'dialog';
+      break;
+    }
+    if (entry.navigationVersion !== navigationVersion || page.getURL() !== originalUrl || result.openedWindow) {
+      code = 'navigation_changed';
+      break;
+    }
+  }
+  const verified = completed === steps.length && !code;
+  return { microBatch: true, ok: verified, verified, completed, requested: steps.length, results, ...(code && { code }) };
 }
 
 function acquireJobFeed(entry, verifiedHandoff) {
@@ -921,7 +1105,7 @@ function backgroundChanged(job) {
 function publicState() {
   const { profiles: items, defaultId } = publicProfiles();
   return {
-    windows: [...windows.values()].map(publicWindow), jobs: allJobs(),
+    windows: [...windows.values()].filter(entry => !entry.temporaryProfile).map(publicWindow), jobs: allJobs(),
     demoUrl: demoBase,
     chromium: process.versions.chrome, platform: process.platform, activeId, profiles: items, defaultProfileId: defaultId
   };
@@ -959,6 +1143,7 @@ async function dispatch(action, args = {}, source = 'external', client) {
 
 async function dispatchBrowser(action, args, source, client) {
   const sessionId = /^mcp-[a-f0-9-]{36}$/i.test(client?.id || '') ? client.id : undefined;
+  const accessible = entry => !entry.temporaryProfile || entry.temporaryProfile.scope.sessionId === sessionId;
   if (action === 'list') {
     const { profile, offset = 0, limit } = args;
     if (!Number.isSafeInteger(offset) || offset < 0 || (limit !== undefined && (!Number.isSafeInteger(limit) || limit < 1 || limit > 100))) {
@@ -966,26 +1151,35 @@ async function dispatchBrowser(action, args, source, client) {
     }
     const selected = profile === undefined ? undefined : profiles.resolve(profile);
     if (profile !== undefined && !selected) throw Error('找不到此 Profile。');
-    return [...windows.values()].filter(entry => !selected || selected.id === entry.profileId)
+    return [...windows.values()].filter(entry => accessible(entry) && (!selected || selected.id === entry.profileId))
       .slice(offset, limit === undefined ? undefined : offset + limit).map(agentWindow);
   }
   if (action === 'profiles') return publicProfiles();
   if (action === 'service') return { running: true, visible: host.isVisible() && !host.isMinimized(),
     version: app.getVersion(), browser: 'chromium', chromium: process.versions.chrome };
   if (action === 'open') {
+    checkAgentConnection(sessionId);
     const url = args.url === undefined ? 'about:blank' : webUrl(args.url);
+    const taskScope = sessionId ? { sessionId, taskId: args.taskId } : undefined;
+    if (args.ephemeral === true) {
+      return temporaryProfiles.open(taskScope, lease => createWindow({ url, profileId: lease.id, offscreen: true, taskScope,
+        temporaryProfile: lease, external: true }));
+    }
     const profile = args.newProfile === undefined ? profiles.resolve(args.profile) : await profiles.create(args.newProfile);
     if (!profile) throw Error('找不到此 Profile。');
     if (profileChanges.has(profile.id)) throw Error('此 Profile 正在打开或关闭。');
     if (args.newProfile !== undefined) emit('state', publicState());
-    const taskScope = sessionId ? { sessionId, taskId: args.taskId } : undefined;
-    return createWindow({ url, profileId: profile.id, offscreen: true, taskScope });
+    return createWindow({ url, profileId: profile.id, offscreen: true, taskScope, external: true });
   }
   if (action === 'finishTask' || action === 'disconnectTaskSession') {
     if (!sessionId) throw Error('此操作只清理当前 MCP 连接创建的标签。');
     return finishTask(sessionId, args.taskId, action === 'disconnectTaskSession');
   }
-  if (action === 'close') return closeWindow(args.id);
+  if (action === 'close') {
+    const entry = entryFor(args.id);
+    if (!accessible(entry)) throw Error('找不到浏览器窗口。');
+    return closeWindow(args.id, false, true);
+  }
   if (action === 'diagnostic') return failureDiagnostics.read(args.id, args.image === true);
   if (action === 'jobs') return allJobs(args.id).filter(job => !args.jobId || args.jobId === job.id);
   if (action === 'waitJob') return waitJob(args);
@@ -993,11 +1187,17 @@ async function dispatchBrowser(action, args, source, client) {
   if (action === 'crawlRows') return crawls.rows(args);
   if (action === 'stopJob') return isCrawl(args.jobId) ? crawls.stop(args.jobId).then(crawlSummary) : jobs.stop(args.jobId);
   const entry = entryFor(args.id);
+  if (!accessible(entry)) throw Error('找不到浏览器窗口。');
+  if (entry.temporaryProfile && ['requestVerification', 'waitHandoff', 'requestCollection', 'waitCollection',
+    'crawl', 'submitJob', 'resumeJob', 'rerunScript'].includes(action)) {
+    throw Object.assign(Error('请在持久 Profile 中使用需要人工交接或后台续跑的任务。'), { code: 'persistent_profile_required' });
+  }
   const checkLogin = () => {
     if (entry.privateLogin && source !== 'human') throw Error('此标签正在等待你登录。请交还后再继续。');
   };
   const readPage = callback => withWindow(entry, () => {
     checkLogin();
+    wakeTab(entry);
     return callback();
   });
   if (action === 'status') return { ...(source === 'human' ? publicWindow(entry) : agentWindow(entry)), jobs: allJobs(args.id) };
@@ -1061,9 +1261,13 @@ async function dispatchBrowser(action, args, source, client) {
   if (action === 'wait') {
     checkLogin();
     const wait = entry.agentPageWait ||= new AbortController();
-    const result = await entry.engine.wait(args, { signal: wait.signal });
-    wait.signal.throwIfAborted();
-    return result;
+    entry.pageWaits++;
+    wakeTab(entry);
+    try {
+      const result = await entry.engine.wait(args, { signal: wait.signal });
+      wait.signal.throwIfAborted();
+      return result;
+    } finally { entry.pageWaits--; }
   }
   if (action === 'feed') {
     return readPage(() => {
@@ -1072,36 +1276,59 @@ async function dispatchBrowser(action, args, source, client) {
       return entry.feed.request(args);
     });
   }
+  if (action === 'pageErrors') return readPage(() => {
+    entry.pageErrors ||= new PageErrorTap(entry.view.webContents);
+    return entry.pageErrors.request(args);
+  });
   if (action === 'capture') return readPage(() => entry.engine.enqueue(async () => {
-    const release = useParkedSurface(entry);
-    try { return await captureRegion({ engine: entry.engine, options: args }); }
+    const release = args.fullPage ? undefined : useParkedSurface(entry);
+    try { return await captureRegion({ engine: entry.engine, options: { ...args, preferCDP: entry.offscreen && !release } }); }
     finally { release?.(); }
   }));
-  if (action !== 'act' && action !== 'batch') throw Error('未知浏览器指令。');
-  return readPage(async () => {
+  if (action !== 'act' && action !== 'batch' && action !== 'setViewport') throw Error('未知浏览器指令。');
+  checkLogin();
+  const originalTask = entry.taskScope?.sessionId === sessionId ? entry.taskScope?.taskId : undefined;
+  if (entry.temporaryProfile && args.taskId !== undefined && args.taskId !== originalTask) {
+    throw Object.assign(Error('临时标签只属于创建它的任务。'), { code: 'temporary_task_mismatch' });
+  }
+  const writeTask = args.taskId ?? originalTask;
+  const releaseWrite = acquireAgentWrite(entry, source === 'external' ? client : undefined, writeTask);
+  const scope = sessionId ? { sessionId, taskId: writeTask } : undefined;
+  const operation = readPage(async () => {
+    checkAgentConnection(sessionId);
     if (backgroundOwns(entry.id)) throw Error('当前窗口有后台任务在运行。');
     if (entry.handoff.verification && source !== 'human') throw Error('需要人工验证。请等待用户交还，再读取最新页面。');
     if (entry.collectionEnabled && source !== 'human') throw Error('此 Profile 处于批量采集模式，请手动切换到实时看屏后再操作网页。');
+    if (action === 'setViewport') return entry.engine.setViewport(args);
     const group = action === 'batch' ? args.steps : [args];
-    if (!Array.isArray(group) || group.length !== 1) throw Error('实时控制每次执行一个动作。请先读取当前动作的结果。');
+    if (!Array.isArray(group) || !group.length) throw Error('请发送一个实时动作，或一个连续填表动作组。');
     const act = { ...group[0] };
     if (act.type === 'navigate') act.url = webUrl(act.url);
     let result;
     entry.externalInput = source !== 'human';
-    if (sessionId) entry.actionTaskScope = { sessionId,
-      taskId: args.taskId ?? (entry.taskScope?.sessionId === sessionId ? entry.taskScope.taskId : undefined) };
+    entry.actionTaskScope = scope;
     try {
-      result = source === 'human' && act.type === 'navigate'
-        ? { ...await loadBrowserPage(entry, act.url), type: act.type }
-        : await entry.engine.act(act, entry.actionTaskScope);
+      if (group.length > 1) result = await runFormBatch(entry, group);
+      else if (act.type !== 'navigate') result = await entry.engine.act(act, entry.actionTaskScope);
+      else if (source === 'human') result = { ...await loadBrowserPage(entry, act.url), type: act.type };
+      else result = await navigationAdmission.run(entry.profileId, act.url, () => {
+        checkAgentConnection(sessionId);
+        return entry.engine.act(act, entry.actionTaskScope);
+      });
     } finally {
       entry.externalInput = false;
       entry.actionTaskScope = undefined;
     }
     report(entry, { status: result?.ok === false ? 'failed' : 'ready',
       task: result?.error || (typeof result?.feedback === 'string' ? result.feedback : '') });
-    return action === 'batch' ? { results: [result] } : result;
+    return action === 'batch' && group.length === 1 ? { results: [result] } : result;
   });
+  if (scope) (entry.pendingInputs ||= new Map()).set(operation, scope);
+  try { return await operation; }
+  finally {
+    entry.pendingInputs?.delete(operation);
+    releaseWrite();
+  }
 }
 async function serveDemo() {
   const html = await readFile(path.join(__dirname, 'demo.html'));
@@ -1365,6 +1592,7 @@ async function handleShellRequest(action, args) {
         const feed = entry.feed;
         entry.feed = undefined;
         void feed?.stop().catch(() => {});
+        entry.pageErrors?.stop();
         report(entry, { status: 'waiting', realtimeActive: false });
         return { ready: true };
       });
@@ -1489,8 +1717,17 @@ async function start() {
   if (!isSmoke && !backgroundStart) host.show();
   setTimeout(() => refreshPreview(windows.values().next().value), 350);
   previewTimer = setInterval(() => {
+    const idleBefore = performance.now() - BACKGROUND_IDLE_MS;
+    for (const entry of windows.values()) {
+      const page = entry.view.webContents;
+      if (entry.id === activeId || entry.lastUsed >= idleBefore || entry.idleThrottled || entry.queuedOperations ||
+          entry.pageWaits || entry.downloads || entry.handoff.verification || entry.surfaceLeases || backgroundOwns(entry.id) ||
+          !page || page.isDestroyed() || page.isLoadingMainFrame()) continue;
+      page.setBackgroundThrottling(true);
+      entry.idleThrottled = true;
+    }
     if (activeId) return;
-    const items = [...windows.values()];
+    const items = [...windows.values()].filter(entry => !entry.temporaryProfile);
     if (items.length) refreshPreview(items[previewIndex++ % items.length]);
   }, 2200);
   previewTimer.unref();
@@ -1515,6 +1752,7 @@ app.on('before-quit', event => {
     entry.handoff.close();
     entry.collectionGate.close();
     if (entry.feed) feedStops.push(entry.feed.stop());
+    entry.pageErrors?.stop();
   }
   Promise.allSettled([jobs?.close(), crawls?.close(), gateway?.close(), library?.flush({ syncOpen: true }), stateWrite, ...feedStops]).finally(async () => {
     crawlBrowser?.close();
@@ -1524,6 +1762,7 @@ app.on('before-quit', event => {
       if (page && !page.isDestroyed()) page.close();
       disposeQuietHost(entry);
     }
+    for (const auxiliary of quietHosts) if (!auxiliary.isDestroyed()) auxiliary.destroy();
     if (activityLog) {
       activityLog.record({ source: 'system', action: 'shutdown', phase: 'finished', status: 'completed' });
       await Promise.race([activityLog.flush().catch(() => {}), new Promise(resolve => {

@@ -67,6 +67,29 @@ test('capture retries oversized images within a bound and returns no image after
   await assert.rejects(captureRegion({ engine, options }), { code: 'stale_ref' });
 });
 
+test('full-page capture uses bounded document coordinates without returning a pointer ID', async () => {
+  const rect = { x: 0, y: 0, width: 400, height: 1760 };
+  const calls = [];
+  const engine = { presented: false,
+    contents: { capturePage() { assert.fail('Full-page capture is not a parked viewport copy.'); } },
+    resolveCaptureRegion: () => ({ rect, revision: 'scene', scroll: { x: 0, y: 250 } }),
+    command(method, params) {
+      calls.push({ method, params });
+      return { data: header(400, 1760).toString('base64') };
+    },
+    rememberVisualCapture() { assert.fail('Document pixels cannot be used as viewport coordinates.'); },
+  };
+  const result = await captureRegion({ engine, options: { revision: 'scene', fullPage: true } });
+  assert.deepEqual(calls, [{ method: 'Page.captureScreenshot', params: { format: 'jpeg', quality: 60,
+    captureBeyondViewport: true, fromSurface: true, optimizeForSpeed: true, clip: { ...rect, scale: 1 } } }]);
+  assert.equal(result.fullPage, true);
+  assert.equal(result.height, 1760);
+  assert.equal(result.captureId, undefined);
+  await assert.rejects(captureRegion({ engine, options: { revision: 'scene', fullPage: true, rect } }), { code: 'capture_invalid' });
+  rect.height = 20_000;
+  await assert.rejects(captureRegion({ engine, options: { revision: 'scene', fullPage: true } }), { code: 'capture_limit' });
+});
+
 test('parked capture copies only the viewport crop and scales the actual bitmap', async () => {
   const calls = [];
   const mockImage = (width, height) => ({

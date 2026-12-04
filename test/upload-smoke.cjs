@@ -42,6 +42,10 @@ async function run() {
     response.end('<form action="/submit" method="post" enctype="multipart/form-data">' +
       '<input name="file" type="file" aria-label="Top file"><button>Send one file</button></form>' +
       '<input type="text" aria-label="Ordinary text"><input type="file" aria-label="Disabled upload" disabled>' +
+      '<div><label for="visible-file">Visible labelled file</label><input type="file" id="visible-file"></div>' +
+      '<div><label>Visible wrapped file<input type="file" id="wrapped-file"></label></div>' +
+      '<div><label for="first-same">Same readable file</label><input type="file" id="first-same"></div>' +
+      '<div><label for="second-same">Same readable file</label><input type="file" id="second-same"></div>' +
       '<input type="file" aria-label="Replaceable upload"><input type="file" aria-label="Processing upload" onchange="this.disabled=true">' +
       '<div role="presentation" tabindex="0" onclick="this.querySelector(\'input\').click()">' +
       '<input type="file" id="dropzone" hidden multiple><p>Drop or choose attachments</p></div>' +
@@ -67,10 +71,22 @@ async function run() {
       return browser.act({ type: 'upload', ref: field.ref, revision: revision ?? snapshot.revision, files, receiptOnly: true });
     };
     assert.equal((await select('Top file', ['relative.txt'])).code, 'invalid_upload');
-    assert.equal((await select('Top file', filenames, undefined, 'previous-visit')).code, 'stale_ref');
+    const staleRevision = await select('Top file', filenames, undefined, 'previous-visit');
+    assert.equal(staleRevision.code, 'stale_ref', JSON.stringify(staleRevision));
     assert.equal((await select('Top file', filenames)).code, 'upload_single_file');
     assert.equal((await select('Ordinary text', filenames.slice(0, 1))).code, 'invalid_upload_target');
     assert.equal((await select('Disabled upload', filenames.slice(0, 1))).code, 'not_actionable');
+    const fileScene = await browser.observe({ scope: 'all', limit: 120 });
+    for (const name of ['Visible labelled file', 'Visible wrapped file']) {
+      const matching = fileScene.elements.filter(item => item.name === name);
+      assert.equal(matching.length, 1, JSON.stringify(matching));
+      assert.equal(matching[0].fileInput, true);
+      assert.equal(matching[0].fileChooser, undefined);
+    }
+    const sameName = fileScene.elements.filter(item => item.name === 'Same readable file');
+    assert.equal(sameName.length, 2, JSON.stringify(sameName));
+    assert.notEqual(sameName[0].ref, sameName[1].ref);
+    assert.equal((await select('Visible labelled file', filenames.slice(0, 1))).verified, true);
     const beforeReplacement = await browser.observe({ scope: 'all' });
     const replaced = beforeReplacement.elements.find(item => item.name === 'Replaceable upload');
     await page.executeJavaScript(`(() => {
@@ -132,6 +148,7 @@ async function run() {
     assert.match(submissions[0].body, /filename="input-one.txt"[\s\S]*controlled fixture 1[\s\S]*filename="input-two.txt"[\s\S]*controlled fixture 2/);
     assert.match(submissions[1].body, /filename="input-one.txt"[\s\S]*controlled fixture 1/);
     console.log(JSON.stringify({ topPage: true, oopif: true, multiFile: true, staleRef: true, rejectedOtherInputs: true,
+      nativeLabelsDeduplicated: true, distinctSameNameFilesPreserved: true,
       ownedDropzone: true, nativeLabelChooser: true, crossFrameChooser: true, mismatchedChooserRejected: true, chooserTimeout: true,
       separatelySubmittedRealMultipart: true, chromium: process.versions.chrome }));
   } finally {

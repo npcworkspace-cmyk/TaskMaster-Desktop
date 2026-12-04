@@ -1,6 +1,6 @@
 {
   "name": "taskmaster-desktop",
-  "version": "0.4.10",
+  "version": "0.4.11",
   "private": true,
   "description": "TaskMaster Desktop browser workspace for AI agents",
   "license": "MIT",
@@ -43,6 +43,8 @@
       "test/gesture-smoke.cjs",
       "test/focus-input-smoke.cjs",
       "test/settings-navigation-smoke.cjs",
+      "test/concurrency-smoke.cjs",
+      "test/form-batch-smoke.cjs",
       "package.json"
     ],
     "win": {

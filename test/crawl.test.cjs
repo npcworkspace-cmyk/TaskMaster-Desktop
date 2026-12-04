@@ -282,7 +282,7 @@ test('only invokes the explicitly selected Chromium bridge and checks the bridge
     seeds: [base + '/site'], scope: [base + '/site'], maxPages: 1, render: 'browser',
     readySelector: '.data', concurrency: 12, requestTimeoutMs: 4000,
   } });
-  assert.equal(job.project.concurrency, 3);
+  assert.equal(job.project.concurrency, 12);
   assert.equal((await completed(crawler, job.id)).progress.succeeded, 1);
   assert.equal(calls.length, 1);
   assert.equal(calls[0].jobId, job.id);

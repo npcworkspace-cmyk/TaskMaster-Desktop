@@ -318,7 +318,7 @@ test('named clicks use the existing single-action route and require exact target
   assert.deepEqual(act.inputSchema.properties.match.required, ['name', 'role']);
   assert.ok(act.inputSchema.properties.match.properties.role.enum.includes('disclosuretriangle'));
   assert.equal(act.annotations?.readOnlyHint, undefined);
-  assert.equal(batch.inputSchema.properties.steps.items.properties.match, undefined);
+  assert.equal(batch.inputSchema.properties.steps.then.items.properties.match, undefined);
   assert.deepEqual(JSON.parse(messages.get(3).content[0].text), { action: 'act', args });
   for (let id = 4; id <= requests.length; id++) {
     const { isError, content } = messages.get(id);
@@ -397,7 +397,8 @@ test('single named checkbox actions forward the desired boolean through CLI and 
   assert.equal(act.inputSchema.properties.checked.type, 'boolean');
   assert.ok(act.inputSchema.properties.match.properties.role.enum.includes('checkbox'));
   assert.equal(act.annotations?.readOnlyHint, undefined);
-  assert.ok(!batch.inputSchema.properties.steps.items.properties.type.enum.includes('setChecked'));
+  assert.ok(!batch.inputSchema.properties.steps.then.items.properties.type.enum.includes('setChecked'));
+  assert.ok(batch.inputSchema.properties.steps.else.items.oneOf.some(step => step.properties.type.const === 'setChecked'));
   assert.deepEqual(JSON.parse(replies.get(3).content[0].text), { ok: true, verified: true, checked: true });
   for (let id = 4; id <= requests.length; id++) assert.equal(replies.get(id).isError, true);
   assert.deepEqual(calls, [['act', args], ['act', set]]);
@@ -560,13 +561,15 @@ test('MCP toolsets advertise and accept only their own tools, with a full defaul
   const prefix = names => names.split(' ').map(name => `browser_${name}`);
   const service = 'list profiles open close finish_task service request_collection wait_collection';
   const handoff = ' status request_verification wait_handoff';
-  assert.deepEqual(interactive.names, prefix(service + ' observe find wait capture diagnostic extract feed act batch' + handoff));
+  assert.deepEqual(interactive.names, prefix(service + ' observe find wait capture set_viewport diagnostic page_errors extract feed act batch' + handoff));
   assert.deepEqual(crawl.names, prefix(service + ' diagnostic feed' + handoff + ' crawl crawl_rows jobs wait_job resume_job stop_job'));
-  assert.deepEqual(full.names, prefix(service + ' observe find wait capture diagnostic extract feed act batch' + handoff +
+  assert.deepEqual(full.names, prefix(service + ' observe find wait capture set_viewport diagnostic page_errors extract feed act batch' + handoff +
     ' crawl crawl_rows jobs wait_job job_result submit_job resume_job script_versions rerun_script stop_job'));
   const byName = new Map(JSON.parse(interactive.line).result.tools.map(entry => [entry.name, entry.inputSchema.properties]));
   assert.equal(byName.get('browser_open').taskId.maxLength, 80);
+  assert.equal(byName.get('browser_open').ephemeral.type, 'boolean');
   assert.deepEqual(byName.get('browser_finish_task'), { taskId: byName.get('browser_open').taskId });
+  assert.equal(byName.get('browser_batch').steps.maxItems, 5);
   for (const name of ['browser_observe', 'browser_find', 'browser_wait', 'browser_capture', 'browser_extract']) {
     assert.equal(byName.get(name).frameId.type, 'string');
   }
@@ -845,4 +848,85 @@ test('MCP task finish follows pending opens in its group and disconnect cleans u
   assert.ok(calls.every(call => call.identity.id === cleanup.identity.id));
   assert.equal(replies.find(reply => reply.id === 6).error?.code, -32602);
   assert.equal(replies.find(reply => reply.id === 7).error?.code, -32602);
+});
+
+test('MCP runs same-task opens and scoped actions concurrently and isolates work after finish', { timeout: 5000 }, async () => {
+  const before = Object.fromEntries(['open-a', 'open-b', 'act', 'batch'].map(key => [key, Promise.withResolvers()]));
+  const overlap = Promise.withResolvers();
+  const finishStarted = Promise.withResolvers();
+  const releaseFinish = Promise.withResolvers();
+  const otherStarted = Promise.withResolvers();
+  const calls = [];
+  const client = { async send(action, args) {
+    const key = args.url || action;
+    calls.push(key);
+    if (before[key]) {
+      if (Object.keys(before).every(name => calls.includes(name))) overlap.resolve();
+      await before[key].promise;
+    }
+    if (key === 'other') otherStarted.resolve();
+    if (action === 'finishTask') {
+      finishStarted.resolve();
+      await releaseFinish.promise;
+    }
+    return action === 'open' ? { id: key } : {};
+  } };
+  const output = new PassThrough();
+  output.resume();
+  const messages = [
+    { id: 1, method: 'initialize', params: { protocolVersion: '2025-11-25' } },
+    ...[
+      ['browser_open', { taskId: 'group', url: 'open-a' }],
+      ['browser_open', { taskId: 'group', url: 'open-b' }],
+      ['browser_act', { taskId: 'group', id: 'wa', type: 'click' }],
+      ['browser_batch', { taskId: 'group', id: 'wb', steps: [{ type: 'reload' }] }],
+      ['browser_finish_task', { taskId: 'group' }],
+      ['browser_open', { taskId: 'group', url: 'open-after' }],
+      ['browser_open', { taskId: 'other', url: 'other' }],
+    ].map(([name, args], index) => ({ id: index + 2, method: 'tools/call', params: { name, arguments: args } })),
+  ];
+  const serving = serveMcp(client, Readable.from(messages.map(message => JSON.stringify({ jsonrpc: '2.0', ...message }) + '\n')), output);
+  await Promise.all([overlap.promise, otherStarted.promise]);
+  assert.ok(!calls.includes('finishTask'));
+  assert.ok(!calls.includes('open-after'));
+  before['open-a'].resolve();
+  before['open-b'].reject(Error('Failed open does not block finish'));
+  before.act.resolve();
+  before.batch.resolve();
+  await finishStarted.promise;
+  assert.ok(!calls.includes('open-after'));
+  releaseFinish.resolve();
+  await serving;
+  assert.deepEqual(calls.slice(-3), ['finishTask', 'open-after', 'disconnectTaskSession']);
+});
+
+test('MCP abort cleans up an unconfirmed open without dispatching queued task work', { timeout: 5000 }, async () => {
+  const openStarted = Promise.withResolvers();
+  const releaseOpen = Promise.withResolvers();
+  const calls = [];
+  const terminate = new AbortController();
+  const client = { async send(action, args) {
+    calls.push({ action, args });
+    if (action === 'open') {
+      openStarted.resolve();
+      await releaseOpen.promise;
+    }
+  } };
+  const input = new PassThrough();
+  const output = new PassThrough();
+  output.resume();
+  const serving = serveMcp(client, input, output, { terminate: terminate.signal });
+  input.write([
+    { id: 1, method: 'initialize', params: { protocolVersion: '2025-11-25' } },
+    ...[
+      ['browser_open', { taskId: 'group' }], ['browser_finish_task', { taskId: 'group' }],
+      ['browser_open', { taskId: 'group' }],
+    ].map(([name, args], index) => ({ id: index + 2, method: 'tools/call', params: { name, arguments: args } })),
+  ].map(message => JSON.stringify({ jsonrpc: '2.0', ...message }) + '\n').join(''));
+  await openStarted.promise;
+  terminate.abort();
+  input.end();
+  releaseOpen.reject(Error('Open was received but the result was lost'));
+  await serving;
+  assert.deepEqual(calls.map(call => call.action), ['open', 'disconnectTaskSession']);
 });

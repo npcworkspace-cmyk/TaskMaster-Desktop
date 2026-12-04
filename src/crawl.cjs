@@ -18,6 +18,7 @@ const MAX_LINKS = 240;
 const MAX_TEXT = 65536;
 const MAX_ORIGIN_REQUESTS = 8;
 const ROW_PAGE_BYTES = 64 * 1024;
+const RATE_LIMIT_DELAY = 1000;
 
 class Halt extends Error {
   constructor(status, message) {
@@ -69,8 +70,7 @@ function normalizeProject(project, browserAvailable) {
   return {
     seeds, scope, followLinks: project.followLinks === true, render, readySelector,
     maxPages: integer(project.maxPages, 250, 1, 5000, '最大页面数'),
-    concurrency: render === 'browser' ? Math.min(concurrency, 3) : concurrency,
-    perOrigin: render === 'browser' ? Math.min(perOrigin, 3) : perOrigin,
+    concurrency, perOrigin,
     maxBytes: integer(project.maxBytes, 1024 * 1024, 1024, 8 * 1024 * 1024, '单页字节上限'),
     maxOutputBytes: integer(project.maxOutputBytes, 128 * 1024 * 1024, 1024, 512 * 1024 * 1024, '文件字节上限'),
     retries: integer(project.retries, 2, 0, 4, '重试次数'),
@@ -214,6 +214,10 @@ function retryAfter(value) {
   }
   const time = Date.parse(value);
   return Number.isNaN(time) ? null : Math.max(0, time - Date.now());
+}
+
+function originBackoff(status, header) {
+  return retryAfter(header) ?? (status === 429 ? RATE_LIMIT_DELAY : null);
 }
 
 async function sleep(milliseconds, signal) {
@@ -637,7 +641,7 @@ class CrawlManager {
           headers: { accept: 'application/json,text/html,application/xhtml+xml,text/plain' },
         });
         const status = response.status;
-        const wait = retryAfter(response.headers.get('retry-after'));
+        const wait = originBackoff(status, response.headers.get('retry-after'));
         if (wait !== null && (RETRYABLE.has(status) || REDIRECT.has(status))) {
           origin.cooldown = Math.max(origin.cooldown, Date.now() + wait);
         }
@@ -662,20 +666,28 @@ class CrawlManager {
   }
 
   async captureBrowser(url, project, signal, jobId) {
-    return this.withOrigin(url, signal, async () => {
+    return this.withOrigin(url, signal, async (origin) => {
       const inScope = (candidate) => {
         const normalized = cleanUrl(candidate);
         return normalized ? withinScope(normalized, project.scope) : false;
       };
+      let retryDelay = null;
       const response = await this.browserPage({
-        url, signal: AbortSignal.any([signal, AbortSignal.timeout(project.requestTimeoutMs)]),
-        maxBytes: project.maxBytes, inScope, scope: project.scope, jobId,
+        url, signal, availableAt: () => origin.cooldown, maxBytes: project.maxBytes, inScope, scope: project.scope, jobId,
         requestTimeoutMs: project.requestTimeoutMs, readySelector: project.readySelector,
+        onResponse: ({ status, retryAfter: header }) => {
+          if (!RETRYABLE.has(status) && !REDIRECT.has(status)) return;
+          const wait = originBackoff(status, header);
+          if (wait !== null) {
+            retryDelay = wait;
+            origin.cooldown = Math.max(origin.cooldown, Date.now() + wait);
+          }
+        },
       });
       const final = cleanUrl(response?.url || url);
       if (!final || !inScope(final)) return { url, status: null, links: [], error: '页面导航超出采集范围。' };
       const status = response.status ?? 200;
-      if (status < 200 || status >= 300) return { url: final, status, links: [], error: 'HTTP ' + status };
+      if (status < 200 || status >= 300) return { url: final, status, links: [], error: 'HTTP ' + status, retryDelay };
       const text = String(response.text || '').slice(0, MAX_TEXT);
       const links = linkList(Array.isArray(response.links) ? response.links.slice(0, MAX_LINKS * 2) : [], final, project.scope);
       return {
