@@ -392,7 +392,8 @@ test('single named checkbox actions forward the desired boolean through CLI and 
   const act = catalog.find(tool => tool.name === 'browser_act');
   const batch = catalog.find(tool => tool.name === 'browser_batch');
   assert.ok(act.inputSchema.properties.type.enum.includes('setChecked'));
-  assert.match(act.description, /setChecked requires match with role checkbox and checked; omit ref and waitFor/);
+  assert.match(act.description, /setChecked requires match with role checkbox and checked/);
+  assert.match(act.description, /omit ref and waitFor/i);
   assert.equal(act.inputSchema.properties.checked.type, 'boolean');
   assert.ok(act.inputSchema.properties.match.properties.role.enum.includes('checkbox'));
   assert.equal(act.annotations?.readOnlyHint, undefined);
