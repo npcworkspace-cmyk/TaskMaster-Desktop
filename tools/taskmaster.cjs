@@ -5,6 +5,7 @@ const http = require('node:http');
 const fs = require('node:fs/promises');
 const path = require('node:path');
 const readline = require('node:readline');
+const { setTimeout: delay } = require('node:timers/promises');
 const { createHash, randomUUID } = require('node:crypto');
 const { parseArgs } = require('node:util');
 const { HOST, ROUTE, MAX_REQUEST, MAX_RESPONSE, CLICK_MATCH_ROLES, PROFILE_VALUE_LIMIT, COLLECTION_REASON_LIMIT,
@@ -16,12 +17,15 @@ const { version } = require('../package.json');
 
 const PROTOCOLS = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05'];
 const MAX_BATCH_STEPS = 1;
+const TASK_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,79}$/;
 const RECEIPT_COMMANDS = new Set(['wait', 'click', 'click-match', 'set-checked', 'fill', 'press', 'hover', 'select-option', 'navigate', 'back', 'reload', 'scroll']);
 const GEOMETRY_COMMANDS = new Set([...RECEIPT_COMMANDS, 'observe', 'find', 'batch']);
 const string = { type: 'string' };
 const number = { type: 'number' };
 const boolean = { type: 'boolean' };
 const id = { type: 'string', description: 'Window ID from browser_list' };
+const taskId = { type: 'string', minLength: 1, maxLength: 80, pattern: TASK_ID.source,
+  description: 'Unique ID for one user task. Reuse it on that task’s opens and finish call.' };
 const frameId = { type: 'string', minLength: 1, description: 'Frame ID from observe or find' };
 const groupName = { type: 'string', minLength: 1, maxLength: 200, description: 'Match a normalized group or parent name exactly' };
 const geometry = { type: 'boolean', description: 'Include routine snapshot coordinates where available' };
@@ -95,7 +99,7 @@ function tool(name, action, description, properties, required = [], readOnly = f
   return { action, tool: { name, description, inputSchema: {
     type: 'object', properties, required, additionalProperties: false,
   }, ...(readOnly && { annotations: { readOnlyHint: true } }),
-  ...(action === 'close' && { annotations: { readOnlyHint: false, destructiveHint: true } }) } };
+  ...(['close', 'finishTask'].includes(action) && { annotations: { readOnlyHint: false, destructiveHint: true } }) } };
 }
 
 const tools = [
@@ -103,12 +107,16 @@ const tools = [
     profile: { ...string, description: 'Filter by Profile ID or name' }, offset: integer(0, 10000), limit: { ...integer(1, 100), default: 20 },
   }, [], true),
   tool('browser_profiles', 'profiles', 'List Profiles, the default Profile and each Profile mode (realtime or collection).', {}, [], true),
-  tool('browser_open', 'open', 'Create a browser window. Optionally choose one existing profile or name one new profile.', {
+  tool('browser_open', 'open', 'Open a temporary tab owned by this MCP connection. Use a unique taskId for each user task, including in concurrent chats. Choose an existing Profile or name a new one.', {
     url: string,
     profile: { type: 'string', minLength: 1, maxLength: PROFILE_VALUE_LIMIT, description: 'Existing profile name or ID' },
     newProfile: { type: 'string', minLength: 1, maxLength: PROFILE_VALUE_LIMIT, description: 'New profile name' },
+    taskId,
   }),
   tool('browser_close', 'close', 'Close one finished tab by ID. Active jobs, resumable checkpoints, verification, downloads and pages that ask to keep unsaved changes are protected.', { id }, ['id']),
+  tool('browser_finish_task', 'finishTask',
+    'Before your final answer, finish this task and close its temporary tabs opened by this MCP connection. Pass the same taskId used on open. Omitting taskId closes only ungrouped tabs owned by this connection. Protected tabs are reported and stay open while in use.',
+    { taskId }),
   tool('browser_service', 'service', 'Read whether the local service is ready and its window is visible.', {}, [], true),
   tool('browser_request_collection', 'requestCollection', 'Ask the user to switch this Profile to 批量采集. Returns after for browser_wait_collection and collectionEnabled if already enabled.', {
     id, reason: { type: 'string', minLength: 1, maxLength: COLLECTION_REASON_LIMIT },
@@ -193,9 +201,9 @@ const tools = [
 ];
 
 const toolsets = {
-  interactive: new Set(['list', 'profiles', 'open', 'close', 'service', 'requestCollection', 'waitCollection',
+  interactive: new Set(['list', 'profiles', 'open', 'close', 'finishTask', 'service', 'requestCollection', 'waitCollection',
     'observe', 'find', 'wait', 'capture', 'extract', 'feed', 'act', 'batch', 'status', 'requestVerification', 'waitHandoff']),
-  crawl: new Set(['list', 'profiles', 'open', 'close', 'service', 'requestCollection', 'waitCollection',
+  crawl: new Set(['list', 'profiles', 'open', 'close', 'finishTask', 'service', 'requestCollection', 'waitCollection',
     'feed', 'status', 'crawl', 'crawlRows', 'jobs', 'waitJob', 'resumeJob', 'stopJob', 'requestVerification', 'waitHandoff']),
   full: null,
 };
@@ -227,11 +235,14 @@ function mcpContent(action, data) {
 function makeClient(endpointFile, { launch, identity: defaultIdentity } = {}) {
   const connection = new http.Agent({ keepAlive: true });
   const resolveEndpoint = createEndpointResolver({ endpointFile, agent: connection, launch });
+  let connectedEndpoint;
 
-  async function send(action, args, identity = defaultIdentity) {
+  async function send(action, args, identity = defaultIdentity, { connectedOnly = false, signal } = {}) {
     const body = JSON.stringify({ action, args });
     if (Buffer.byteLength(body) > MAX_REQUEST) throw Error('Command exceeds the input limit');
-    const endpoint = await resolveEndpoint();
+    const endpoint = connectedOnly ? connectedEndpoint : await resolveEndpoint();
+    if (!endpoint) throw Error('There is no active TaskMaster Desktop connection');
+    connectedEndpoint = endpoint;
     return new Promise((resolve, reject) => {
       const request = http.request({
         host: HOST,
@@ -239,6 +250,7 @@ function makeClient(endpointFile, { launch, identity: defaultIdentity } = {}) {
         path: ROUTE,
         method: 'POST',
         agent: connection,
+        signal,
         headers: { Authorization: `Bearer ${endpoint.token}`, 'Content-Type': 'application/json',
           'Content-Length': Buffer.byteLength(body), ...(identity && {
             'X-Taskmaster-Agent-Id': identity.id, 'X-Taskmaster-Agent-Name': encodeURIComponent(identity.name),
@@ -276,15 +288,45 @@ function makeClient(endpointFile, { launch, identity: defaultIdentity } = {}) {
   return { send, close: () => connection.destroy() };
 }
 
-async function serveMcp(client, input = process.stdin, output = process.stdout, { toolset = 'full', agentName } = {}) {
+async function serveMcp(client, input = process.stdin, output = process.stdout, { toolset = 'full', agentName, terminate } = {}) {
   const available = new Map(toolsFor(toolset).map(entry => [entry.tool.name, entry]));
   const { instructions, resources } = mcpGuides(toolset);
   const catalog = [...available.values()].map(entry => entry.tool);
   const lines = readline.createInterface({ input, crlfDelay: Infinity, terminal: false });
   const pending = new Set();
-  const identity = { id: randomUUID(), name: agentName || 'MCP Agent' };
+  const taskBoundaries = new Map();
+  const identity = { id: 'mcp-' + randomUUID(), name: agentName || 'MCP Agent' };
   let initialized = false;
-  const send = (id, value) => output.write(`${JSON.stringify({ jsonrpc: '2.0', id, ...value })}\n`);
+  let openedTab = false;
+  let outputClosed = false;
+  const closeOutput = () => {
+    outputClosed = true;
+    lines.close();
+  };
+  const termination = Promise.withResolvers();
+  const onTerminate = () => {
+    closeOutput();
+    termination.resolve();
+  };
+  const send = (id, value) => {
+    if (!outputClosed && !output.destroyed && !output.writableEnded) {
+      output.write(`${JSON.stringify({ jsonrpc: '2.0', id, ...value })}\n`);
+    }
+  };
+
+  async function sendTaskBoundary(action, args) {
+    const group = args.taskId;
+    const previous = taskBoundaries.get(group) || Promise.resolve();
+    const work = previous.catch(() => {}).then(() => client.send(action, args, identity));
+    taskBoundaries.set(group, work);
+    try {
+      const data = await work;
+      if (action === 'open' && typeof data?.id === 'string' && data.id) openedTab = true;
+      return data;
+    } finally {
+      if (taskBoundaries.get(group) === work) taskBoundaries.delete(group);
+    }
+  }
 
   async function processLine(line) {
     let request;
@@ -336,7 +378,18 @@ async function serveMcp(client, input = process.stdin, output = process.stdout, 
     try {
       const args = params.arguments ?? {};
       if (typeof args !== 'object' || Array.isArray(args)) return error(-32602, 'Expected a tool argument object');
-      const data = await client.send(entry.action, entry.action === 'list' ? { limit: 20, ...args } : args, identity);
+      const taskBoundary = entry.action === 'open' || entry.action === 'finishTask';
+      if (taskBoundary && args.taskId !== undefined && (typeof args.taskId !== 'string' || !TASK_ID.test(args.taskId))) {
+        return error(-32602, 'Expected taskId to contain 1–80 letters, digits, hyphens or underscores, starting with a letter or digit');
+      }
+      if (entry.action === 'finishTask' && Object.keys(args).some(key => key !== 'taskId')) {
+        return error(-32602, 'Only taskId is accepted when finishing a browser task');
+      }
+      const data = taskBoundary ? await sendTaskBoundary(entry.action, args)
+        : await client.send(entry.action, entry.action === 'list' ? { limit: 20, ...args } : args, identity);
+      if (data?.openedWindowId || (Array.isArray(data?.results) && data.results.some(result => result?.openedWindowId))) {
+        openedTab = true;
+      }
       return result({ content: mcpContent(entry.action, data) });
     } catch (cause) {
       const text = cause.code ? `${cause.code}: ${cause.message}` : cause.message;
@@ -344,13 +397,29 @@ async function serveMcp(client, input = process.stdin, output = process.stdout, 
     }
   }
 
-  for await (const line of lines) {
-    if (!line.trim()) continue;
-    const work = processLine(line);
-    pending.add(work);
-    work.then(() => pending.delete(work), () => pending.delete(work));
+  output.on('close', closeOutput);
+  output.on('error', closeOutput);
+  terminate?.addEventListener('abort', onTerminate, { once: true });
+  if (terminate?.aborted) onTerminate();
+  try {
+    for await (const line of lines) {
+      if (!line.trim()) continue;
+      const work = processLine(line);
+      pending.add(work);
+      work.then(() => pending.delete(work), () => pending.delete(work));
+    }
+  } finally {
+    const settled = Promise.allSettled(pending);
+    if (terminate) await Promise.race([settled, termination.promise.then(() => delay(1250, undefined, { ref: false }))]);
+    else await settled;
+    if (openedTab) {
+      const signal = AbortSignal.timeout(terminate?.aborted ? 2500 : 5000);
+      await client.send('disconnectTaskSession', {}, identity, { connectedOnly: true, signal }).catch(() => {});
+    }
+    terminate?.removeEventListener('abort', onTerminate);
+    output.off('close', closeOutput);
+    output.off('error', closeOutput);
   }
-  await Promise.allSettled(pending);
 }
 
 const usage = `TaskMaster Desktop browser commands
@@ -606,7 +675,16 @@ async function runCli(argv = process.argv.slice(2)) {
     client = makeClient(values.endpoint ?? defaultEndpointFile(), { launch, identity });
     if (command === 'mcp') {
       if (args.length) throw Error('mcp does not accept positional arguments');
-      await serveMcp(client, process.stdin, process.stdout, { toolset: values.toolset, agentName: explicitName });
+      const termination = process.platform === 'win32' ? undefined : new AbortController();
+      const onTerminate = () => termination.abort();
+      if (termination) process.once('SIGTERM', onTerminate);
+      try {
+        await serveMcp(client, process.stdin, process.stdout,
+          { toolset: values.toolset, agentName: explicitName, terminate: termination?.signal });
+        if (termination?.signal.aborted) return 143;
+      } finally {
+        if (termination) process.off('SIGTERM', onTerminate);
+      }
     } else {
       let data = await client.send(...getCommand(command, args, values));
       if (values.output) {

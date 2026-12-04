@@ -88,6 +88,7 @@ test('persists a result and lets accepted work finish when the window turns off 
   const finished = await until(() => jobs.list()[0]?.status !== 'running' && jobs.list()[0]);
   assert.equal(finished.status, 'completed', finished.error);
   assert.equal(finished.hasCheckpoint, true);
+  assert.equal(jobs.records.get(finished.id).checkpoint, null);
   assert.deepEqual(finished.progress, { done: 1 });
   assert.deepEqual(actions, [{ type: 'click', ref: 'r7', revision: 1 }]);
   assert.deepEqual(JSON.parse(await fs.readFile(finished.resultFile)), {
@@ -222,8 +223,12 @@ test('expires finished copies at startup and keeps older scripts needed for a re
   await assert.rejects(fs.access(path.join(root, finished.id, 'script.mjs')), { code: 'ENOENT' });
   assert.deepEqual(JSON.parse(await fs.readFile(result.resultFile, 'utf8')), { complete: true });
   assert.deepEqual(JSON.parse(await fs.readFile(path.join(root, finished.id, 'job.json'), 'utf8')).checkpoint, { marker: 7 });
+  assert.equal(restored.records.get(finished.id).checkpoint, null);
   await fs.access(path.join(root, ongoing.id, 'script.mjs'));
   await restored.resume({ id: 'a', jobId: ongoing.id });
   const recovered = await until(() => restored.list().find(job => job.id === ongoing.id && job.status === 'completed'));
   assert.deepEqual(JSON.parse(await fs.readFile(recovered.resultFile, 'utf8')), { recovered: { cursor: 39 } });
+  await restored.cleanup(true);
+  assert.deepEqual(JSON.parse(await fs.readFile(path.join(root, finished.id, 'job.json'), 'utf8')).checkpoint, { marker: 7 });
+  assert.equal(restored.records.get(finished.id).checkpoint, null);
 });

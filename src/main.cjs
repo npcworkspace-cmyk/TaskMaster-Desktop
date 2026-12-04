@@ -30,6 +30,7 @@ if (process.env.TASKMASTER_DATA_DIR) app.setPath('userData', process.env.TASKMAS
 const windows = new Map();
 const closedTabs = new Map();
 const profileChanges = new Set();
+const openingProfiles = new Map();
 const jobWaiters = new Map();
 const collectionProfiles = new Set();
 const agentActivity = new Map();
@@ -181,11 +182,19 @@ function parkView(entry) {
   host.contentView.addChildView(entry.view, 0);
   if (entry.surfaceLeases) entry.view.setVisible(true);
 }
+function disposeQuietHost(entry) {
+  clearTimeout(entry.quietIdleTimer);
+  const auxiliary = entry.quietHost;
+  entry.quietHost = undefined;
+  if (auxiliary && !auxiliary.isDestroyed()) auxiliary.destroy();
+}
+
 function useParkedSurface(entry) {
   if (!entry.parked || !host || host.isDestroyed()) return null;
   if (!entry.offscreen && (!host.isVisible() || host.isMinimized())) return null;
   if (!entry.surfaceLeases) {
     if (entry.offscreen) {
+      clearTimeout(entry.quietIdleTimer);
       const { width, height } = entry.view.getBounds();
       entry.quietHost ||= new BrowserWindow({ show: false, focusable: false, skipTaskbar: true, frame: false,
         useContentSize: true, enableLargerThanScreen: true, paintWhenInitiallyHidden: true, width, height,
@@ -210,6 +219,8 @@ function useParkedSurface(entry) {
       const { width, height } = entry.view.getBounds();
       entry.view.setBounds({ x: -width - 1, y: 0, width, height });
       host.contentView.addChildView(entry.view, 0);
+      entry.quietIdleTimer = setTimeout(() => disposeQuietHost(entry), 1500);
+      entry.quietIdleTimer.unref();
     }
     if (update && activeId === entry.id) updateView();
   };
@@ -290,7 +301,14 @@ async function createWindow({ url = 'about:blank', profileId, restore = false, .
   const destination = url === '@demo' ? demoBase : webUrl(url);
   const extensions = library?.activate(profile.id);
   if (extensions) {
-    for (const result of await extensions) if (result.status === 'rejected') emit('error', result.reason.message);
+    openingProfiles.set(profile.id, (openingProfiles.get(profile.id) || 0) + 1);
+    try {
+      for (const result of await extensions) if (result.status === 'rejected') emit('error', result.reason.message);
+    } finally {
+      const openings = openingProfiles.get(profile.id) - 1;
+      if (openings) openingProfiles.set(profile.id, openings);
+      else openingProfiles.delete(profile.id);
+    }
   }
   const entry = mountWindow({ ...options, profileId: profile.id });
   if (restore) entry.url = destination;
@@ -300,7 +318,8 @@ async function createWindow({ url = 'about:blank', profileId, restore = false, .
   return publicWindow(entry);
 }
 
-function mountWindow({ id = randomUUID(), title = '新标签页', profileId, offscreen = false, guest } = {}) {
+function mountWindow({ id = randomUUID(), title = '新标签页', profileId, offscreen = false, guest,
+  taskScope, familyId = id, openedForJob } = {}) {
   if (windows.has(id)) throw Error('此窗口已存在。');
   previewsPaused = false;
   const view = new WebContentsView({
@@ -315,7 +334,7 @@ function mountWindow({ id = randomUUID(), title = '新标签页', profileId, off
     id, view, title, profileId, url: 'about:blank', engine: new BrowserEngine({ view, id }), offscreen: offscreen === true,
     batchEnabled: collectionProfiles.has(profileId), collectionEnabled: collectionProfiles.has(profileId),
     status: 'ready', task: '', queue: Promise.resolve(), handoff: new Handoff(), collectionGate: new Handoff(),
-    downloads: 0
+    downloads: 0, taskScope, familyId, openedForJob
   };
   entry.engine.nativeSurface = () => useParkedSurface(entry);
   parkView(entry);
@@ -360,7 +379,9 @@ function mountWindow({ id = randomUUID(), title = '新标签页', profileId, off
         sandbox: true, contextIsolation: true, nodeIntegration: false, backgroundThrottling: false, offscreen: entry.offscreen,
       } },
       createWindow(options) {
-        const child = mountWindow({ profileId, offscreen: entry.offscreen, guest: options.webContents });
+        const child = mountWindow({ profileId, offscreen: entry.offscreen, guest: options.webContents,
+          taskScope: entry.taskScope || entry.actionTaskScope, familyId: entry.familyId,
+          openedForJob: entry.activeJobId || entry.openedForJob });
         child.navigationReady = once(child.view.webContents, 'dom-ready', { signal: AbortSignal.timeout(1700) }).catch(() => undefined);
         entry.engine.openedWindow({ id: child.id, url });
         saveWindows();
@@ -396,6 +417,10 @@ function mountWindow({ id = randomUUID(), title = '新标签页', profileId, off
       entry.downloads -= 1;
       if (state === 'completed') report(entry, { download: { name, path: target } });
       else report(entry, { task: '下载未完成' });
+      if (!entry.downloads && entry.reclaimAfterDownload && !quitting && windows.get(id) === entry) {
+        entry.reclaimAfterDownload = false;
+        void closeWindow(id).catch(() => {});
+      }
     });
   };
   partitionSession.on('will-download', onDownload);
@@ -413,7 +438,11 @@ function mountWindow({ id = randomUUID(), title = '新标签页', profileId, off
     entry.collectionGate.close();
     entry.feed?.stop().catch(() => {});
     if (host && !host.isDestroyed()) host.contentView.removeChildView(entry.view);
-    if (entry.quietHost && !entry.quietHost.isDestroyed()) entry.quietHost.destroy();
+    disposeQuietHost(entry);
+    if (!openingProfiles.has(profileId) && ![...windows.values()].some(other => other.profileId === profileId)) {
+      try { library?.deactivate(profileId); }
+      catch (error) { emit('error', error.message); }
+    }
     saveWindows();
     if (!quitting) emit('state', publicState());
   });
@@ -466,16 +495,26 @@ async function closeTabs(profileId) {
   }
   const entries = [...windows.values()].filter(entry => profileId === undefined || entry.profileId === profileId);
   const closableProfiles = new Set(entries.map(entry => entry.profileId).filter(id => !profileChanges.has(id)));
-  const previous = windows.get(activeId);
-  const revision = selectionRevision;
   for (const id of closableProfiles) profileChanges.add(id);
   try {
-    const results = await Promise.all(entries.map(async ({ id, profileId }) => {
-      if (!closableProfiles.has(profileId)) return { id, reason: '此 Profile 正在打开或关闭。' };
+    return await closeSelectedTabs(entries, entry => closableProfiles.has(entry.profileId));
+  } finally {
+    for (const id of closableProfiles) profileChanges.delete(id);
+  }
+}
+
+async function closeSelectedTabs(entries, mayClose, reclaim = false) {
+  const previous = windows.get(activeId);
+  const revision = selectionRevision;
+  try {
+    const results = await Promise.all(entries.map(async entry => {
+      const { id } = entry;
+      if (!mayClose(entry)) return { id, reason: '此 Profile 正在打开或关闭。' };
       try {
         if (windows.has(id)) await closeWindow(id);
         return null;
       } catch (error) {
+        if (reclaim && entry.downloads) entry.reclaimAfterDownload = true;
         return { id, reason: error.message };
       }
     }));
@@ -486,9 +525,18 @@ async function closeTabs(profileId) {
     const skipped = results.filter(Boolean);
     return { closed: entries.length - skipped.length, skipped };
   } finally {
-    for (const id of closableProfiles) profileChanges.delete(id);
     emit('state', publicState());
   }
+}
+
+function sameTask(left, right) {
+  return left?.sessionId === right?.sessionId && left?.taskId === right?.taskId;
+}
+
+async function finishTask(sessionId, taskId, disconnect) {
+  const entries = [...windows.values()].filter(({ taskScope }) => taskScope?.sessionId === sessionId &&
+    (disconnect || taskScope.taskId === taskId));
+  return closeSelectedTabs(entries, entry => !profileChanges.has(entry.profileId), true);
 }
 
 function withWindow(entry, callback) {
@@ -620,14 +668,26 @@ function updateSuspendBlocker() {
   }
 }
 function backgroundChanged(job) {
-  if (!['queued', 'running', 'stopping'].includes(job.status)) {
+  const activeJob = ['queued', 'running', 'stopping'].includes(job.status);
+  if (!activeJob) {
     const waiters = jobWaiters.get(job.id);
     if (waiters) for (const finish of waiters) finish(true, isCrawl(job.id) ? crawlSummary(job) : job);
   }
   emit('jobs', allJobs());
   const entry = windows.get(job.windowId);
-  if (entry) report(entry);
-  if (isCrawl(job.id) && !['running', 'stopping', 'queued'].includes(job.status)) crawlBrowser?.closeJob(job.id);
+  if (entry) {
+    entry.activeJobId = activeJob ? job.id : undefined;
+    report(entry);
+  }
+  if (isCrawl(job.id) && !activeJob) crawlBrowser?.closeJob(job.id);
+  if (!quitting && job.status === 'completed') {
+    const completedTask = [...windows.values()].filter(tab => tab.openedForJob === job.id ||
+      (entry?.offscreen && tab.familyId === entry.familyId) ||
+      (entry?.taskScope?.taskId && sameTask(entry.taskScope, tab.taskScope)));
+    if (completedTask.length && !completedTask.some(tab => backgroundOwns(tab.id))) {
+      void closeSelectedTabs(completedTask, tab => !profileChanges.has(tab.profileId), true).catch(error => emit('error', error.message));
+    }
+  }
   updateSuspendBlocker();
 }
 function publicState() {
@@ -663,7 +723,8 @@ function setProfileMode(id, mode) {
   return { id, mode };
 }
 
-async function dispatch(action, args = {}, source = 'external') {
+async function dispatch(action, args = {}, source = 'external', client) {
+  const sessionId = /^mcp-[a-f0-9-]{36}$/i.test(client?.id || '') ? client.id : undefined;
   if (action === 'list') {
     const { profile, offset = 0, limit } = args;
     if (!Number.isSafeInteger(offset) || offset < 0 || (limit !== undefined && (!Number.isSafeInteger(limit) || limit < 1 || limit > 100))) {
@@ -683,7 +744,12 @@ async function dispatch(action, args = {}, source = 'external') {
     if (!profile) throw Error('找不到此 Profile。');
     if (profileChanges.has(profile.id)) throw Error('此 Profile 正在打开或关闭。');
     if (args.newProfile !== undefined) emit('state', publicState());
-    return createWindow({ url, profileId: profile.id, offscreen: true });
+    const taskScope = sessionId ? { sessionId, taskId: args.taskId } : undefined;
+    return createWindow({ url, profileId: profile.id, offscreen: true, taskScope });
+  }
+  if (action === 'finishTask' || action === 'disconnectTaskSession') {
+    if (!sessionId) throw Error('此操作只清理当前 MCP 连接创建的标签。');
+    return finishTask(sessionId, args.taskId, action === 'disconnectTaskSession');
   }
   if (action === 'close') return closeWindow(args.id);
   if (action === 'jobs') return allJobs(args.id).filter(job => !args.jobId || args.jobId === job.id);
@@ -767,11 +833,15 @@ async function dispatch(action, args = {}, source = 'external') {
     if (act.type === 'navigate') act.url = webUrl(act.url);
     let result;
     entry.externalInput = source !== 'human';
+    if (sessionId) entry.actionTaskScope = { sessionId };
     try {
       result = source === 'human' && act.type === 'navigate'
         ? { ...await loadBrowserPage(entry, act.url), type: act.type }
         : await entry.engine.act(act);
-    } finally { entry.externalInput = false; }
+    } finally {
+      entry.externalInput = false;
+      entry.actionTaskScope = undefined;
+    }
     report(entry, { status: result?.ok === false ? 'failed' : 'ready',
       task: result?.error || (typeof result?.feedback === 'string' ? result.feedback : '') });
     return action === 'batch' ? { results: [result] } : result;
@@ -844,6 +914,7 @@ async function shellRequest(action, args) {
         '我授权你添加这一个本机连接。请识别当前 Agent 客户端，使用它支持的本地 MCP 添加命令或用户配置。保持原有配置和其他 MCP 连接。',
         '按原样保留 command、args 和 env，以 stdio 启动服务。如果 taskmaster 已经连接这份安装，使用现有条目。如果同名连接指向其他服务，保留它，使用 taskmaster-desktop 作为名称。',
         '添加后刷新工具列表，在当前 Agent 中实际调用 browser_profiles 验证，只需告诉我连接结果。如果需要重开对话或客户端，请告诉我具体的一步。如果当前对话无法访问本机配置或运行命令，请告诉我该用哪个本机入口。',
+        '后续每次使用 TaskMaster Desktop 做任务时，打开标签用同一个 taskId，回答前用该 taskId 调用 browser_finish_task 回收这些标签。',
         '', '```json', config, '```'
       ].join('\n') : config;
       clipboard.writeText(text);
@@ -1090,7 +1161,7 @@ app.on('before-quit', event => {
     demo?.close();
     for (const entry of windows.values()) {
       if (!entry.view.webContents.isDestroyed()) entry.view.webContents.close();
-      entry.quietHost?.destroy();
+      disposeQuietHost(entry);
     }
     app.quit();
   });

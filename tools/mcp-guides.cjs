@@ -2,7 +2,8 @@
 
 const start = [
   'Get a window ID from browser_list. Filter by profile and use offset to read past the first 20 windows.',
-  'Use browser_profiles to choose a Profile. Reuse an existing tab when it fits.',
+  'Use browser_profiles to choose a Profile. For a temporary task, choose a unique taskId and pass it to every browser_open for that task. Reuse the tab IDs returned for this task.',
+  'Before giving your final answer, call browser_finish_task with this task’s taskId. Use an empty argument object only for tabs you opened without a taskId.',
 ];
 const realtime = [
   'For real-time control, use browser_find with the task or target and surrounding row, then browser_act once.',
@@ -29,7 +30,8 @@ const collection = [
 ];
 const finish = [
   'For human verification, request verification and wait for handoff. A resumedJobId means the job already resumed.',
-  'Close temporary tabs with browser_close by exact ID after the work is finished.',
+  'Finish closes temporary tabs owned by this MCP connection in that task. Existing user tabs and other tasks are outside its scope. The receipt reports tabs protected by active work or unsaved content.',
+  'Use browser_close with an exact ID for an individual finished tab. Idle time and a new chat do not finish a task.',
 ];
 
 const jobTemplate = `export async function run({ observe, checkpoint, progress, recovered }) {

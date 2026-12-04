@@ -228,6 +228,15 @@ test('honors Retry-After and never exceeds the durable daily request budget incl
   assert.equal(counts.has('/beyond'), false);
 });
 
+test('releases idle origins after the last Retry-After expires without another request', async (t) => {
+  const { crawler, base } = await fixture(t, (_req, res) => json(res, {}));
+  await crawler.withOrigin(base, new AbortController().signal, state => {
+    state.cooldown = Date.now() + 100;
+  });
+  assert.ok(crawler.origins.has(base));
+  await until(() => crawler.origins.size === 0);
+});
+
 test('only invokes the explicitly selected Chromium bridge and checks the bridge scope', async (t) => {
   const calls = [];
   const { crawler, base, counts } = await fixture(t, (_req, res) => json(res, {}), {

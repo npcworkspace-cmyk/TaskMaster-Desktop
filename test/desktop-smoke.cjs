@@ -3,9 +3,11 @@ const { readFile, writeFile, mkdir, access } = require('node:fs/promises');
 const { execFile } = require('node:child_process');
 const { promisify } = require('node:util');
 const { createServer } = require('node:http');
+const { randomUUID } = require('node:crypto');
 const { setTimeout: sleep } = require('node:timers/promises');
 const path = require('node:path');
 const { app, BrowserWindow, nativeImage, clipboard, shell } = require('electron');
+const { makeClient } = require('../tools/taskmaster.cjs');
 const { checkRealtimeOutcomes } = require('./realtime-smoke.cjs');
 const { checkFirstPass } = require('./first-pass-smoke.cjs');
 
@@ -211,6 +213,63 @@ async function checkAddressNavigation({ execute, shellRequest, createWindow, win
   } finally {
     fixture.closeAllConnections();
     fixture.close();
+  }
+}
+
+async function checkTaskReclamation({ execute, shellRequest, windows, createWindow, demoBase, gateway, project }) {
+  const connection = name => makeClient(gateway.endpointFile, { identity: { id: 'mcp-' + randomUUID(), name } });
+  const agent = connection('任务回收验收');
+  const peer = connection('并行 Agent 验收');
+  try {
+    const first = await agent.send('open', { newProfile: '任务结束测试', url: demoBase, taskId: 'first' });
+    const open = (client, taskId) => client.send('open', { profile: first.profileId, url: demoBase, taskId });
+    const extra = await open(agent, 'first');
+    const anotherTask = await open(agent, 'parallel');
+    const anotherAgent = await open(peer, 'first');
+    const manual = await createWindow({ profileId: first.profileId, url: demoBase });
+    const entry = windows.get(first.id);
+    await entry.view.webContents.executeJavaScript("void window.open('/sample/feed', '_blank')", true);
+    const popup = await until(() => entry.engine.latestOpenedWindow, 'task opens a child tab');
+    assert.deepEqual(await agent.send('finishTask', { taskId: 'first' }), { closed: 3, skipped: [] });
+    assert.ok([first.id, extra.id, popup.id].every(id => !windows.has(id)));
+    assert.ok([anotherTask.id, anotherAgent.id, manual.id].every(id => windows.has(id)));
+    assert.deepEqual(await agent.send('finishTask', { taskId: 'first' }), { closed: 0, skipped: [] });
+
+    const protectedTab = await open(agent, 'protected');
+    await agent.send('requestVerification', { id: protectedTab.id, reason: '验证过程不可关闭' });
+    const ending = await agent.send('disconnectTaskSession', {});
+    assert.equal(ending.closed, 1);
+    assert.deepEqual(ending.skipped.map(tab => tab.id), [protectedTab.id]);
+    assert.ok(windows.has(anotherAgent.id) && windows.has(manual.id) && windows.has(protectedTab.id));
+    await shellRequest('manual', { id: protectedTab.id });
+    await agent.send('finishTask', { taskId: 'protected' });
+
+    await shellRequest('profileMode', { id: first.profileId, mode: 'collection' });
+    const background = await open(agent, 'script-run');
+    const companion = await open(agent, 'script-run');
+    const filename = path.join(app.getPath('userData'), 'smoke-reclaim.mjs');
+    await writeFile(filename, 'export async function run() { return { saved: true }; }');
+    const scriptJob = await agent.send('submitJob', { id: background.id, filename, project });
+    assert.equal((await agent.send('waitJob', { jobId: scriptJob.id })).job.status, 'completed');
+    await until(() => !windows.has(background.id) && !windows.has(companion.id), 'finished script closes its whole task');
+    const scriptResult = await agent.send('jobResult', { jobId: scriptJob.id });
+    assert.deepEqual(JSON.parse(scriptResult.text), { saved: true });
+
+    const crawlTab = await open(agent, 'crawl-run');
+    const crawlJob = await agent.send('crawl', { id: crawlTab.id, project: {
+      seeds: [new URL('sample/rendered?row=42', demoBase).href], render: 'browser', readySelector: '#generated',
+    } });
+    assert.equal((await agent.send('waitJob', { jobId: crawlJob.id })).job.status, 'completed');
+    await until(() => !windows.has(crawlTab.id), 'finished crawl closes the source tab');
+    const rows = await agent.send('crawlRows', { id: crawlTab.id, jobId: crawlJob.id });
+    assert.match(JSON.stringify(rows.rows), /Chromium 生成记录 42/);
+    assert.ok(windows.has(anotherAgent.id) && windows.has(manual.id));
+    return { taskAndPopup: true, concurrentTaskAndAgent: true, verificationProtected: true,
+      scriptAutoClose: true, crawlAutoClose: true, resultsAfterClose: true };
+  } finally {
+    await execute('document.querySelector("#overviewLink").click()').catch(() => {});
+    agent.close();
+    peer.close();
   }
 }
 
@@ -892,12 +951,13 @@ async function smoke({ host, windows, dispatch, createWindow, shellRequest, demo
   await access(jobFile);
   await assert.rejects(access(completed.resultFile), { code: 'ENOENT' });
   const bulkClose = await checkBulkClose({ execute, shellRequest, windows, dispatch, createWindow, demoBase });
+  const taskReclamation = await checkTaskReclamation({ execute, shellRequest, windows, createWindow, demoBase, gateway, project });
   console.log(JSON.stringify({
     chromium: process.versions.chrome, desktopWindows: 2, sameLabelControls: candidates.length,
     snapshotMode: unchanged.mode, validatedDownloads: 2,
     backgroundScope: 'manual-per-profile', jobStatus: completed.status, quietTrustedClick: true, directPageInput: true,
     scriptVersions: true, handoffNotification: true, automaticCheckpointResume: true, agentMonitoring: true,
-    profileWorkspaces: true, addressNavigation, mcpHomepage: true, realtimeOutcomes, firstPass, library, linkNavigation, cleanup, bulkClose,
+    profileWorkspaces: true, addressNavigation, mcpHomepage: true, realtimeOutcomes, firstPass, library, linkNavigation, cleanup, bulkClose, taskReclamation,
     snapshotBackend: original.source, rawAxBytes: original.metrics.rawAxBytes,
     compactSnapshotBytes: original.metrics.payloadBytes,
     unchangedSnapshotBytes: Buffer.byteLength(JSON.stringify(unchanged)), compactSnapshotMs: original.elapsedMs,

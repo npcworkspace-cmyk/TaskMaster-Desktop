@@ -4,6 +4,7 @@ const { EventEmitter } = require('node:events');
 
 const world = 'TaskMaster.observation';
 const binding = '__taskmasterPageChangedV2';
+const consoleReleaseDelay = 250;
 
 function installSignals() {
   if (globalThis.__taskmasterObservingV2) return;
@@ -42,6 +43,7 @@ class PageSignals {
     this.globalVersion = 0;
     this.frameVersions = new Map();
     this.contextFrames = new Map();
+    this.consoleReleases = new Map();
     this.ready = false;
     this.remoteStarts = new Map();
     this.available = typeof contents.debugger.on === 'function';
@@ -61,6 +63,9 @@ class PageSignals {
         for (const key of this.contextFrames.keys()) if (key.startsWith(prefix)) this.contextFrames.delete(key);
       } else if (method === 'Runtime.bindingCalled' && params?.name === binding) {
         this.changed(this.contextFrames.get(prefix + params.executionContextId));
+      } else if ((method === 'Runtime.consoleAPICalled' && params?.args?.some(arg => arg.objectId)) ||
+          (method === 'Runtime.exceptionThrown' && params?.exceptionDetails?.exception?.objectId)) {
+        this.queueConsoleRelease(sessionId || undefined);
       }
     });
     contents.debugger.on('detach', () => {
@@ -69,6 +74,8 @@ class PageSignals {
       this.remoteStarts.clear();
       this.contextFrames.clear();
       this.frameVersions.clear();
+      for (const release of this.consoleReleases.values()) clearTimeout(release.timer);
+      this.consoleReleases.clear();
       this.changed();
     });
   }
@@ -87,6 +94,27 @@ class PageSignals {
 
   versionFor(frameId) {
     return frameId ? Math.max(this.globalVersion, this.frameVersions.get(frameId) || 0) : this.version;
+  }
+
+  queueConsoleRelease(sessionId) {
+    const pending = this.consoleReleases.get(sessionId);
+    if (pending) {
+      pending.dirty = true;
+      return;
+    }
+    const release = { dirty: false };
+    this.consoleReleases.set(sessionId, release);
+    release.timer = setTimeout(async () => {
+      release.dirty = false;
+      try {
+        // Drop this session's debugger handles while retaining the browser's normal console history.
+        await this.command('Runtime.releaseObjectGroup', { objectGroup: 'console' }, sessionId);
+      } catch { /* The target may have disconnected. */ }
+      if (this.consoleReleases.get(sessionId) !== release) return;
+      this.consoleReleases.delete(sessionId);
+      if (release.dirty) this.queueConsoleRelease(sessionId);
+    }, consoleReleaseDelay);
+    release.timer.unref();
   }
 
   start(sessionId) {
@@ -111,6 +139,8 @@ class PageSignals {
 
   stop(sessionId) {
     this.remoteStarts.delete(sessionId);
+    clearTimeout(this.consoleReleases.get(sessionId)?.timer);
+    this.consoleReleases.delete(sessionId);
     for (const key of this.contextFrames.keys()) if (key.startsWith(`${sessionId}:`)) this.contextFrames.delete(key);
   }
 

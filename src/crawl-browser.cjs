@@ -58,50 +58,65 @@ async function readBeforeLoad(tab, expression) {
 class CrawlBrowserPool {
   constructor(limit = 3) {
     this.limit = limit;
+    this.slots = [];
     this.workers = [];
     this.waiters = new Set();
+    this.closed = false;
   }
 
-  create(jobId) {
-    const isolated = session.fromPartition('taskmaster-crawl-' + jobId);
-    const window = new BrowserWindow({
-      width: 1080, height: 800, show: false,
-      webPreferences: {
-        session: isolated, sandbox: true, nodeIntegration: false,
-        contextIsolation: true, backgroundThrottling: false
-      }
-    });
-    const worker = { window, jobId, busy: false, scope: () => false };
-    window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+  createSlot() {
+    // Electron retains the native partition until exit. Reuse a fixed set of
+    // partitions, with exclusive ownership by one crawl job at a time.
+    const isolated = session.fromPartition('taskmaster-crawl-slot-' + this.slots.length);
+    const slot = { session: isolated, jobId: undefined, closing: false, resetting: false, failed: false };
     isolated.setPermissionRequestHandler((_contents, _permission, done) => done(false));
-    this.workers.push(worker);
-    // One session listener serves the page workers belonging to the same job.
+    isolated.on('will-download', event => event.preventDefault());
     isolated.webRequest.onBeforeRequest({ urls: ['http://*/*', 'https://*/*'] }, (request, done) => {
-      const owner = this.workers.find(item => item.window.webContents.id === request.webContentsId);
-      const block = ['image', 'media', 'font'].includes(request.resourceType) ||
+      const owner = this.workers.find(item => item.slot === slot && item.window.webContents.id === request.webContentsId);
+      const block = !slot.jobId || slot.closing || ['image', 'media', 'font'].includes(request.resourceType) ||
         (request.resourceType === 'mainFrame' && (!owner || !owner.scope(request.url)));
       done({ cancel: block });
     });
-    if (!this.workers.some(item => item !== worker && item.jobId === jobId)) {
-      isolated.on('will-download', event => event.preventDefault());
-    }
+    this.slots.push(slot);
+    return slot;
+  }
+
+  create(slot) {
+    const window = new BrowserWindow({
+      width: 1080, height: 800, show: false,
+      webPreferences: {
+        session: slot.session, sandbox: true, nodeIntegration: false,
+        contextIsolation: true, backgroundThrottling: false
+      }
+    });
+    const worker = { window, slot, busy: false, scope: () => false };
+    window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+    this.workers.push(worker);
     return worker;
   }
 
   async acquire(jobId, signal) {
     for (;;) {
       signal.throwIfAborted();
-      let worker = this.workers.find(item => item.jobId === jobId && !item.busy);
-      if (!worker) {
-        if (this.workers.length >= this.limit) {
-          const idle = this.workers.find(item => !item.busy);
-          if (idle) this.destroy(idle);
+      if (this.closed) throw Error('浏览器采集服务正在关闭。');
+      let slot = this.slots.find(item => item.jobId === jobId && !item.closing);
+      const idle = this.workers.find(item => !item.busy);
+      let worker = this.workers.find(item => item.slot === slot && !item.busy);
+      if (!worker && (this.workers.length < this.limit || idle)) {
+        slot ||= this.slots.find(item => !item.jobId && !item.failed);
+        if (!slot && this.slots.length < this.limit) slot = this.createSlot();
+        if (slot) {
+          if (this.workers.length >= this.limit) this.destroy(idle);
+          slot.jobId = jobId;
+          worker = this.create(slot);
         }
-        if (this.workers.length < this.limit) worker = this.create(jobId);
       }
       if (worker) {
         worker.busy = true;
         return worker;
+      }
+      if (this.slots.length === this.limit && this.slots.every(item => item.failed)) {
+        throw Error('浏览器采集会话清理失败，请重启 TaskMaster Desktop 后重试。');
       }
       const { promise, resolve } = Promise.withResolvers();
       this.waiters.add(resolve);
@@ -117,14 +132,38 @@ class CrawlBrowserPool {
   release(worker) {
     worker.busy = false;
     worker.scope = () => false;
-    for (const notify of this.waiters) notify();
+    this.notifyWaiters();
   }
 
   destroy(worker) {
     const index = this.workers.indexOf(worker);
     if (index !== -1) this.workers.splice(index, 1);
     if (!worker.window.isDestroyed()) worker.window.destroy();
-    this.release(worker);
+    this.notifyWaiters();
+  }
+
+  notifyWaiters() {
+    for (const notify of this.waiters) notify();
+  }
+
+  async resetSlot(slot) {
+    if (this.closed || slot.resetting || this.workers.some(item => item.slot === slot && item.busy)) return;
+    slot.resetting = true;
+    try {
+      for (const worker of this.workers.filter(item => item.slot === slot)) this.destroy(worker);
+      // Block new requests during cleanup. Clearing cookies alone would leave
+      // service workers, storage and cached authentication for the next job.
+      await slot.session.closeAllConnections();
+      await slot.session.clearData();
+      await Promise.all([slot.session.clearCodeCaches({}), slot.session.clearAuthCache(), slot.session.clearHostResolverCache()]);
+    } catch {
+      slot.failed = true;
+    } finally {
+      slot.jobId = undefined;
+      slot.closing = false;
+      slot.resetting = false;
+      this.notifyWaiters();
+    }
   }
 
   async page({ jobId, url, inScope, scope, signal, maxBytes, readySelector, requestTimeoutMs }) {
@@ -192,15 +231,21 @@ class CrawlBrowserPool {
       }
       if (reusable) this.release(worker);
       else this.destroy(worker);
+      if (worker.slot.closing) void this.resetSlot(worker.slot);
     }
   }
 
   closeJob(jobId) {
-    for (const worker of this.workers.filter(item => item.jobId === jobId && !item.busy)) this.destroy(worker);
+    const slot = this.slots.find(item => item.jobId === jobId && !item.closing);
+    if (!slot) return;
+    slot.closing = true;
+    void this.resetSlot(slot);
   }
 
   close() {
+    this.closed = true;
     for (const worker of [...this.workers]) this.destroy(worker);
+    this.notifyWaiters();
   }
 }
 

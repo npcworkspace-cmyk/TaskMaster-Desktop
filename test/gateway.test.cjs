@@ -517,13 +517,15 @@ test('MCP toolsets advertise and accept only their own tools, with a full defaul
     load('interactive', 'browser_submit_job'), load('crawl', 'browser_act'), load('full'), load(),
   ]);
   const prefix = names => names.split(' ').map(name => `browser_${name}`);
-  const service = 'list profiles open close service request_collection wait_collection';
+  const service = 'list profiles open close finish_task service request_collection wait_collection';
   const handoff = ' status request_verification wait_handoff';
   assert.deepEqual(interactive.names, prefix(service + ' observe find wait capture extract feed act batch' + handoff));
   assert.deepEqual(crawl.names, prefix(service + ' feed' + handoff + ' crawl crawl_rows jobs wait_job resume_job stop_job'));
   assert.deepEqual(full.names, prefix(service + ' observe find wait capture extract feed act batch' + handoff +
     ' crawl crawl_rows jobs wait_job job_result submit_job resume_job script_versions rerun_script stop_job'));
   const byName = new Map(JSON.parse(interactive.line).result.tools.map(entry => [entry.name, entry.inputSchema.properties]));
+  assert.equal(byName.get('browser_open').taskId.maxLength, 80);
+  assert.deepEqual(byName.get('browser_finish_task'), { taskId: byName.get('browser_open').taskId });
   for (const name of ['browser_observe', 'browser_find', 'browser_wait', 'browser_capture', 'browser_extract']) {
     assert.equal(byName.get(name).frameId.type, 'string');
   }
@@ -537,6 +539,7 @@ test('MCP toolsets advertise and accept only their own tools, with a full defaul
   assert.equal(byName.get('browser_find').context.maxLength, 200);
   const tools = JSON.parse(interactive.line).result.tools;
   assert.equal(tools.find(entry => entry.name === 'browser_profiles').annotations.readOnlyHint, true);
+  assert.equal(tools.find(entry => entry.name === 'browser_finish_task').annotations.destructiveHint, true);
   for (const name of ['browser_open', 'browser_request_collection', 'browser_request_verification']) {
     assert.equal(tools.find(entry => entry.name === name).annotations?.readOnlyHint, undefined);
   }
@@ -567,6 +570,7 @@ test('MCP sends workflow directions and exposes the runnable job contract withou
   for (const name of ['browser_extract', 'browser_feed', 'browser_crawl', 'browser_submit_job']) {
     assert.ok(initialize.result.instructions.includes(name));
   }
+  assert.match(initialize.result.instructions, /Before giving your final answer, call browser_finish_task with this task’s taskId/);
   assert.ok(list.result.resources.some(resource => resource.uri === uri));
   const document = read.result.contents[0];
   assert.equal(document.uri, uri);
@@ -683,6 +687,7 @@ test('agent activity labels authenticated commands without exposing request data
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'taskmaster-agent-activity-'));
   const endpoint = path.join(dir, 'endpoint.json');
   const activity = [];
+  let cleanupCount = 0;
   const gateway = await startGateway({
     endpointFile: endpoint,
     async onClientActivity(event) {
@@ -692,6 +697,10 @@ test('agent activity labels authenticated commands without exposing request data
     dispatch(action) {
       if (action === 'status') return { running: true };
       if (action === 'open') return { id: 'w-opened' };
+      if (action === 'disconnectTaskSession') {
+        cleanupCount++;
+        return { closed: 1, skipped: [] };
+      }
       if (action === 'act') return { ok: true, verified: false };
       if (action === 'requestCollection') throw Error('collection unavailable');
       throw Error('Unexpected QA action');
@@ -710,6 +719,7 @@ test('agent activity labels authenticated commands without exposing request data
   const passive = await runCli(endpoint, ['mcp'], encode(initial));
   assert.equal(passive.code, 0);
   assert.deepEqual(activity, []);
+  assert.equal(cleanupCount, 0);
   const { port, token } = JSON.parse(await fs.readFile(endpoint, 'utf8'));
   const headers = { 'X-Taskmaster-Agent-Id': 'test-client', 'X-Taskmaster-Agent-Name': 'Untrusted' };
   const base = `http://127.0.0.1:${port}`;
@@ -726,7 +736,7 @@ test('agent activity labels authenticated commands without exposing request data
   const associated = activity.filter(event => event.name === 'Codex');
   assert.equal(associated.length, 4);
   assert.equal(new Set(associated.map(event => event.id)).size, 1);
-  assert.match(associated[0].id, /^[a-f\d-]{36}$/);
+  assert.match(associated[0].id, /^mcp-[a-f\d-]{36}$/);
   assert.ok(associated.some(event => event.action === 'act' && event.windowId === 'w-second' && event.phase === 'failed'));
   assert.ok(!JSON.stringify(activity).includes('private'));
   assert.ok(!JSON.stringify(activity).includes('invalid'));
@@ -742,6 +752,7 @@ test('agent activity labels authenticated commands without exposing request data
   assert.equal(new Set(labelled.map(event => event.id)).size, 1);
   assert.notEqual(labelled[0].id, associated[0].id);
   assert.ok(labelled.some(event => event.action === 'open' && event.phase === 'completed' && event.windowId === 'w-opened'));
+  assert.equal(cleanupCount, 1);
   assert.ok(labelled.some(event => event.action === 'requestCollection' && event.phase === 'failed'));
   assert.ok(!JSON.stringify(activity).includes('example.org'));
 
@@ -753,4 +764,42 @@ test('agent activity labels authenticated commands without exposing request data
   assert.equal(cliEvents.length, 4);
   assert.equal(new Set(cliEvents.map(event => event.id)).size, 1);
   assert.deepEqual(new Set(cliEvents.map(event => event.windowId)), new Set(['w-cli-a', 'w-cli-b']));
+});
+
+test('MCP task finish follows pending opens in its group and disconnect cleans up the same connection', async () => {
+  const openFirst = Promise.withResolvers();
+  const finishSecond = Promise.withResolvers();
+  const calls = [];
+  const client = { async send(action, args, identity, options) {
+    calls.push({ action, args, identity, options });
+    if (action === 'open' && args.taskId === 'first') await openFirst.promise;
+    if (action === 'finishTask' && args.taskId === 'second') finishSecond.resolve();
+    return action === 'open' ? { id: args.taskId } : { closed: 1, skipped: [] };
+  } };
+  const output = new PassThrough();
+  const replies = [];
+  output.on('data', buffer => replies.push(JSON.parse(buffer.toString())));
+  const messages = [
+    { id: 1, method: 'initialize', params: { protocolVersion: '2025-11-25' } },
+    ...[
+      ['browser_open', { taskId: 'first' }], ['browser_finish_task', { taskId: 'first' }],
+      ['browser_open', { taskId: 'second' }], ['browser_finish_task', { taskId: 'second' }],
+      ['browser_finish_task', { taskId: 'invalid group' }], ['browser_finish_task', { all: true }],
+    ].map(([name, args], index) => ({ id: index + 2, method: 'tools/call', params: { name, arguments: args } })),
+  ];
+  const serving = serveMcp(client, Readable.from(messages.map(message => JSON.stringify({ jsonrpc: '2.0', ...message }) + '\n')), output);
+  await finishSecond.promise;
+  assert.ok(!calls.some(call => call.action === 'finishTask' && call.args.taskId === 'first'));
+  openFirst.resolve();
+  await serving;
+  assert.equal(calls.filter(call => call.action === 'finishTask').length, 2);
+  const cleanup = calls.at(-1);
+  assert.equal(cleanup.action, 'disconnectTaskSession');
+  assert.deepEqual(cleanup.args, {});
+  assert.equal(cleanup.options.connectedOnly, true);
+  assert.ok(cleanup.options.signal instanceof AbortSignal);
+  assert.match(cleanup.identity.id, /^mcp-[a-f\d-]{36}$/);
+  assert.ok(calls.every(call => call.identity.id === cleanup.identity.id));
+  assert.equal(replies.find(reply => reply.id === 6).error?.code, -32602);
+  assert.equal(replies.find(reply => reply.id === 7).error?.code, -32602);
 });

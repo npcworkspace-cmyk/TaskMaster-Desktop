@@ -23,6 +23,7 @@ Built by **NPC**, a global PR and brand communications team. We also make **NPC 
 ## How it works
 
 - **Live control.** The browser can read task-relevant controls and their surrounding rows, check the target and hit area before clicking, then return evidence about the requested outcome. Agents can use MCP or short CLI commands.
+- **Task cleanup.** Successful background jobs close their task tabs. For live MCP work, use one `taskId` across the task's opens and call `browser_finish_task` before replying. Tabs awaiting work, verification, or an unsaved-page decision are protected.
 - **Batch collection.** Switch an individual profile to batch mode to run collection in the background. Jobs can save progress and checkpoints. Custom offline jobs can use MJS.
 - **Human handoff.** Handle sign-in or verification in the same window. Returning control to the agent immediately notifies a client that is waiting for the handoff.
 

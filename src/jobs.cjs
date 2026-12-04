@@ -65,8 +65,14 @@ async function replaceFile(filename, contents) {
 }
 
 function publicRecord(record) {
-  const { checkpoint, ...safe } = record;
-  return structuredClone({ ...safe, hasCheckpoint: checkpoint !== null });
+  const { checkpoint, checkpointSaved, ...safe } = record;
+  return structuredClone({ ...safe, hasCheckpoint: checkpoint != null || checkpointSaved === true });
+}
+
+function releaseCompletedCheckpoint(record) {
+  if (record.status !== 'completed' || record.checkpoint == null) return;
+  record.checkpointSaved = true;
+  record.checkpoint = null;
 }
 
 function localMjs(filename) {
@@ -348,6 +354,7 @@ class JobManager {
           fs.writeFileSync(filename + '.tmp', json(record, MAX_VALUE_BYTES * 2), { mode: 0o600 });
           fs.renameSync(filename + '.tmp', filename);
         }
+        releaseCompletedCheckpoint(record);
         this.records.set(record.id, record);
       } catch (error) {
         if (error.code !== 'ENOENT' && !(error instanceof SyntaxError)) throw error;
@@ -399,7 +406,12 @@ class JobManager {
       if (includeResults && record.status === 'completed' && record.resultFile &&
           await removeManagedFile(directory, 'result.json')) {
         record.resultFile = null;
-        await this.save(record);
+        if (record.checkpointSaved) {
+          const stored = JSON.parse(await files.readFile(path.join(directory, 'job.json'), 'utf8'));
+          const archived = { ...record, checkpoint: stored.checkpoint, checkpointSaved: undefined };
+          await this.save(archived);
+          record.updatedAt = archived.updatedAt;
+        } else await this.save(record);
         result.outputs++;
       }
     }
@@ -514,6 +526,7 @@ class JobManager {
           settled.resultFile = filename;
         }
         await this.save(settled);
+        releaseCompletedCheckpoint(settled);
         Object.assign(record, settled);
       } catch (error) {
         record.status = 'failed';

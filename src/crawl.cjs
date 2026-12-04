@@ -203,7 +203,10 @@ async function readBody(response, project, url) {
 
 function retryAfter(value) {
   if (!value) return null;
-  if (/^\d+(?:\.\d+)?$/.test(value.trim())) return Math.max(0, Number(value) * 1000);
+  if (/^\d+(?:\.\d+)?$/.test(value.trim())) {
+    const wait = Number(value) * 1000;
+    return Number.isFinite(wait) ? wait : null;
+  }
   const time = Date.parse(value);
   return Number.isNaN(time) ? null : Math.max(0, time - Date.now());
 }
@@ -454,6 +457,8 @@ class CrawlManager {
     for (const run of runs) run.controller.abort(new Halt('interrupted'));
     await Promise.allSettled(runs.map((run) => run.result));
     await this.usageChain.catch(() => {});
+    for (const state of this.origins.values()) clearTimeout(state.expiryTimer);
+    this.origins.clear();
   }
 
   async cleanup(includeResults) {
@@ -530,6 +535,8 @@ class CrawlManager {
     const origin = new URL(url).origin;
     const state = this.origins.get(origin) || { active: 0, waiting: 0, cooldown: 0, waiters: new Set() };
     this.origins.set(origin, state);
+    clearTimeout(state.expiryTimer);
+    state.expiryTimer = undefined;
     state.waiting += 1;
     let acquired = false;
     try {
@@ -558,8 +565,18 @@ class CrawlManager {
         state.active -= 1;
         state.waiters.values().next().value?.();
       } else state.waiting -= 1;
-      if (!state.active && !state.waiting && state.cooldown <= Date.now()) this.origins.delete(origin);
+      if (!state.active && !state.waiting) this.expireOrigin(origin, state);
     }
+  }
+
+  expireOrigin(origin, state) {
+    const remaining = state.cooldown - Date.now();
+    if (remaining <= 0 || this.closing) {
+      this.origins.delete(origin);
+      return;
+    }
+    state.expiryTimer = setTimeout(() => this.expireOrigin(origin, state), Math.min(remaining, 2_147_483_647));
+    state.expiryTimer.unref();
   }
 
   async fetchPage(url, project, signal, jobId) {

@@ -671,8 +671,11 @@ class BrowserEngine {
       textByFrame.set(frame.id, frameText.join('\n'));
     }
     const framePrefixes = frameId ? frames.map(frame => `${frame.sessionId || 'root'}:${frame.id}:`) : null;
+    const liveDocuments = frameId && !check.incomplete ? new Set(check.frames.map(documentKey)) : null;
     for (const nodeKey of this.refs.keys()) {
-      if (!activeKeys.has(nodeKey) && (!framePrefixes || framePrefixes.some(prefix => nodeKey.startsWith(prefix)))) this.refs.delete(nodeKey);
+      if (activeKeys.has(nodeKey)) continue;
+      const missing = liveDocuments && !liveDocuments.has(nodeKey.slice(0, nodeKey.lastIndexOf(':')));
+      if (missing || !framePrefixes || framePrefixes.some(prefix => nodeKey.startsWith(prefix))) this.refs.delete(nodeKey);
     }
 
     const url = this.contents.getURL() || main.url;
@@ -870,13 +873,24 @@ class BrowserEngine {
       contextId: executionContextId, expression: `(${operation.toString()})(...${JSON.stringify(params)})`,
       returnByValue: true,
     }, sessionId);
-    if (evaluated.exceptionDetails) {
-      const description = evaluated.exceptionDetails.exception?.description || '';
-      const invalid = description.includes('SyntaxError');
-      throw contextError(invalid ? 'invalid_selector' : 'page_changed',
-        invalid ? 'The CSS selector could not be parsed.' : 'The page changed while the browser was reading it.');
+    try {
+      if (evaluated.exceptionDetails) {
+        const description = evaluated.exceptionDetails.exception?.description || '';
+        const invalid = description.includes('SyntaxError');
+        throw contextError(invalid ? 'invalid_selector' : 'page_changed',
+          invalid ? 'The CSS selector could not be parsed.' : 'The page changed while the browser was reading it.');
+      }
+      return evaluated.result?.value;
+    } finally {
+      await this.releaseRuntimeObjects(sessionId, evaluated.result, evaluated.exceptionDetails?.exception);
     }
-    return evaluated.result?.value;
+  }
+
+  async releaseRuntimeObjects(sessionId, ...objects) {
+    const ids = new Set(objects.map(object => object?.objectId).filter(Boolean));
+    if (!ids.size || this.contents.isDestroyed?.() || !this.contents.debugger.isAttached()) return;
+    await Promise.allSettled([...ids].map(async objectId =>
+      this.command('Runtime.releaseObject', { objectId }, sessionId)));
   }
 
   async extract(options = {}) {
@@ -1059,13 +1073,17 @@ class BrowserEngine {
       const result = await this.command('Runtime.callFunctionOn', {
         objectId, functionDeclaration: fn.toString(), arguments: values.map((value) => ({ value })), returnByValue: true, userGesture,
       }, sessionId);
-      if (result.exceptionDetails) throw contextError('stale_ref', 'The browser could not inspect the element safely.');
-      return result.result?.value;
+      try {
+        if (result.exceptionDetails) throw contextError('stale_ref', 'The browser could not inspect the element safely.');
+        return result.result?.value;
+      } finally {
+        await this.releaseRuntimeObjects(sessionId, result.result, result.exceptionDetails?.exception);
+      }
     };
     try {
       return await run(call, objectId);
     } finally {
-      await this.command('Runtime.releaseObject', { objectId }, sessionId).catch(() => {});
+      await this.releaseRuntimeObjects(sessionId, resolved.object);
     }
   }
 
@@ -1186,14 +1204,15 @@ class BrowserEngine {
       if (hit.backendNodeId !== target.backendId) {
         const { object } = await this.command('DOM.resolveNode', { backendNodeId: hit.backendNodeId }, sessionId);
         if (!object?.objectId) throw contextError('not_actionable', 'The click target could not be confirmed.');
+        let checked;
         try {
-          const checked = await this.command('Runtime.callFunctionOn', {
+          checked = await this.command('Runtime.callFunctionOn', {
             objectId, functionDeclaration: 'function (hit) { return this.isConnected && this.contains(hit); }',
             arguments: [{ objectId: object.objectId }], returnByValue: true,
           }, sessionId);
           if (checked.result?.value !== true) throw coveringElement(hit, sessionId, 'Another element covers the control.');
         } finally {
-          await this.command('Runtime.releaseObject', { objectId: object.objectId }, sessionId).catch(() => {});
+          await this.releaseRuntimeObjects(sessionId, object, checked?.result, checked?.exceptionDetails?.exception);
         }
       }
       if (priorChecked === undefined) await this.checkTargetDocument(target);

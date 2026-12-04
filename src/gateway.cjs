@@ -16,7 +16,7 @@ const CLICK_MATCH_ROLES = ['button', 'link', 'disclosuretriangle'];
 const PROFILE_VALUE_LIMIT = 80;
 const COLLECTION_REASON_LIMIT = 400;
 const AGENT_NAME_LIMIT = 64;
-const ACTIONS = new Set(['list', 'profiles', 'open', 'close', 'service', 'requestCollection', 'waitCollection',
+const ACTIONS = new Set(['list', 'profiles', 'open', 'close', 'finishTask', 'disconnectTaskSession', 'service', 'requestCollection', 'waitCollection',
   'observe', 'find', 'wait', 'capture', 'extract', 'feed', 'act', 'batch', 'status', 'requestVerification', 'waitHandoff',
   'crawl', 'crawlRows', 'jobs', 'waitJob', 'jobResult', 'submitJob', 'resumeJob', 'stopJob', 'scriptVersions', 'rerunScript']);
 
@@ -88,11 +88,19 @@ function optionalText(value, max) {
   return value === undefined || (nonemptyText(value) && value.length <= max);
 }
 
+function validTaskId(value) {
+  return value === undefined || (typeof value === 'string' && /^[A-Za-z0-9][A-Za-z0-9_-]{0,79}$/.test(value));
+}
+
 function validateServiceAction(action, args) {
-  if ((action === 'profiles' || action === 'service') && Object.keys(args).length) {
+  if (['profiles', 'service', 'disconnectTaskSession'].includes(action) && Object.keys(args).length) {
     return action + ' does not take any arguments';
   }
-  if (action === 'open' && (Object.keys(args).some(key => !['url', 'profile', 'newProfile'].includes(key)) ||
+  if (action === 'finishTask' && (!validTaskId(args.taskId) || Object.keys(args).some(key => key !== 'taskId'))) {
+    return 'finishTask expects only an optional taskId';
+  }
+  if (action === 'open' && (Object.keys(args).some(key => !['url', 'profile', 'newProfile', 'taskId'].includes(key)) ||
+      !validTaskId(args.taskId) ||
       !optionalText(args.url, 4096) || !optionalText(args.profile, PROFILE_VALUE_LIMIT) ||
       !optionalText(args.newProfile, PROFILE_VALUE_LIMIT) || (args.profile !== undefined && args.newProfile !== undefined))) {
     return 'open expects at most one existing profile or new profile name and an optional URL';
@@ -208,9 +216,9 @@ async function startGateway({ dispatch, endpointFile = defaultEndpointFile(), on
         reply(response, 400, { error: 'Use match with a single click or setChecked action' });
         return;
       }
-      const client = typeof onClientActivity === 'function' ? headerClient(request.headers) : null;
+      const client = headerClient(request.headers);
       const notify = (phase, openedId) => {
-        if (!client) return;
+        if (!client || typeof onClientActivity !== 'function') return;
         const windowId = activityWindow(browserArgs.id) || activityWindow(openedId);
         try {
           Promise.resolve(onClientActivity({ ...client, action, ...(windowId && { windowId }), phase })).catch(() => {});
@@ -221,7 +229,7 @@ async function startGateway({ dispatch, endpointFile = defaultEndpointFile(), on
       notify('running');
       try {
         if (receiptOnly === true && geometry !== true) browserArgs.receiptOnly = true;
-        const result = await dispatch(action, browserArgs);
+        const result = await dispatch(action, browserArgs, 'external', client);
         reply(response, 200, { result: projectBrowserResponse(action, result, geometry, receiptOnly) ?? null });
         const failed = failedOutcome(result) || (Array.isArray(result?.results) && result.results.some(failedOutcome));
         notify(failed ? 'failed' : 'completed', action === 'open' ? result?.id : undefined);
