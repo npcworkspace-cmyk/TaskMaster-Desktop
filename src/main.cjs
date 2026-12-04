@@ -184,7 +184,14 @@ function publicWindow(entry) {
   return { id, title, url, profileId, profileName: profiles.get(profileId)?.name, batchEnabled, collectionEnabled,
     mode: collectionEnabled ? 'collection' : 'realtime',
     offscreen, collectionRequest, realtimeActive, verification: entry.handoff.verification, handoffRevision: entry.handoff.revision,
+    ...(entry.privateLogin && { privateLogin: true }),
     status: browserDialog ? 'dialog' : status, task, download, navigation, ...(browserDialog && { dialog: browserDialog }) };
+}
+function agentWindow(entry) {
+  const window = publicWindow(entry);
+  if (!entry.privateLogin) return window;
+  const { title, url, navigation, dialog, download, task, ...state } = window;
+  return { ...state, title: '等待你登录', url: pageOrigin(url) || 'about:blank', status: 'waiting' };
 }
 function report(entry, change = {}) {
   Object.assign(entry, change);
@@ -325,12 +332,12 @@ async function refreshPreview(entry) {
       !host.isVisible() || host.isMinimized() || entry.previewing || entry.url === 'about:blank') return;
   const page = entry.view.webContents;
   if (!page || page.isDestroyed()) return;
-  if (previewsPaused || backgroundOwns(entry.id)) return;
+  if (previewsPaused || entry.privateLogin || backgroundOwns(entry.id)) return;
   const generation = previewGeneration;
   entry.previewing = true;
   try {
     const image = await entry.engine.preview();
-    if (image && generation === previewGeneration && windows.get(entry.id) === entry) {
+    if (image && generation === previewGeneration && windows.get(entry.id) === entry && !entry.privateLogin) {
       const source = nativeImage.createFromDataURL(image);
       if (source.isEmpty()) return;
       const resized = source.resize({ width: Math.min(420, source.getSize().width), quality: 'good' });
@@ -563,6 +570,7 @@ function mountWindow({ id = randomUUID(), title = '新标签页', profileId, off
     windows.delete(id);
     logWindowEvent(entry, 'tab.closed', 'completed');
     clearTimeout(entry.activityTimer);
+    entry.agentPageWait?.abort();
     entry.handoff.close();
     entry.collectionGate.close();
     entry.feed?.stop().catch(() => {});
@@ -915,7 +923,7 @@ function publicState() {
   return {
     windows: [...windows.values()].map(publicWindow), jobs: allJobs(),
     demoUrl: demoBase,
-    chromium: process.versions.chrome, activeId, profiles: items, defaultProfileId: defaultId
+    chromium: process.versions.chrome, platform: process.platform, activeId, profiles: items, defaultProfileId: defaultId
   };
 }
 function publicProfiles() {
@@ -959,7 +967,7 @@ async function dispatchBrowser(action, args, source, client) {
     const selected = profile === undefined ? undefined : profiles.resolve(profile);
     if (profile !== undefined && !selected) throw Error('找不到此 Profile。');
     return [...windows.values()].filter(entry => !selected || selected.id === entry.profileId)
-      .slice(offset, limit === undefined ? undefined : offset + limit).map(publicWindow);
+      .slice(offset, limit === undefined ? undefined : offset + limit).map(agentWindow);
   }
   if (action === 'profiles') return publicProfiles();
   if (action === 'service') return { running: true, visible: host.isVisible() && !host.isMinimized(),
@@ -985,9 +993,17 @@ async function dispatchBrowser(action, args, source, client) {
   if (action === 'crawlRows') return crawls.rows(args);
   if (action === 'stopJob') return isCrawl(args.jobId) ? crawls.stop(args.jobId).then(crawlSummary) : jobs.stop(args.jobId);
   const entry = entryFor(args.id);
-  if (action === 'status') return { ...publicWindow(entry), jobs: allJobs(args.id) };
+  const checkLogin = () => {
+    if (entry.privateLogin && source !== 'human') throw Error('此标签正在等待你登录。请交还后再继续。');
+  };
+  const readPage = callback => withWindow(entry, () => {
+    checkLogin();
+    return callback();
+  });
+  if (action === 'status') return { ...(source === 'human' ? publicWindow(entry) : agentWindow(entry)), jobs: allJobs(args.id) };
   if (action === 'scriptVersions') return jobs.scriptVersions(entry.id);
   if (action === 'requestVerification') {
+    if (entry.privateLogin) return { ready: false, after: entry.handoff.revision, verification: entry.handoff.verification };
     const reason = typeof args.reason === 'string' ? args.reason.trim().slice(0, 400) : '';
     if (args.jobId && !allJobs(entry.id).some(job => job.id === args.jobId)) throw Error('此任务不属于当前窗口。');
     if (args.jobId && backgroundOwns(entry.id)) {
@@ -1039,24 +1055,30 @@ async function dispatchBrowser(action, args, source, client) {
       return action === 'submitJob' ? jobs.submit(args) : jobs.resume(args, { verifiedHandoff });
     });
   }
-  if (action === 'observe') return withWindow(entry, () => entry.engine.observe(args));
-  if (action === 'find') return withWindow(entry, () => entry.engine.find(args));
-  if (action === 'extract') return withWindow(entry, () => entry.engine.extract(args));
-  if (action === 'wait') return entry.engine.wait(args);
+  if (action === 'observe') return readPage(() => entry.engine.observe(args));
+  if (action === 'find') return readPage(() => entry.engine.find(args));
+  if (action === 'extract') return readPage(() => entry.engine.extract(args));
+  if (action === 'wait') {
+    checkLogin();
+    const wait = entry.agentPageWait ||= new AbortController();
+    const result = await entry.engine.wait(args, { signal: wait.signal });
+    wait.signal.throwIfAborted();
+    return result;
+  }
   if (action === 'feed') {
-    return withWindow(entry, () => {
+    return readPage(() => {
       if (entry.jobFeed) throw Error('当前数据流由后台任务使用。');
       entry.feed ||= new NetworkJsonTap({ engine: entry.engine });
       return entry.feed.request(args);
     });
   }
-  if (action === 'capture') return withWindow(entry, () => entry.engine.enqueue(async () => {
+  if (action === 'capture') return readPage(() => entry.engine.enqueue(async () => {
     const release = useParkedSurface(entry);
     try { return await captureRegion({ engine: entry.engine, options: args }); }
     finally { release?.(); }
   }));
   if (action !== 'act' && action !== 'batch') throw Error('未知浏览器指令。');
-  return withWindow(entry, async () => {
+  return readPage(async () => {
     if (backgroundOwns(entry.id)) throw Error('当前窗口有后台任务在运行。');
     if (entry.handoff.verification && source !== 'human') throw Error('需要人工验证。请等待用户交还，再读取最新页面。');
     if (entry.collectionEnabled && source !== 'human') throw Error('此 Profile 处于批量采集模式，请手动切换到实时看屏后再操作网页。');
@@ -1130,6 +1152,12 @@ async function completeVerification(entry) {
       catch (error) { resumeError = error.message; }
     }
     if (entry.handoff.verification !== verification) return false;
+    if (entry.privateLogin) {
+      const browserSession = entry.view.webContents.session;
+      browserSession.flushStorageData();
+      void browserSession.cookies.flushStore().catch(() => {});
+      entry.privateLogin = false;
+    }
     entry.handoff.complete({ ...(resumedJobId ? { resumedJobId } : {}), ...(resumeError ? { resumeError } : {}) });
     report(entry, { status: resumeError ? 'failed' : 'ready', task: resumeError || '' });
     return true;
@@ -1318,6 +1346,26 @@ async function handleShellRequest(action, args) {
     case 'toggleCollection': {
       const entry = entryFor(args.id);
       return setProfileMode(entry.profileId, entry.collectionEnabled ? 'realtime' : 'collection');
+    }
+    case 'onePasswordLogin': {
+      const entry = entryFor(args.id);
+      return withWindow(entry, () => {
+        if (activeId !== entry.id || !pageOrigin(entry.view.webContents.getURL())) throw Error('请先打开需要登录的网站。');
+        if (backgroundOwns(entry.id) || entry.finishingVerification) throw Error('请先等当前任务结束。');
+        if (entry.privateLogin) return { ready: true };
+        entry.privateLogin = true;
+        entry.agentPageWait?.abort(Error('此标签正在等待你登录。'));
+        entry.agentPageWait = undefined;
+        diagnosticInputTabs.add(entry);
+        entry.thumbnail = undefined;
+        emit('previewCleared', { id: entry.id });
+        entry.handoff.request('请在这个标签中登录，再交还给 Agent。');
+        const feed = entry.feed;
+        entry.feed = undefined;
+        void feed?.stop().catch(() => {});
+        report(entry, { status: 'waiting', realtimeActive: false });
+        return { ready: true };
+      });
     }
     case 'manual': return completeVerification(entryFor(args.id));
     case 'surfaceInput': {

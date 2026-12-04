@@ -48,6 +48,8 @@ Windows 的 `npm run dist` 和 macOS 的 `npm run dist:mac` 都把安装包输�
 
 地址栏接受域名、完整网址和 Google 搜索词，网页加载失败时会显示原因。账号密码中心用系统提供的本机加密，按 Profile 和网站来源管理，可通过界面确认填入当前网站的登录表单。
 
+使用 1Password 时，先打开目标 Profile 的登录页，再点浏览器工具栏的「1Password」，让 Agent 暂停读取和操作该标签。Windows 在 1Password 8 的设置里开启快速访问中的 Auto-Type。确认地址栏的网站后，点账号栏，按 `Ctrl + Shift + 空格`，选择登录项并使用 Auto-Type。Mac 可用 1Password 的通用自动填充，在账号栏按 `⌘ + 反斜杠`，首次需在系统设置中给 1Password 开启辅助功能权限。网页登录成功后，点「登录完成，继续」。网站会话保存在当前 Profile 内，由网站决定有效期。[Windows Auto-Type](https://support.1password.com/windows-auto-type/) · [Mac 通用自动填充](https://support.1password.com/mac-universal-autofill/)
+
 主页可拖入扩展 ZIP、CRX、文件夹及书签 HTML 或 JSON，再选要应用的 Profile。新建 Profile 时可沿用另一份资料的扩展、书签及扩展的本地设置。设置同步覆盖 `chrome.storage.local`、本机的 `chrome.storage.sync` 和扩展页面的 `localStorage`。扩展自己的账号或单独管理的数据可能需要在扩展内重新设置。Profile 卡片支持打开、关闭、重启和展开设置。关闭和重启时保留可重新打开的标签页。[Electron 支持的扩展能力](https://www.electronjs.org/docs/latest/api/extensions)
 
 在主页的「扩展和书签」中点「打开设置」，先在扩展自己的页面保存，再回主页点「保存并同步」。设置窗口可以继续开着，正常关闭设置窗口或退出软件也会同步。软件会保存已同步的改动和删除项。下次把这个扩展应用到新的 Profile 时，会自动使用这份默认配置。「调试」会打开设置页的开发者工具。同步支持扩展的 `chrome.storage.local`、`chrome.storage.sync` 和 `localStorage`，IndexedDB 暂未纳入。

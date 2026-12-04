@@ -17,6 +17,7 @@ const statusText = {
 };
 let modeSequence = 0;
 let active, toastTimer, defaultProfileId, profilesKey, editPasswordId, confirmDelete;
+let desktopPlatform;
 let jobList = [], profiles = [], modalOpening = 0, passwordReadVersion = 0, passwordListVersion = 0;
 let agentActivityVersion = 0, agentActivityTimer;
 let profileToDelete, librarySelection;
@@ -46,7 +47,8 @@ const logActions = {
   'dialog.alert': '网页提示弹窗', 'dialog.confirm': '网页确认弹窗', 'dialog.prompt': '网页输入弹窗',
   'dialog.beforeunload': '离开页面提示', download: '下载文件',
   'job.crawl': '批量采集', 'job.script': '脚本任务', activityLogFolder: '打开日志文件夹',
-  uncaughtException: '主进程异常', libraryConfigure: '设置扩展', librarySync: '同步扩展设置', libraryInstallCatalog: '下载扩展'
+  uncaughtException: '主进程异常', libraryConfigure: '设置扩展', librarySync: '同步扩展设置', libraryInstallCatalog: '下载扩展',
+  onePasswordLogin: '使用 1Password 登录'
 };
 const logStatuses = {
   ...statusText, started: '已开始', completed: '成功', failed: '失败', blocked: '已阻断', unverified: '待核验',
@@ -397,9 +399,20 @@ function paintFocused(entry) {
   byId('addressGo').textContent = entry.navigation?.loading ? '打开中' : '前往';
   byId('activeProfile').textContent = profileName(entry.profileId) || entry.profileName || 'Profile';
   paintMode(byId('collectionMode'), entry.profileId, entry.collectionEnabled);
+  byId('onePassword').disabled = !/^https?:\/\//.test(entry.url) || Boolean(entry.privateLogin || running);
   byId('manual').hidden = !entry.verification;
   byId('manual').disabled = Boolean(running);
-  byId('verificationNotice').hidden = !entry.verification;
+  byId('manual').textContent = entry.privateLogin ? '登录完成，继续' : '验证完成，继续';
+  const verificationNotice = byId('verificationNotice');
+  const instructions = desktopPlatform === 'darwin'
+    ? (entry.offscreen
+      ? '确认地址栏的网站后，用 1Password 快速访问选择登录项，再将它填入当前网页。'
+      : '确认地址栏的网站后，点账号栏，再按 ⌘ + 反斜杠调用 1Password。')
+    : '确认地址栏的网站后，点账号栏，再按 Ctrl + Shift + 空格，在 1Password 中选择登录项并使用 Auto-Type。';
+  const notice = entry.privateLogin ? instructions + ' 登录后点「登录完成，继续」。' :
+    '需要人工验证。完成后点击「验证完成，继续」。';
+  if (verificationNotice.textContent !== notice) verificationNotice.textContent = notice;
+  verificationNotice.hidden = !entry.verification;
   const reason = entry.collectionRequest?.reason;
   byId('collectionAdvice').hidden = !reason || entry.collectionEnabled;
   byId('collectionReason').textContent = reason ? [entry.collectionRequest?.instruction, reason].filter(Boolean).join(' · ') : '';
@@ -559,6 +572,7 @@ function applyProfiles(data) {
 
 function applyState(state) {
   if (!state) return;
+  desktopPlatform = state.platform || desktopPlatform;
   applyProfiles(state);
   const present = new Set(state.windows.map(entry => entry.id));
   for (const id of windows.keys()) if (!present.has(id)) removeWindow(id);
@@ -1157,6 +1171,7 @@ byId('passwordForm').addEventListener('submit', async event => {
 });
 modeSwitch(mode => switchWindowMode(active, mode), byId('collectionMode'));
 byId('manual').addEventListener('click', () => invoke('manual', { id: active }));
+byId('onePassword').addEventListener('click', () => invoke('onePasswordLogin', { id: active }));
 byId('closeAllTabs').addEventListener('click', () => closeOpenTabs());
 byId('closeProfileTabs').addEventListener('click', () => {
   const entry = windows.get(active);
@@ -1287,6 +1302,11 @@ api.subscribe(({ topic, data }) => {
   else if (topic === 'previewsCleared') {
     previews.clear();
     for (const item of cards.values()) paintCardPreview(item);
+  }
+  else if (topic === 'previewCleared') {
+    previews.delete(data.id);
+    const item = cards.get(windows.get(data.id)?.profileId);
+    if (item?.windowId === data.id) paintCardPreview(item);
   }
   else if (topic === 'focusWindow') setActive(data.id, true);
   else if (topic === 'state') applyState(data);

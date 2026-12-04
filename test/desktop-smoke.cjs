@@ -1188,6 +1188,125 @@ async function checkForegroundLinks({ shellRequest, createWindow, windows, execu
     fixture.close();
   }
 }
+async function checkOnePasswordHandoff({ host, windows, createWindow, shellRequest, execute, gateway }) {
+  const profile = await shellRequest('profileCreate', { name: '1Password 交接验收' });
+  const isolated = await shellRequest('profileCreate', { name: '1Password 测试隔离资料' });
+  const fixture = createServer((request, response) => {
+    if (request.method === 'POST' && request.url === '/sign-in') {
+      let body = '';
+      request.setEncoding('utf8');
+      request.on('data', chunk => { body += chunk; });
+      request.on('end', () => {
+        const fields = new URLSearchParams(body);
+        if (fields.get('username') !== 'fixture-user' || fields.get('password') !== 'fixture-only' ||
+            fields.get('trusted') !== '2') return response.writeHead(400).end('Synthetic form input failed');
+        return response.writeHead(303, { Location: '/', 'Set-Cookie': 'privateLoginFixture=yes; HttpOnly; SameSite=Lax; Path=/' }).end();
+      });
+      return;
+    }
+    response.setHeader('Content-Type', 'text/html; charset=utf-8');
+    if (request.headers.cookie?.split(/;\s*/).includes('privateLoginFixture=yes')) {
+      return response.end('<title>Signed-in fixture</title><main><h1>Signed-in fixture</h1></main>');
+    }
+    response.end(`<title>Sign-in fixture</title><main><form action="/sign-in" method="post">
+      <label for="username">Fixture account</label><input id="username" name="username" autocomplete="username">
+      <label for="password">Fixture password</label><input id="password" name="password" type="password" autocomplete="current-password">
+      <input type="hidden" name="trusted" value="0"><button type="submit">Sign in</button>
+      </form></main><script>
+      const form = document.querySelector('form');
+      form.addEventListener('submit', () => {
+        form.elements.trusted.value = form.querySelectorAll('[data-trusted]').length;
+      });
+      form.addEventListener('input', event => {
+        if (event.isTrusted) event.target.dataset.trusted = 'true';
+      });
+      </script>`);
+  });
+  await new Promise(resolve => fixture.listen(0, '127.0.0.1', resolve));
+  const origin = `http://127.0.0.1:${fixture.address().port}`;
+  const url = origin + '/login?from=fixture';
+  const client = makeClient(gateway.endpointFile, { identity: { id: 'mcp-' + randomUUID(), name: '1Password handoff fixture' } });
+  try {
+    const tab = await createWindow({ url, profileId: profile.id });
+    const page = windows.get(tab.id).view.webContents;
+    await execute('document.querySelector("#overviewLink").click()');
+    await until(() => execute(`Boolean(document.querySelector('[data-window-id="${tab.id}"] .open-card'))`), 'sign-in Profile card');
+    await execute(`document.querySelector('[data-window-id="${tab.id}"] .open-card').click()`);
+    await until(() => windows.get(tab.id).engine.presented, 'visible sign-in page');
+    const before = await client.send('observe', { id: tab.id });
+    assert.ok(before.elements.some(item => item.name === 'Fixture account'), 'the test login is readable before private handoff');
+    await client.send('feed', { id: tab.id, mode: 'start', prefix: '/api/fixture' });
+    const pageWait = client.send('wait', { id: tab.id, condition: { text: 'Signed-in fixture' }, timeoutMs: 5000 })
+      .then(result => ({ result }), error => ({ error }));
+    await until(() => windows.get(tab.id).agentPageWait, 'a page read is waiting before handoff');
+    await until(() => execute('Boolean(document.querySelector("#onePassword:not([hidden]):not(:disabled)"))'),
+      '1Password is available in the current browser tab');
+    await execute('document.querySelector("#onePassword").click()');
+    await until(() => execute(`(() => {
+      const notice = document.querySelector('#verificationNotice');
+      const resume = document.querySelector('#manual');
+      return !notice.hidden && notice.textContent.includes('1Password') && !resume.hidden &&
+        resume.textContent.trim() === '登录完成，继续';
+    })()`), '1Password login handoff is shown');
+    const state = await client.send('status', { id: tab.id });
+    assert.equal(state.privateLogin, true);
+    assert.ok(state.verification);
+    assert.equal(state.url, origin);
+    assert.match((await pageWait).error?.message || '', /登录/, 'an existing page wait is cancelled at handoff');
+    assert.equal(windows.get(tab.id).feed, undefined, 'an existing feed is released at handoff');
+    const blocked = [
+      ['observe', {}], ['find', { query: 'Fixture account' }],
+      ['extract', { selector: 'main', fields: { text: { type: 'text' } } }],
+      ['capture', { revision: before.revision }], ['wait', { condition: { text: 'Fixture password' }, timeoutMs: 250 }],
+      ['feed', { mode: 'start', prefix: '/api/fixture' }],
+      ['act', { type: 'navigate', url }],
+    ];
+    for (const [action, options] of blocked) {
+      await assert.rejects(client.send(action, { id: tab.id, ...options }), /登录|人工验证/, action);
+    }
+    assert.equal(page.getURL(), url);
+    host.focus();
+    await until(() => host.isFocused(), 'desktop focused for a real sign-in');
+    for (const [id, value] of [['username', 'fixture-user'], ['password', 'fixture-only']]) {
+      const point = await page.executeJavaScript(`(() => {
+        const box = document.getElementById(${JSON.stringify(id)}).getBoundingClientRect();
+        return { x: Math.floor(box.x + box.width / 2), y: Math.floor(box.y + box.height / 2) };
+      })()`);
+      for (const type of ['mouseDown', 'mouseUp']) page.sendInputEvent({ type, ...point, button: 'left', clickCount: 1 });
+      await until(() => page.executeJavaScript(`document.activeElement.id === ${JSON.stringify(id)}`), 'native focus for ' + id);
+      await page.insertText(value);
+    }
+    for (const type of ['keyDown', 'char', 'keyUp']) page.sendInputEvent({ type, keyCode: 'Enter' });
+    await until(() => page.getTitle() === 'Signed-in fixture', 'website accepted trusted login input');
+    await assert.rejects(client.send('observe', { id: tab.id }), /登录|人工验证/,
+      'a successful web login stays private until the user hands back control');
+    const waiting = client.send('waitHandoff', { id: tab.id, after: state.handoffRevision, timeoutMs: 3000 });
+    await execute('document.querySelector("#manual").click()');
+    const handback = await waiting;
+    assert.equal(handback.ready, true);
+    assert.ok(handback.after > state.handoffRevision);
+    const observed = await client.send('observe', { id: tab.id });
+    assert.ok(observed.elements.some(item => item.name === 'Signed-in fixture'));
+    assert.equal((await client.send('status', { id: tab.id })).profileId, profile.id);
+    const sameProfile = await createWindow({ url, profileId: profile.id });
+    const anotherProfile = await createWindow({ url, profileId: isolated.id });
+    assert.equal(windows.get(sameProfile.id).view.webContents.getTitle(), 'Signed-in fixture');
+    assert.equal(windows.get(anotherProfile.id).view.webContents.getTitle(), 'Sign-in fixture');
+    await shellRequest('profileClose', { id: profile.id });
+    assert.ok(!windows.has(tab.id) && !windows.has(sameProfile.id));
+    const reopened = await shellRequest('profileOpen', { id: profile.id });
+    const reopenedPage = windows.get(reopened.id).view.webContents;
+    await until(() => reopenedPage.getTitle() === 'Signed-in fixture' && !reopenedPage.isLoading(),
+      'reopening the same Profile retains the authenticated session');
+    return { privateReadsBlocked: true, humanLoginAccepted: true, handbackNotified: true, sessionReused: true,
+      profileIsolated: true, profileReopened: true };
+  } finally {
+    client.close();
+    fixture.closeAllConnections();
+    await new Promise(resolve => fixture.close(resolve));
+  }
+}
+
 async function checkVisibleBrowserInput(host, page, execute) {
   const point = await page.executeJavaScript(`(() => {
     const input = document.createElement('input');
@@ -1248,6 +1367,10 @@ async function smoke({ host, windows, dispatch, createWindow, shellRequest, demo
     console.log(JSON.stringify(await checkVisibleOffscreenClose({ gateway, windows, shellRequest, demoBase })));
     return;
   }
+  if (process.env.TASKMASTER_SMOKE_ONEPASSWORD_ONLY === '1') {
+    console.log(JSON.stringify(await checkOnePasswordHandoff({ host, windows, createWindow, shellRequest, execute, gateway })));
+    return;
+  }
   if (process.env.TASKMASTER_SMOKE_RELEASE_CHECKS === '1') {
     const nativeDialogs = await checkNativeDialogs({ gateway, windows, shellRequest, createWindow });
     const visibleOffscreenClose = await checkVisibleOffscreenClose({ gateway, windows, shellRequest, demoBase });
@@ -1258,8 +1381,10 @@ async function smoke({ host, windows, dispatch, createWindow, shellRequest, demo
     const gestures = await checkGestures({ gateway, windows });
     const focusInput = await checkFocusInput({ gateway, windows });
     const actionPopups = await checkActionPopups({ gateway, createWindow, windows });
+    const onePassword = await checkOnePasswordHandoff({ host, windows, createWindow, shellRequest, execute, gateway });
     const library = await checkBrowserLibrary({ shellRequest, createWindow, windows, demoBase, host, execute });
-    console.log(JSON.stringify({ nativeDialogs, visibleOffscreenClose, operationLog, diagnostics, closeOutcomes, drafts, gestures, focusInput, actionPopups, library }));
+    console.log(JSON.stringify({ nativeDialogs, visibleOffscreenClose, operationLog, diagnostics, closeOutcomes,
+      drafts, gestures, focusInput, actionPopups, onePassword, library }));
     return;
   }
   if (process.env.TASKMASTER_SMOKE_LOGS_ONLY === '1') {
