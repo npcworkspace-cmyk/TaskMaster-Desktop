@@ -12,7 +12,7 @@ const run = promisify(execFile);
 
 async function verify(executable, archive) {
   assert.ok(executable && archive, 'Provide the packaged application executable and app.asar paths.');
-  const directory = await mkdtemp(join(tmpdir(), 'task-run-startup-'));
+  const directory = await mkdtemp(join(tmpdir(), 'taskmaster-desktop-startup-'));
   const endpoint = join(directory, 'endpoint.json');
   const env = { ...process.env, TASKMASTER_DATA_DIR: directory, TASKMASTER_ENDPOINT_FILE: endpoint };
   delete env.ELECTRON_RUN_AS_NODE;

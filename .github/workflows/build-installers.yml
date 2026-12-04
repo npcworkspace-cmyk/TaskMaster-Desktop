@@ -19,17 +19,17 @@ jobs:
         include:
           - name: Windows x64
             runner: windows-2025
-            artifact: task-run-windows-x64
+            artifact: taskmaster-desktop-windows-x64
             files: dist/*-x64-Setup.exe
           - name: macOS Apple silicon
             runner: macos-15
             arch: arm64
-            artifact: task-run-macos-arm64
+            artifact: taskmaster-desktop-macos-arm64
             files: dist/*-mac-arm64.dmg
           - name: macOS Intel
             runner: macos-15-intel
             arch: x64
-            artifact: task-run-macos-x64
+            artifact: taskmaster-desktop-macos-x64
             files: dist/*-mac-x64.dmg
 
     steps:
@@ -60,7 +60,7 @@ jobs:
           shopt -s nullglob
           images=(dist/*-mac-"$TARGET_ARCH".dmg)
           test "${#images[@]}" -eq 1
-          mountpoint=$(mktemp -d "$RUNNER_TEMP/task-run.XXXXXX")
+          mountpoint=$(mktemp -d "$RUNNER_TEMP/taskmaster-desktop.XXXXXX")
           hdiutil attach "${images[0]}" -nobrowse -readonly -mountpoint "$mountpoint"
           trap 'hdiutil detach "$mountpoint" -quiet' EXIT
           bundle="$mountpoint/TaskMaster Desktop.app"

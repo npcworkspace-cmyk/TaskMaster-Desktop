@@ -121,7 +121,7 @@ function runNodeTestWorker() {
     const entry = new vm.SourceTextModule(entrySource, { context, identifier: 'entry.mjs' });
     await entry.link((specifier, module) => {
       if (module === entry && specifier === 'task') return task;
-      throw new Error('后台脚本通过任务大师传入的 API 运行，不能导入外部模块。');
+      throw new Error('后台脚本通过 TaskMaster Desktop 传入的 API 运行，不能导入外部模块。');
     });
     parentPort.on('message', ({ id, answer }) => {
       try {

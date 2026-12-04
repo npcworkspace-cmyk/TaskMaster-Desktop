@@ -363,7 +363,7 @@ class CrawlManager {
   owns(id) { return this.pending.has(id) || [...this.runs.values()].some((run) => run.record.windowId === id); }
 
   assertGate(id) {
-    if (this.closing) throw new Error('任务大师正在关闭。');
+    if (this.closing) throw new Error('TaskMaster Desktop 正在关闭。');
     if (typeof id !== 'string' || !id || this.getWindow(id)?.collectionEnabled !== true) {
       throw new Error('请先在当前浏览器窗口点击「打开采集模式」。');
     }

@@ -800,9 +800,9 @@ function revealHost() {
 function startTray() {
   const icon = nativeImage.createFromPath(path.join(__dirname, 'app-icon.png'));
   tray = new Tray(icon);
-  tray.setToolTip('任务大师 · 本地浏览器');
+  tray.setToolTip(app.getName());
   tray.setContextMenu(Menu.buildFromTemplate([
-    { label: '打开任务大师', click: revealHost },
+    { label: `打开 ${app.getName()}`, click: revealHost },
     { type: 'separator' },
     { label: '退出并保存断点', click: () => app.quit() }
   ]));

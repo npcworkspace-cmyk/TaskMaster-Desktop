@@ -4,14 +4,14 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' data:; script-src 'self'; style-src 'self'; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'">
-  <title>任务大师</title>
+  <title>TaskMaster Desktop</title>
   <link rel="stylesheet" href="desktop.css">
   <script src="surface-ui.js" defer></script>
   <script src="desktop.js" defer></script>
 </head>
 <body>
   <header class="appbar">
-    <div class="identity"><span class="logo" aria-hidden="true"></span><span>任务大师</span></div>
+    <div class="identity"><span class="logo" aria-hidden="true"></span><span>TaskMaster Desktop</span></div>
     <nav class="window-nav" aria-label="Profile 和标签页导航">
       <button class="overview-button" id="overviewLink" type="button" aria-current="page">
         <span class="grid-mark" aria-hidden="true"></span><span>总览</span>
@@ -84,7 +84,7 @@
 
   <dialog id="agentConnectionDialog" class="wide-dialog" aria-labelledby="agentConnectionTitle">
     <div class="modal-header"><h1 id="agentConnectionTitle">连接外部 Agent</h1><button type="button" data-close class="icon" aria-label="关闭">×</button></div>
-    <p class="helper">在每个外部 Agent 的客户端添加一次配置，之后在它的对话里给任务大师下指令。</p>
+    <p class="helper">在每个外部 Agent 的客户端添加一次配置，之后就能在对话里操作 TaskMaster Desktop。</p>
     <div class="inline-form">
       <label for="externalAgentName">显示名称 <small>可选</small></label>
       <input id="externalAgentName" type="text" maxlength="64" spellcheck="false" autocomplete="off" placeholder="例如 WorkBuddy" autofocus>

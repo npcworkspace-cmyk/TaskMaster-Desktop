@@ -5,7 +5,7 @@ export async function run({ observe, checkpoint, progress, recovered }) {
   const snapshot = await observe({ scope: 'all', limit: 120 });
   const url = new URL(snapshot.url);
   if (snapshot.title !== '销售报表演示' || url.hostname !== '127.0.0.1' || url.pathname !== '/') {
-    throw new Error('请先在当前窗口打开任务大师自带的销售报表演示。');
+    throw new Error('请先在当前窗口打开 TaskMaster Desktop 的销售报表演示。');
   }
   const rows = recovered?.rows ?? [];
   for (let index = recovered?.next ?? 0; index < months.length; index += 1) {

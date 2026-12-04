@@ -283,7 +283,7 @@ class JobManager {
   scriptFile(id) { return path.join(this.directory(id), 'script.mjs'); }
 
   checkGate(id) {
-    if (this.closing) throw new Error('任务大师正在关闭。');
+    if (this.closing) throw new Error('TaskMaster Desktop 正在关闭。');
     const window = typeof id === 'string' && id ? this.getWindow(id) : null;
     if (!window) throw new Error('找不到指定的浏览器窗口。');
     if (window.batchEnabled !== true) throw new Error('请先将此 Profile 切换到「批量采集」。');

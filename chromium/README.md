@@ -1,6 +1,6 @@
 # Chromium 和 Electron 原生补丁
 
-任务大师桌面版固定使用 Electron `45.5.0`。这个 Electron 版本的 `DEPS` 固定了 Chromium `156.0.8078.109`。补丁添加实验性 CDP 命令 `Accessibility.getCompactAXTree`，由 Blink 在渲染进程中按角色保留节点，同时限制遍历、待处理队列和返回节点数量。保留节点之间通过父 ID 关联。快照只返回密码控件的结构和名称。原有 `Accessibility.getFullAXTree` 的行为照常受 Chromium 管理。 [Electron 发布记录](https://releases.electronjs.org/release/v45.5.0) · [Electron DEPS](https://github.com/electron/electron/blob/v45.5.0/DEPS)
+TaskMaster Desktop 的公开安装包使用标准 Electron Chromium。此目录记录基于 Electron `45.5.0` 和 Chromium `156.0.8078.109` 的实验性原生补丁。补丁添加实验性 CDP 命令 `Accessibility.getCompactAXTree`，由 Blink 在渲染进程中按角色保留节点，同时限制遍历、待处理队列和返回节点数量。保留节点之间通过父 ID 关联。快照只返回密码控件的结构和名称。原有 `Accessibility.getFullAXTree` 的行为照常受 Chromium 管理。 [Electron 发布记录](https://releases.electronjs.org/release/v45.5.0) · [Electron DEPS](https://github.com/electron/electron/blob/v45.5.0/DEPS)
 
 应用在读取时探测原生接口。原生融合覆盖当前候选时返回 `source: chromium-scene`。覆盖不足时，带补丁的二进制使用 APC 或精简 AX 结合常规布局，标准 Electron 使用常规 AX 和布局。
 
@@ -28,7 +28,7 @@ e init "--root=$electronRoot" testing
 git -C (Join-Path $electronRoot 'src/electron') checkout --detach v45.5.0
 e sync
 
-# 在任务大师仓库中执行，传入 build-tools 同步的 Chromium 源码路径。
+# 在 TaskMaster Desktop 仓库中执行，传入 build-tools 同步的 Chromium 源码路径。
 $chromiumSrc = Join-Path $electronRoot 'src'
 $electronSrc = Join-Path $chromiumSrc 'electron'
 ./chromium/apply.ps1 -ChromiumSrc $chromiumSrc -ElectronSrc $electronSrc -CheckOnly
@@ -44,12 +44,12 @@ try {
 }
 ```
 
-先从任务大师仓库运行 `./chromium/check-native-objects.ps1 -BuildDirectory C:/src/taskmaster-electron/src/out/Release`，从 GN 生成的 Ninja 图定位五个直接修改的对象目标，及早检查 C++ 类型、头文件和接口签名。随后在 Chromium 源码目录构建 `electron` 目标，直接用生成的 Windows 可执行文件在本机跑原生协议和桌面烟测。通过后在同一个 `out/Release` 目录生成分发 ZIP，再用完整的 ZIP 或解包发行目录制作安装包。安装包生成后运行对应的解包程序，确认实际启用了原生后端。测试页由本机临时 HTTP 服务提供。
+先从 TaskMaster Desktop 仓库运行 `./chromium/check-native-objects.ps1 -BuildDirectory C:/src/taskmaster-electron/src/out/Release`，从 GN 生成的 Ninja 图定位五个直接修改的对象目标，及早检查 C++ 类型、头文件和接口签名。随后在 Chromium 源码目录构建 `electron` 目标，直接用生成的 Windows 可执行文件在本机跑原生协议和桌面烟测。通过后在同一个 `out/Release` 目录生成分发 ZIP，再用完整的 ZIP 或解包发行目录制作安装包。安装包生成后运行对应的解包程序，确认实际启用了原生后端。测试页由本机临时 HTTP 服务提供。
 
 在同一补丁二进制上对照时，设置 `TASKMASTER_AX_BACKEND=standard` 可以强制使用原始 AX 协议。开发期 `observe({metrics:true})` 返回 AX 读取耗时、原始 AX 字节数和精简载荷字节数。
 
 ```powershell
-# 从任务大师仓库执行，复用上一步的 $chromiumSrc。
+# 从 TaskMaster Desktop 仓库执行，复用上一步的 $chromiumSrc。
 $taskmasterRepo = (Get-Location).Path
 $output = Join-Path $chromiumSrc 'out/Release'
 ./chromium/check-native-objects.ps1 -BuildDirectory $output
