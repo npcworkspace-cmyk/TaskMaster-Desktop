@@ -12,6 +12,7 @@ const { checkRealtimeOutcomes } = require('./realtime-smoke.cjs');
 const { checkFirstPass } = require('./first-pass-smoke.cjs');
 const { checkGestures } = require('./gesture-smoke.cjs');
 const { checkFocusInput } = require('./focus-input-smoke.cjs');
+const { checkSettingsNavigation } = require('./settings-navigation-smoke.cjs');
 
 async function until(callback, label, timeout = 7500) {
   const deadline = Date.now() + timeout;
@@ -720,6 +721,8 @@ async function checkCatalogHomepage({ shellRequest, createWindow, windows, execu
   const tab = await createWindow({ profileId: profile.id, url: 'about:blank' });
   await execute('document.querySelector("#overviewLink").click()');
   await execute('if (document.querySelector("#libraryPanel").hidden) document.querySelector("#libraryLink").click()');
+  await until(() => execute('!document.querySelector("#libraryPanel").hidden'), 'extension library is open');
+  await execute('document.querySelector("#extensionStoreLink").click()');
   await until(() => execute('!document.querySelector("#extensionCatalog").hidden && ' +
     'Boolean(document.querySelector("[data-catalog-install=ublacklist]"))'), 'official catalog visible in the homepage');
   await execute('document.querySelector("[data-catalog-install=ublacklist]").click()');
@@ -727,7 +730,7 @@ async function checkCatalogHomepage({ shellRequest, createWindow, windows, execu
     const { extensions } = await shellRequest('library');
     return extensions.find(extension => extension.catalogId === item.id);
   }, 'official checksummed artifact downloaded and imported', 30000);
-  await until(() => execute('!document.querySelector("#applyLibraryPanel").hidden'), 'select Profile after download');
+  await until(() => execute('document.querySelector("#libraryTargetsDialog").open'), 'select Profile after download');
   await execute(`(() => {
     const profile = document.querySelector('#applyProfiles input[value="${profile.id}"]');
     profile.checked = true;
@@ -746,6 +749,8 @@ async function checkRemoteExtensionHomepage({ shellRequest, createWindow, window
   const tab = await createWindow({ profileId: profile.id, url: 'about:blank' });
   await execute('document.querySelector("#overviewLink").click()');
   await execute('if (document.querySelector("#libraryPanel").hidden) document.querySelector("#libraryLink").click()');
+  await until(() => execute('!document.querySelector("#libraryPanel").hidden'), 'extension library is open');
+  await execute('document.querySelector("#extensionStoreLink").click()');
   await until(() => execute('!document.querySelector("#extensionCatalog").hidden'), 'remote extension tools visible');
   if (source === 'github') {
     const url = 'https://github.com/iorate/ublacklist/releases/download/v10.1.2/chrome.zip';
@@ -760,7 +765,7 @@ async function checkRemoteExtensionHomepage({ shellRequest, createWindow, window
     await execute(`document.querySelector("#officialExtensionId").value = ${JSON.stringify(url)};
       document.querySelector("#officialExtensionForm").requestSubmit()`);
   }
-  await until(() => execute('!document.querySelector("#applyLibraryPanel").hidden'), 'choose Profiles for the verified package', 45000);
+  await until(() => execute('document.querySelector("#libraryTargetsDialog").open'), 'choose Profiles for the verified package', 45000);
   const [installed] = (await shellRequest('library')).extensions;
   assert.ok(installed);
   assert.equal((await shellRequest('library')).extensions.length, 1);
@@ -810,7 +815,7 @@ async function checkBrowserLibrary({ shellRequest, createWindow, windows, demoBa
       const entry = await until(async () => (await shellRequest('library', {})).extensions.find(item => item.name === 'Settings fixture'),
         'ZIP dropped into the homepage');
       imported = { id: entry.id, kind: 'extension' };
-      await until(() => execute('!document.querySelector("#applyLibraryPanel").hidden'), 'Profile choices appear on the same page');
+      await until(() => execute('document.querySelector("#libraryTargetsDialog").open'), 'Profile choices appear in the dedicated extension detail');
     } finally { protocol.detach(); }
   } else imported = await shellRequest('libraryImport', { file: folder });
   const source = await shellRequest('profileCreate', { name: '插件样板' });
@@ -886,6 +891,8 @@ async function checkBrowserLibrary({ shellRequest, createWindow, windows, demoBa
       await until(() => execute(`Boolean(document.querySelector(${JSON.stringify(configureSelector)}))`),
         'extension settings can be opened from the homepage');
       await execute(`document.querySelector(${JSON.stringify(configureSelector)}).click()`);
+      await until(() => execute('!document.querySelector("#extensionSettingsPage").hidden'), 'extension settings has a dedicated page');
+      await execute('document.querySelector("#extensionOptionsOpen").click()');
       const central = await until(() => BrowserWindow.getAllWindows().find(window => window.getTitle() === 'Central extension options'),
         'homepage opens the real extension options');
       const setup = await shellRequest('libraryConfigure', { extensionId: imported.id, profileId: source.id });
@@ -1391,6 +1398,10 @@ async function smoke({ host, windows, dispatch, createWindow, shellRequest, demo
     console.log(JSON.stringify(await checkOnePasswordHandoff({ host, windows, createWindow, shellRequest, execute, gateway })));
     return;
   }
+  if (process.env.TASKMASTER_SMOKE_SETTINGS_ONLY === '1') {
+    console.log(JSON.stringify(await checkSettingsNavigation({ host, windows, createWindow, shellRequest, execute, demoBase })));
+    return;
+  }
   if (process.env.TASKMASTER_SMOKE_RELEASE_CHECKS === '1') {
     const nativeDialogs = await checkNativeDialogs({ gateway, windows, shellRequest, createWindow });
     const visibleOffscreenClose = await checkVisibleOffscreenClose({ gateway, windows, shellRequest, demoBase });
@@ -1403,8 +1414,9 @@ async function smoke({ host, windows, dispatch, createWindow, shellRequest, demo
     const actionPopups = await checkActionPopups({ gateway, createWindow, windows });
     const onePassword = await checkOnePasswordHandoff({ host, windows, createWindow, shellRequest, execute, gateway });
     const library = await checkBrowserLibrary({ shellRequest, createWindow, windows, demoBase, host, execute });
+    const settingsNavigation = await checkSettingsNavigation({ host, windows, createWindow, shellRequest, execute, demoBase });
     console.log(JSON.stringify({ nativeDialogs, visibleOffscreenClose, operationLog, diagnostics, closeOutcomes,
-      drafts, gestures, focusInput, actionPopups, onePassword, library }));
+      drafts, gestures, focusInput, actionPopups, onePassword, library, settingsNavigation }));
     return;
   }
   if (process.env.TASKMASTER_SMOKE_LOGS_ONLY === '1') {
@@ -1622,7 +1634,8 @@ async function smoke({ host, windows, dispatch, createWindow, shellRequest, demo
   await execute('document.querySelector("#overviewLink").click()');
   await until(() => execute('!document.querySelector("#overview").hidden'), 'homepage for Agent setup');
   await execute('document.querySelector("#connectAgentLink").click()');
-  await until(() => execute('!document.querySelector("#agentGuidePanel").hidden && !document.querySelector("dialog:modal")'), 'in-page MCP guide');
+  await until(() => execute('!document.querySelector("#agentGuidePanel").hidden && !document.querySelector("dialog:modal")'), 'dedicated MCP guide');
+  await execute('document.querySelector("#settingsBack").click()');
   if (app.isPackaged) {
     const connection = await shellRequest('agentConnection', { name: '验收 Agent' });
     assert.equal(connection.available, true);
@@ -1638,9 +1651,11 @@ async function smoke({ host, windows, dispatch, createWindow, shellRequest, demo
       const config = JSON.parse(prompt.match(/```json\n([\s\S]+?)\n```/)[1]);
       assert.deepEqual(config, { mcpServers: { taskmaster: connection.spec } });
       copied = undefined;
+      await execute('document.querySelector("#connectAgentLink").click()');
       await execute('document.querySelector("#copyAgentMcp").click()');
       await until(() => copied, 'manual setup copies only the MCP JSON');
       assert.deepEqual(JSON.parse(copied), config);
+      await execute('document.querySelector("#settingsBack").click()');
 
       const { command, args, env } = config.mcpServers.taskmaster;
       const profileResult = await new Promise((resolve, reject) => {
@@ -1660,7 +1675,6 @@ async function smoke({ host, windows, dispatch, createWindow, shellRequest, demo
     } finally { clipboard.writeText = writeClipboard; }
   }
 
-  await execute('document.querySelector("#connectAgentLink").click()');
   assert.ok(await execute('document.querySelector("#copyAgentSetup").getBoundingClientRect().height > 0 && !document.querySelector("#agentSidebar")'));
   const secondHit = await dispatch('find', { id: second.id, query: '下载 12 月销售报表', role: 'button', limit: 1 });
   const secondDownload = await dispatch('act', { id: second.id, type: 'click', ref: secondHit.elements[0].ref,
@@ -1679,8 +1693,11 @@ async function smoke({ host, windows, dispatch, createWindow, shellRequest, demo
   assert.match(request.instruction, /默认资料.*批量采集/);
   assert.equal(first.collectionEnabled, false);
   const waitingForCollection = dispatch('waitCollection', { id: first.id, after: request.after, timeoutMs: 3000 });
-  await execute(`document.querySelector('[data-window-id="${first.id}"] input[value="collection"]').click()`);
+  await execute(`document.querySelector('#grid [data-window-id="${first.id}"] .mode-link').click();
+    document.querySelector('#profileModeChoices input[value="collection"]').click();
+    document.querySelector('#profileModeForm').requestSubmit()`);
   await until(() => first.collectionEnabled, 'manual profile collection mode');
+  await execute('document.querySelector("#settingsBack").click()');
   assert.equal((await waitingForCollection).ready, true);
   assert.equal(windows.get(second.id).collectionEnabled, false);
   assert.equal(first.batchEnabled, true);

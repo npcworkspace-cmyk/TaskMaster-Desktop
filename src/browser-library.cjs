@@ -264,7 +264,46 @@ async function openBrowserLibrary({ filename, root, profileSession, isProfileOpe
     ['extensions', 'collections', 'personal'].every(key => Array.isArray(state?.[key])) &&
     state.extensions.every(item => isProfileId(item.id) && Array.isArray(item.profiles)) &&
     state.collections.every(item => isProfileId(item.id) && Array.isArray(item.profiles) && Array.isArray(item.links)));
-  const extensionPath = item => path.join(root, item.id, 'package');
+  const realRoot = await files.realpath(root);
+  const installDirectory = id => path.join(root, id);
+  const extensionPath = item => path.join(installDirectory(item.id), 'package');
+  const removalDirectory = id => path.join(root, '.removing-' + id);
+  async function packageDirectoryExists(directory) {
+    try {
+      const info = await files.lstat(directory);
+      if (!info.isDirectory() || info.isSymbolicLink() ||
+          path.relative(realRoot, await files.realpath(directory)) !== path.basename(directory)) {
+        throw Error('扩展安装目录超出了扩展库，无法卸载。');
+      }
+      return true;
+    } catch (error) {
+      if (error.code === 'ENOENT') return false;
+      throw error;
+    }
+  }
+  async function purgeRemoval(directory) {
+    try {
+      if (await packageDirectoryExists(directory)) {
+        await files.rm(directory, { recursive: true, force: true, maxRetries: 3 });
+      }
+      return true;
+    } catch { return false; }
+  }
+  // A crash between staging the package and committing its record must leave either the old install or its removable files.
+  for (const name of await files.readdir(root)) {
+    const id = name.startsWith('.removing-') ? name.slice('.removing-'.length) : '';
+    if (!isProfileId(id)) continue;
+    const staged = removalDirectory(id);
+    if (store.get().extensions.some(item => item.id === id)) {
+      try {
+        if (await packageDirectoryExists(staged) && !await packageDirectoryExists(installDirectory(id))) {
+          await files.rename(staged, installDirectory(id));
+        }
+      } catch { /* Keep the record and staging directory for a retry. */ }
+    } else {
+      await purgeRemoval(staged);
+    }
+  }
   const oldEntries = store.get().extensions.filter(item =>
     !Array.isArray(item.compatibility) || !Object.hasOwn(item, 'extensionId'));
   if (oldEntries.length) {
@@ -280,6 +319,8 @@ async function openBrowserLibrary({ filename, root, profileSession, isProfileOpe
     });
   }
   const configurations = new Map();
+  const popupWindows = new Map();
+  const loadedProfiles = new Map();
   let pending = Promise.resolve();
   const serialize = change => {
     const result = pending.then(change);
@@ -289,21 +330,36 @@ async function openBrowserLibrary({ filename, root, profileSession, isProfileOpe
   const loaded = (item, profileId) => profileSession(profileId).extensions.getAllExtensions()
     .find(extension => extension.path === extensionPath(item));
   async function load(item, profileId) {
-    const existing = loaded(item, profileId);
-    if (existing) return existing;
+    let extension = loaded(item, profileId);
     const activePackage = item.extensionId && store.get().extensions.find(other =>
       other.extensionId === item.extensionId && other.profiles.includes(profileId));
-    if (activePackage && activePackage.id !== item.id) {
+    if (!extension && activePackage && activePackage.id !== item.id) {
       throw Error('此 Profile 已应用同一个扩展的其他安装包，请先取消应用。');
     }
-    return profileSession(profileId).extensions.loadExtension(extensionPath(item));
+    extension ||= await profileSession(profileId).extensions.loadExtension(extensionPath(item));
+    const knownProfiles = loadedProfiles.get(item.id) || new Set();
+    knownProfiles.add(profileId);
+    loadedProfiles.set(item.id, knownProfiles);
+    return extension;
   }
   function unload(item, profileId) {
     const extension = loaded(item, profileId);
     if (extension) profileSession(profileId).extensions.removeExtension(extension.id);
+    const knownProfiles = loadedProfiles.get(item.id);
+    knownProfiles?.delete(profileId);
+    if (knownProfiles?.size === 0) loadedProfiles.delete(item.id);
   }
   function unloadIfIdle(item, profileId) {
     if (!isProfileOpen(profileId) && configurations.get(item.id)?.sourceProfileId !== profileId) unload(item, profileId);
+  }
+  function closeExtensionWindows(id, profileId) {
+    const configuration = configurations.get(id);
+    const settings = (!profileId || configuration?.sourceProfileId === profileId) ? configuration : undefined;
+    if (settings?.window && !settings.window.isDestroyed()) settings.window.destroy();
+    for (const [popup, owner] of popupWindows.get(id) || []) {
+      if ((!profileId || owner === profileId) && !popup.isDestroyed()) popup.destroy();
+    }
+    return settings;
   }
   async function storage(item, profileId, changes) {
     const extension = await load(item, profileId);
@@ -491,6 +547,58 @@ async function openBrowserLibrary({ filename, root, profileSession, isProfileOpe
         }
       });
     },
+    removeExtension(id) {
+      if (!isProfileId(id)) throw Error('请选择要卸载的扩展。');
+      return serialize(async () => {
+        const item = store.get().extensions.find(extension => extension.id === id);
+        const staged = removalDirectory(id);
+        if (!item) return { id, removed: false, ...(!await purgeRemoval(staged) && { cleanupPending: true }) };
+        const directory = installDirectory(id);
+        const installed = await packageDirectoryExists(directory);
+        let stagedExists = await packageDirectoryExists(staged);
+        if (installed && stagedExists) throw Error('扩展卸载目录冲突，请重启后重试。');
+        const affectedProfiles = new Set([...item.profiles, ...(loadedProfiles.get(id) || [])]);
+        const previous = [...affectedProfiles].filter(profileId => loaded(item, profileId));
+        try {
+          closeExtensionWindows(id);
+          for (const profileId of previous) unload(item, profileId);
+          if (installed) {
+            await files.rename(directory, staged);
+            stagedExists = true;
+          }
+          await store.update(data => { data.extensions = data.extensions.filter(extension => extension.id !== id); });
+        } catch (error) {
+          if (stagedExists) await files.rename(staged, directory);
+          await Promise.allSettled(previous.filter(isProfileOpen).map(profileId => load(item, profileId)));
+          throw error;
+        }
+        configurations.delete(id);
+        popupWindows.delete(id);
+        loadedProfiles.delete(id);
+        return { id, removed: true, ...(!await purgeRemoval(staged) && { cleanupPending: true }) };
+      });
+    },
+    detachExtension(id, profileId) {
+      if (!isProfileId(id) || !isProfileId(profileId)) throw Error('请选择扩展和 Profile。');
+      return serialize(async () => {
+        const item = store.get().extensions.find(extension => extension.id === id);
+        if (!item?.profiles.includes(profileId)) return { id, profileId, removed: false };
+        const previous = loaded(item, profileId);
+        const configuration = closeExtensionWindows(id, profileId);
+        try {
+          unload(item, profileId);
+          await store.update(data => {
+            const entry = requireItem(data.extensions, id);
+            entry.profiles = entry.profiles.filter(profile => profile !== profileId);
+          });
+        } catch (error) {
+          if (previous && isProfileOpen(profileId)) await load(item, profileId).catch(() => {});
+          throw error;
+        }
+        if (configuration) configurations.delete(id);
+        return { id, profileId, removed: true };
+      });
+    },
     apply({ id, kind, targets, source }) {
       return serialize(async () => {
         if (kind === 'bookmarks') {
@@ -527,7 +635,11 @@ async function openBrowserLibrary({ filename, root, profileSession, isProfileOpe
           } finally { unloadIfIdle(item, target); }
         }
         await store.update(data => { requireItem(data.extensions, id).profiles = result.applied; });
-        for (const target of item.profiles) if (!targets.includes(target)) unload(item, target);
+        for (const target of item.profiles) {
+          if (targets.includes(target)) continue;
+          if (closeExtensionWindows(id, target)) configurations.delete(id);
+          unload(item, target);
+        }
         return result;
       });
     },
@@ -560,8 +672,9 @@ async function openBrowserLibrary({ filename, root, profileSession, isProfileOpe
       return activeItems(profileId).map(publicExtension);
     },
     activate(profileId) {
-      const missing = activeItems(profileId).filter(item => !loaded(item, profileId));
-      if (missing.length) return serialize(() => Promise.allSettled(missing.map(item => load(item, profileId))));
+      if (activeItems(profileId).some(item => !loaded(item, profileId))) {
+        return serialize(() => Promise.allSettled(activeItems(profileId).map(item => load(item, profileId))));
+      }
     },
     deactivate(profileId) {
       for (const item of activeItems(profileId)) {
@@ -577,14 +690,23 @@ async function openBrowserLibrary({ filename, root, profileSession, isProfileOpe
         });
       });
     },
-    async popup(id, profileId, createWindow) {
-      const item = requireItem(activeItems(profileId), id);
-      if (!item.popup) throw Error('此扩展没有独立的设置页面。');
-      const extension = await load(item, profileId);
-      const url = settingsUrl(extension, item.popup);
-      const window = createWindow(profileSession(profileId));
-      try { await window.loadURL(url); }
-      catch (error) { window.destroy(); throw error; }
+    popup(id, profileId, createWindow) {
+      return serialize(async () => {
+        const item = requireItem(activeItems(profileId), id);
+        if (!item.popup) throw Error('此扩展没有独立的设置页面。');
+        const extension = await load(item, profileId);
+        const url = settingsUrl(extension, item.popup);
+        const window = createWindow(profileSession(profileId));
+        const popups = popupWindows.get(id) || new Map();
+        popups.set(window, profileId);
+        popupWindows.set(id, popups);
+        window.once('closed', () => {
+          popups.delete(window);
+          if (!popups.size) popupWindows.delete(id);
+        });
+        try { await window.loadURL(url); }
+        catch (error) { if (!window.isDestroyed()) window.destroy(); throw error; }
+      });
     },
     configure({ extensionId, profileId, debug }, onComplete) {
       return serialize(async () => {
@@ -618,6 +740,7 @@ async function openBrowserLibrary({ filename, root, profileSession, isProfileOpe
         }
         window.once('closed', () => {
           void serialize(async () => {
+            if (configurations.get(extensionId) !== configuration) return;
             try {
               onComplete(await syncSettings(configuration));
             } finally {

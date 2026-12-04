@@ -50,9 +50,11 @@ Windows 的 `npm run dist` 和 macOS 的 `npm run dist:mac` 都把安装包输�
 
 使用 1Password 时，先打开目标 Profile 的登录页，再点浏览器工具栏的「1Password」，让 Agent 暂停读取和操作该标签。Windows 在 1Password 8 的设置里开启快速访问中的 Auto-Type。确认地址栏的网站后，点账号栏，按 `Ctrl + Shift + 空格`，选择登录项并使用 Auto-Type。Mac 可用 1Password 的通用自动填充，在账号栏按 `⌘ + 反斜杠`，首次需在系统设置中给 1Password 开启辅助功能权限。网页登录成功后，点「登录完成，继续」。网站会话保存在当前 Profile 内，由网站决定有效期。[Windows Auto-Type](https://support.1password.com/windows-auto-type/) · [Mac 通用自动填充](https://support.1password.com/mac-universal-autofill/)
 
-主页可拖入扩展 ZIP、CRX、文件夹及书签 HTML 或 JSON，再选要应用的 Profile。新建 Profile 时可沿用另一份资料的扩展、书签及扩展的本地设置。设置同步覆盖 `chrome.storage.local`、本机的 `chrome.storage.sync` 和扩展页面的 `localStorage`。扩展自己的账号或单独管理的数据可能需要在扩展内重新设置。Profile 卡片支持打开、关闭、重启和展开设置。关闭和重启时保留可重新打开的标签页。[Electron 支持的扩展能力](https://www.electronjs.org/docs/latest/api/extensions)
+主页可拖入扩展 ZIP、CRX、文件夹及书签 HTML 或 JSON，再选要应用的 Profile。Profile 卡片支持打开、关闭和重启。名称、工作模式、默认 Profile 和扩展管理各有独立页面，通过左上角返回。修改工作模式等设置后，可在页底保存。关闭和重启 Profile 时保留可重新打开的标签页。
 
-在主页的「扩展和书签」中点「打开设置」，先在扩展自己的页面保存，再回主页点「保存并同步」。设置窗口可以继续开着，正常关闭设置窗口或退出软件也会同步。软件会保存已同步的改动和删除项。下次把这个扩展应用到新的 Profile 时，会自动使用这份默认配置。「调试」会打开设置页的开发者工具。同步支持扩展的 `chrome.storage.local`、`chrome.storage.sync` 和 `localStorage`，IndexedDB 暂未纳入。
+从主页打开「扩展和书签」可以看到每款扩展关联的 Profile。进入「详情」后，勾选或取消 Profile，再点「保存关联」。也可以在某个 Profile 的「扩展管理」中只解除这一条关联。扩展库里的「删除」会卸载所有关联并移除安装包。
+
+扩展行的「设置」会打开独立设置页。从这里打开扩展自己的窗口并保存，再回到设置页点「保存并同步」。正常关闭扩展设置窗口或退出软件也会同步。已同步的改动和删除项会作为以后新关联 Profile 的默认配置。支持扩展的 `chrome.storage.local`、本机的 `chrome.storage.sync` 和扩展页面的 `localStorage`。IndexedDB 同步仍需具体扩展支持。[Electron 支持的扩展能力](https://www.electronjs.org/docs/latest/api/extensions)
 
 扩展商店提供 uBlacklist，也支持粘贴公开的 GitHub 仓库、Release 或安装包链接，以及 Chrome 网上应用店链接或扩展 ID。扩展下载入库后，再选择应用到哪些 Profile。Edge Add-ons、Greasy Fork 和 OpenUserJS 可从主页打开官网。本地 ZIP、CRX 或扩展文件夹仍可导入。侧栏、临时站点授权和扩展账号登录依赖 Electron 支持情况。[扩展安装与兼容性](docs/extensions.md) · [Electron 扩展支持范围](https://www.electronjs.org/docs/latest/api/extensions)
 
@@ -148,7 +150,7 @@ node tools/taskmaster.cjs capture <窗口ID> <元素引用> --revision <快照�
 
 ## 批量采集与后台任务
 
-Agent 可以用 `browser_request_collection` 留下应用内提醒，回执提供要切换的 Profile 和 `after` 游标。把游标传给 `browser_wait_collection`，用户点开「批量采集」后继续原任务。同一 Profile 下的窗口共享模式，其他 Profile 独立。已有任务运行时，先停止或等它完成，再切回「实时看屏」。
+Agent 可以用 `browser_request_collection` 留下应用内提醒，回执提供要切换的 Profile 和 `after` 游标。把游标传给 `browser_wait_collection`，用户选择「批量采集」并保存工作模式后继续原任务。同一 Profile 下的窗口共享模式，其他 Profile 独立。已有任务运行时，先停止或等它完成，再切回「实时看屏」。
 
 先用 MCP 的路由指引判断采集方式。当前页面的字段用 `browser_extract`，用返回的 `next` 作为下一次 `offset`。页面自己加载的 JSON 用 `browser_feed`。多张公开网页优先用 `browser_crawl`。仅复杂离线步骤使用 MJS。MCP 资源 `taskmaster://docs/job-contract` 提供可运行模板、参数及断点契约。提交后用 `browser_wait_job` 等待，再用 `browser_job_result` 读可分页的 JSON 结果。
 

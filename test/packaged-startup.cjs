@@ -64,7 +64,10 @@ async function verifyReleaseChecks(executable) {
       result.closeOutcomes?.healthySiblingClosed && result.drafts?.retainedNewlines &&
       result.gestures?.staleCaptureRejected && result.gestures?.htmlDrag && result.focusInput?.frameText && result.actionPopups &&
       result.library?.centralConfiguration && result.library?.missingStorageTolerated &&
-      result.onePassword?.sessionReused && result.onePassword?.privateReadsBlocked && result.onePassword?.profileReopened);
+      result.onePassword?.sessionReused && result.onePassword?.privateReadsBlocked && result.onePassword?.profileReopened &&
+      result.settingsNavigation?.dedicatedSettings && result.settingsNavigation?.explicitModeSave &&
+      result.settingsNavigation?.explicitProfileTargets && result.settingsNavigation?.profileUninstall &&
+      result.settingsNavigation?.globalUninstall);
     console.log(JSON.stringify(result));
   } catch (error) {
     if (error.stderr) console.error(error.stderr);

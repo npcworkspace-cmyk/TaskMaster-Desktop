@@ -1016,7 +1016,7 @@ async function dispatchBrowser(action, args, source, client) {
   if (action === 'waitHandoff') return entry.handoff.wait(args.after, args.timeoutMs);
   if (action === 'requestCollection') {
     const profileName = profiles.get(entry.profileId)?.name || '当前资料';
-    const instruction = `请在「${profileName}」的模式滑块上选择「批量采集」。`;
+    const instruction = `请打开「${profileName}」的工作模式设置，选择「批量采集」并点「保存工作模式」。`;
     if (!entry.collectionEnabled) {
       if (typeof args.reason !== 'string' || !args.reason.trim() || args.reason.length > 400) throw Error('请简要说明采集范围。');
       if (!entry.collectionGate.verification) entry.collectionGate.request('批量采集');
@@ -1245,6 +1245,8 @@ async function handleShellRequest(action, args) {
       return result.canceled ? null : library.import(result.filePaths[0]);
     }
     case 'libraryImport': return library.import(args.file);
+    case 'libraryRemoveExtension': return library.removeExtension(args.id);
+    case 'libraryDetachExtension': return library.detachExtension(args.id, args.profileId);
     case 'libraryApply': {
       if (!['extension', 'bookmarks'].includes(args.kind) || !Array.isArray(args.targets) ||
           args.targets.some(id => !id || !profiles.get(id) || profileChanges.has(id)) ||

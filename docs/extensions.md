@@ -1,14 +1,29 @@
 # 浏览器扩展
 
-从主页打开「扩展和书签」。可以在精选里下载，也可以粘贴公开 GitHub 仓库、Release 标签页或 Release 内的 ZIP / CRX 下载链接。输入仓库链接时会读取最新正式发布。选择明确的安装包后，应用会校验 GitHub 发布的 SHA‑256 和文件长度，再导入扩展库。下一步可选应用到哪些 Profile。
+从主页打开「扩展和书签」，再进入「扩展商店」。可以在精选里下载，也可以粘贴公开 GitHub 仓库、Release 标签页或 Release 内的 ZIP / CRX 下载链接。输入仓库链接时会读取最新正式发布。选择安装包后，应用会校验 GitHub 发布的 SHA‑256 和文件长度，再导入扩展库。
 
 GitHub 导入支持 16 MiB 以内、具有公开校验信息的发布附件。GitHub API 限流时，应用会从官方发布页面读取附件校验值，再核对下载地址和精确文件长度。也可以从发布页下载扩展文件后手动导入。导入成功后，可从扩展行打开设置，按需要同步到其他 Profile。[GitHub Release 附件说明](https://docs.github.com/en/rest/releases/assets)
+
+## 管理关联和卸载
+
+扩展库逐项显示已关联的 Profile。点击「详情」可以勾选或取消关联，点「保存关联」后生效。某个 Profile 的「扩展管理」也可单独移除关联并保存。扩展库中的「删除」会卸载所有关联并移除安装包。网页上已经发生的样式或内容变化，刷新标签后才会清除。
 
 ## 精选和兼容性
 
 目前精选包含 **uBlacklist 10.1.2**。已在本机 Chromium 中验证安装、保存设置，以及通过规则隐藏指定搜索结果。设置可从一个已应用的 Profile 同步到另一个。扩展自己的云账号同步取决于浏览器支持的接口。[uBlacklist 官方发布](https://github.com/iorate/ublacklist/releases/tag/v10.1.2)
 
-扩展出现在库里或能打开设置页，代表对应步骤成功。Chromium 部分 Chrome 扩展接口在 Electron 中不可用，后台处理可能因此失败。脚本猫 1.5.2、Violentmonkey 2.50.0 MV3 和 uBlock Origin Lite 2026.1127.1828 的官方包在本机测试中均未完成后台启动。SingleFile 1.44.1 的官方 source 附件包含 Firefox 配置，在本机应用时未能通过快捷键校验。[Electron 扩展接口](https://www.electronjs.org/docs/latest/api/extensions)
+扩展出现在库里或能打开设置页，代表对应步骤成功。精选上架前还会验证扩展的主要功能。Chromium 部分 Chrome 扩展接口在 Electron 中不可用，后台处理可能因此失败。[Electron 扩展接口](https://www.electronjs.org/docs/latest/api/extensions)
+
+Stylus 的官方 2.4.19 MV3 包在隔离测试中无法启动后台，MV2 包的样式导入也未生效。它的 IndexedDB 含样式、草稿和运行状态，现阶段的 Profile 设置同步使用扩展自己的普通存储区。[Stylus 存储说明](https://github.com/openstyles/stylus/wiki/FAQ#where-are-my-styles-stored)
+
+这轮使用 Windows 安装包的扩展模块，在隔离测试页面复验了四个官方附件。
+
+- **Dark Reader 4.9.136** 的两个 Chrome 包都能让网页套上基础深色样式。设置窗口一直停留在加载状态，MV3 后台报告缺少 `isAllowedFileSchemeAccess`。[官方发布](https://github.com/darkreader/darkreader/releases/tag/v4.9.136)
+- **Violentmonkey 2.50.0** 的 MV3 包能入库，后台在启动时报告缺少 `isAllowedIncognitoAccess`，尚未验证脚本执行。[官方发布](https://github.com/violentmonkey/violentmonkey/releases/tag/v2.50.0)
+- **uBlock Origin 1.77.4** 的 Chromium CRX 能加载，扩展弹窗也能打开。装有扩展的测试资料和对照资料都加载了模拟广告请求，尚未验证拦截效果。[官方发布](https://github.com/gorhill/uBlock/releases/tag/1.77.4)
+- **SingleFile 1.44.1** 的 source 附件能入库，应用至资料时未通过 Chromium 的快捷键校验。[官方发布](https://github.com/gildas-lormeau/SingleFile/releases/tag/v1.44.1)
+
+脚本猫 1.5.2 和 uBlock Origin Lite 2026.1127.1828 的官方包在此前测试中也未完成后台启动。
 
 ## 更新精选
 

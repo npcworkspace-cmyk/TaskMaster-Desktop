@@ -15,15 +15,17 @@ const statusText = {
   stopping: '正在停止', stopped: '已停止', interrupted: '等待恢复', completed: '已完成', queued: '待执行',
   collecting: '采集中', 'collection-requested': '待开启采集', verification: '待验证', closed: '未打开'
 };
-let modeSequence = 0;
 let active, toastTimer, defaultProfileId, profilesKey, editPasswordId, confirmDelete;
 let desktopPlatform;
 let jobList = [], profiles = [], modalOpening = 0, passwordReadVersion = 0, passwordListVersion = 0;
 let agentActivityVersion = 0, agentActivityTimer;
 let profileToDelete, librarySelection;
+let profileSettingsId, modeProfileId, extensionSettings, extensionRemoval;
+let libraryLoadVersion = 0;
 let libraryCatalog = [];
 const extensionWork = new Set();
-const openExtensionSettings = new Set();
+const openExtensionSettings = new Map();
+const settingsStack = [];
 let closingTabs = false;
 let observedAgents = [];
 const agentActionText = {
@@ -109,28 +111,23 @@ function profileMode(id) {
   return profiles.find(item => item.id === id)?.mode || 'realtime';
 }
 
-function modeSwitch(onSwitch, group = node('fieldset', 'mode-switch')) {
-  const name = 'profile-mode-' + (++modeSequence);
+function buildModeChoices(group) {
   group.append(node('legend', 'sr', '资料工作模式'));
   for (const [mode, label] of modeChoices) {
     const option = node('label', 'mode-segment');
     option.dataset.choice = mode;
     const input = node('input', 'mode-option');
     input.type = 'radio';
-    input.name = name;
+    input.name = 'profile-mode';
     input.value = mode;
     input.disabled = true;
     option.append(input, node('span', 'mode-name', label));
     group.append(option);
   }
-  group.addEventListener('change', async event => {
-    const choice = event.target;
-    if (!choice.matches('.mode-option:checked')) return;
-    const switched = await onSwitch(choice.value);
-    const current = group.querySelector(`.mode-option[value="${group.dataset.mode}"]`);
-    if (!switched && current) current.checked = true;
+  group.addEventListener('change', event => {
+    group.dataset.mode = event.target.value;
+    setNotice(byId('profileModeForm'), '有未保存的更改。');
   });
-  return group;
 }
 
 function paintMode(group, id, windowState) {
@@ -154,8 +151,10 @@ async function switchProfileMode(id, mode) {
   } finally { pendingModes.delete(id); }
 }
 
-function switchWindowMode(id, mode) {
-  return switchProfileMode(windows.get(id)?.profileId, mode);
+function paintModeLink(button, id) {
+  const label = modeChoices.find(([mode]) => mode === profileMode(id))[1];
+  button.textContent = label;
+  button.setAttribute('aria-label', `工作模式 · ${label}`);
 }
 
 function parsedUrl(value) {
@@ -214,41 +213,17 @@ function createCard(profileId) {
   const closeTabs = control('关闭全部标签', () => closeOpenTabs(profileId), 'quiet card-close-tabs');
   detail.append(description, closeTabs);
   const jobStatus = node('span', 'badge');
-  const collection = modeSwitch(mode => switchProfileMode(profileId, mode));
+  const collection = control('', () => showModeSettings(profileId), 'quiet mode-link');
   const controls = node('div', 'card-controls');
   const lifecycle = control('打开', () => runProfileAction(item.windowId ? 'profileClose' : 'profileOpen', profileId));
   const restart = control('重启', () => runProfileAction('profileRestart', profileId));
-  const settings = node('div', 'card-settings');
-  settings.hidden = true;
-  settings.id = 'profile-settings-' + profileId;
-  const settingsToggle = control('设置', () => {
-    settings.hidden = !settings.hidden;
-    settingsToggle.setAttribute('aria-expanded', String(!settings.hidden));
-  }, 'card-settings-toggle');
-  settingsToggle.setAttribute('aria-controls', settings.id);
-  settingsToggle.setAttribute('aria-expanded', 'false');
-  const rename = node('form', 'card-name');
-  const name = document.createElement('input');
-  name.maxLength = 80;
-  name.required = true;
-  name.setAttribute('aria-label', 'Profile 名称');
-  const saveName = node('button', 'quiet', '保存');
-  rename.append(name, saveName);
-  rename.addEventListener('submit', event => {
-    event.preventDefault();
-    void mutateProfile('profileRename', { id: profileId, name: name.value }, '已保存名称');
-  });
-  const defaultButton = control('设为默认', () => mutateProfile('profileDefault', { id: profileId }, '已设为默认'));
-  const purge = control('清除缓存', () => mutateProfile('clearProfileCache', { id: profileId }, '已清除该 Profile 的缓存'));
-  const remove = control('删除', () => askProfileDeletion(profileId), 'text-action warning-text');
-  const settingsActions = node('div', 'record-controls');
-  settingsActions.append(defaultButton, purge, remove);
-  settings.append(rename, settingsActions);
+  const settingsToggle = control('设置', () => showProfileSettings(profileId), 'card-settings-toggle');
+  settingsToggle.setAttribute('aria-controls', 'profileSettingsPage');
   controls.append(collection, lifecycle, restart);
   header.append(heading, jobStatus, settingsToggle);
-  card.append(preview, header, detail, controls, settings, edge, robot);
+  card.append(preview, header, detail, controls, edge, robot);
   byId('grid').append(card);
-  const item = { card, preview, placeholder, frame, open, description, jobStatus, closeTabs, collection, lifecycle, settings, settingsToggle, name, defaultButton };
+  const item = { card, preview, placeholder, frame, open, description, jobStatus, closeTabs, collection, lifecycle };
   cards.set(profileId, item);
   return item;
 }
@@ -283,7 +258,7 @@ function paintTabSelection() {
     else item.open.removeAttribute('aria-current');
     item.tab.toggleAttribute('data-active', id === active);
   }
-  if (active) byId('overviewLink').removeAttribute('aria-current');
+  if (active || currentSettings()) byId('overviewLink').removeAttribute('aria-current');
   else byId('overviewLink').setAttribute('aria-current', 'page');
 }
 
@@ -333,9 +308,8 @@ function paintProfileCard(profileId) {
   }
   if (item.verification) item.verification.hidden = !needsVerification;
   item.open.textContent = profile.name;
-  if (document.activeElement !== item.name) item.name.value = profile.name;
-  item.defaultButton.disabled = defaultProfileId === profileId;
-  item.defaultButton.textContent = item.defaultButton.disabled ? '默认 Profile' : '设为默认';
+  if (defaultProfileId === profileId) item.open.title = '默认 Profile';
+  else item.open.removeAttribute('title');
   item.open.setAttribute('aria-label', '打开 ' + profile.name + (needsVerification ? ' · 需要人工验证' : ''));
   item.placeholder.textContent = entry ? '浏览器预览' : '点击打开';
   const page = entry?.url === 'about:blank' ? '等待输入网页地址' : entry?.title;
@@ -345,7 +319,7 @@ function paintProfileCard(profileId) {
   const displayStatus = needsVerification ? 'verification' : collecting ? 'collecting'
     : entry?.collectionRequest && !entry.collectionEnabled && !job ? 'collection-requested' : state;
   badge(item.jobStatus, displayStatus);
-  paintMode(item.collection, profileId);
+  paintModeLink(item.collection, profileId);
   paintCardPreview(item, previews.get(entry?.id));
 }
 
@@ -398,7 +372,7 @@ function paintFocused(entry) {
   error.hidden = !entry.navigation?.error;
   byId('addressGo').textContent = entry.navigation?.loading ? '打开中' : '前往';
   byId('activeProfile').textContent = profileName(entry.profileId) || entry.profileName || 'Profile';
-  paintMode(byId('collectionMode'), entry.profileId, entry.collectionEnabled);
+  paintModeLink(byId('collectionMode'), entry.profileId);
   byId('onePassword').disabled = !/^https?:\/\//.test(entry.url) || Boolean(entry.privateLogin || running);
   byId('manual').hidden = !entry.verification;
   byId('manual').disabled = Boolean(running);
@@ -432,7 +406,7 @@ function paintFocused(entry) {
 }
 
 function positionPage() {
-  if (!active || modalOpening || document.querySelector('dialog:modal')) return;
+  if (!active || currentSettings() || modalOpening || document.querySelector('dialog:modal')) return;
   const { x, y, width, height } = byId('browserPanel').getBoundingClientRect();
   if (width > 0 && height > 0) invoke('layout', { id: active, x, y, width, height });
 }
@@ -440,11 +414,7 @@ function positionPage() {
 function setActive(id, userInitiated = false) {
   const previous = active;
   active = windows.has(id) ? id : undefined;
-  byId('overview').hidden = Boolean(active);
-  byId('focused').hidden = !active;
-  byId('tabList').hidden = !active;
-  byId('tabNew').hidden = !active;
-  paintTabSelection();
+  paintScene();
   if (active) {
     const entry = windows.get(active);
     if (active !== previous) {
@@ -453,13 +423,13 @@ function setActive(id, userInitiated = false) {
     }
     paintFocused(entry);
     requestAnimationFrame(positionPage);
-    if (userInitiated) {
+    if (userInitiated && !currentSettings()) {
       tabs.get(active)?.tab.scrollIntoView({ block: 'nearest', inline: 'nearest' });
       if (entry.url === 'about:blank') byId('address').focus();
     }
   } else {
     window.surfaceUI?.select(null);
-    if (userInitiated && previous) cards.get(windows.get(previous)?.profileId)?.open.focus();
+    if (userInitiated && previous && !currentSettings()) cards.get(windows.get(previous)?.profileId)?.open.focus();
   }
 }
 
@@ -583,7 +553,7 @@ function applyState(state) {
 
 async function restorePage() {
   if (modalOpening || document.querySelector('dialog:modal')) return;
-  await invoke('obscure', { hidden: false });
+  await invoke('obscure', { hidden: Boolean(currentSettings()) });
   requestAnimationFrame(positionPage);
 }
 
@@ -711,8 +681,6 @@ function clearPasswordDetail() {
   passwordReadVersion += 1;
   editPasswordId = undefined;
   byId('passwordForm').reset();
-  byId('passwordForm').hidden = true;
-  byId('passwordReveal').hidden = true;
   byId('revealedValue').value = '';
 }
 
@@ -725,22 +693,160 @@ async function mutateProfile(action, args, message) {
   } catch (error) { showError(error); }
 }
 
-function toggleHomePanel(buttonId, open) {
-  const button = byId(buttonId);
-  const panel = byId(button.getAttribute('aria-controls'));
-  const shown = open ?? panel.hidden;
-  panel.hidden = !shown;
-  button.setAttribute('aria-expanded', String(shown));
-  return shown;
+function currentSettings() {
+  return settingsStack.at(-1)?.page;
 }
 
-async function showProfileSettings(profileId) {
-  if (active) await selectWindow();
-  const card = cards.get(profileId);
-  if (card) {
-    card.settings.hidden = false;
-    card.settingsToggle.setAttribute('aria-expanded', 'true');
-    card.name.focus();
+function paintScene() {
+  const page = currentSettings();
+  byId('settings').hidden = !page;
+  byId('overview').hidden = Boolean(active || page);
+  byId('focused').hidden = !active || Boolean(page);
+  byId('tabList').hidden = !active || Boolean(page);
+  byId('tabNew').hidden = !active || Boolean(page);
+  for (const section of byId('settings').querySelectorAll('[data-settings-page]')) section.hidden = section.id !== page;
+  byId('settingsBackText').textContent = settingsStack.length > 1 ? '返回上一页' : active ? '返回浏览器' : '返回主页';
+  paintTabSelection();
+}
+
+function focusSettingsPage() {
+  const title = byId(currentSettings())?.querySelector('h1');
+  if (!title) return;
+  title.tabIndex = -1;
+  title.focus({ preventScroll: true });
+}
+
+function openSettings(page, opener = document.activeElement) {
+  if (currentSettings() === page) return;
+  clearTimeout(toastTimer);
+  byId('toast').hidden = true;
+  settingsStack.push({ page, opener, scroll: window.scrollY });
+  paintScene();
+  window.scrollTo(0, 0);
+  focusSettingsPage();
+  void restorePage();
+}
+
+function backSettings() {
+  const previous = settingsStack.pop();
+  if (!previous) return;
+  if (['passwordPage', 'passwordEditPage', 'passwordReveal'].includes(previous.page)) clearPasswordDetail();
+  paintScene();
+  window.scrollTo(0, previous.scroll);
+  if (previous.opener?.isConnected && previous.opener.getClientRects().length) {
+    previous.opener.focus({ preventScroll: true });
+  } else if (currentSettings()) focusSettingsPage();
+  else (active ? byId('activeProfile') : byId('overviewLink')).focus({ preventScroll: true });
+  void restorePage();
+}
+
+async function goOverview() {
+  settingsStack.length = 0;
+  clearPasswordDetail();
+  clearTimeout(toastTimer);
+  byId('toast').hidden = true;
+  paintScene();
+  await selectWindow();
+  await restorePage();
+  byId('overviewLink').focus({ preventScroll: true });
+}
+
+function setNotice(scope, message, error = false) {
+  const notice = scope.querySelector('[data-notice]');
+  if (!notice) return;
+  notice.textContent = message;
+  notice.classList.toggle('form-error', error);
+  notice.hidden = !message;
+}
+
+function showProfileSettings(profileId) {
+  if (!profileName(profileId)) return;
+  profileSettingsId = profileId;
+  byId('profileSettingsName').textContent = profileName(profileId);
+  openSettings('profileSettingsPage');
+}
+
+function showModeSettings(profileId) {
+  if (!profileName(profileId)) return;
+  modeProfileId = profileId;
+  byId('profileModeName').textContent = profileName(profileId);
+  paintMode(byId('profileModeChoices'), profileId);
+  setNotice(byId('profileModeForm'), '');
+  openSettings('profileModePage');
+}
+
+function onSave(form, callback) {
+  form.addEventListener('submit', async event => {
+    event.preventDefault();
+    const button = form.querySelector('button[type=submit]');
+    if (button.disabled) return;
+    button.disabled = true;
+    try { await callback(form); }
+    catch (error) { showError(error); }
+    finally { button.disabled = false; }
+  });
+}
+
+function finishSettingsSave(page) {
+  if (currentSettings() === page) backSettings();
+}
+
+function setLinkedProfiles(item) {
+  const names = item.profiles.map(profileName).filter(Boolean);
+  byId('libraryLinkedProfiles').textContent = names.length ? names.join('、') : '尚未关联 Profile';
+}
+
+async function showLibraryPage() {
+  openSettings('libraryPanel');
+  const version = ++libraryLoadVersion;
+  const [state, catalog] = await Promise.all([invoke('library'), invoke('libraryCatalog')]);
+  if (version !== libraryLoadVersion) return;
+  if (catalog) libraryCatalog = catalog.extensions || [];
+  renderLibrary(state);
+}
+
+async function refreshProfileExtensions(profileId) {
+  const state = await invoke('library');
+  if (!state || profileSettingsId !== profileId) return;
+  const extensions = state.extensions.filter(item => item.profiles.includes(profileId));
+  byId('extensionItems').replaceChildren(...(extensions.length ? extensions.map(item => {
+    const row = node('article', 'record library-record');
+    row.append(node('strong', '', item.name));
+    const actions = node('div', 'record-controls');
+    if (item.options || item.popup) actions.append(control('设置', () => showExtensionSettings(item, { profileId })));
+    const detach = control('从此 Profile 移除', () => askExtensionRemoval(item, profileId), 'quiet warning-text');
+    detach.dataset.extensionDetach = item.id;
+    actions.append(detach);
+    row.append(actions);
+    return row;
+  }) : [node('p', 'empty-state', '此 Profile 暂无已关联的扩展。')]));
+}
+
+async function showProfileExtensions(profileId) {
+  if (!profileName(profileId)) return;
+  profileSettingsId = profileId;
+  byId('extensionsContext').textContent = profileName(profileId);
+  byId('extensionItems').replaceChildren();
+  openSettings('profileExtensionsPage');
+  await refreshProfileExtensions(profileId);
+}
+
+function askExtensionRemoval(item, profileId) {
+  extensionRemoval = { item, profileId };
+  byId('removeExtensionTitle').textContent = profileId ? '移除扩展关联' : '删除扩展';
+  byId('removeExtensionDetails').textContent = profileId
+    ? `从「${profileName(profileId)}」移除「${item.name}」。其他 Profile 仍可使用此扩展。`
+    : `从扩展库删除「${item.name}」，并解除它与所有 Profile 的关联。`;
+  const form = byId('removeExtensionForm');
+  form.querySelector('[type=submit]').textContent = profileId ? '保存移除' : '确认删除';
+  setNotice(form, '');
+  openSettings('removeExtensionPage');
+}
+
+function forgetExtensionSettings(id, profileId) {
+  if (!profileId || openExtensionSettings.get(id) === profileId) {
+    openExtensionSettings.delete(id);
+    extensionWork.delete(id);
   }
 }
 
@@ -781,7 +887,7 @@ function askProfileDeletion(id) {
   if (!id) return;
   profileToDelete = id;
   byId('deleteProfileDetails').textContent = '将删除「' + profileName(id) + '」的标签页、登录状态和本地设置。';
-  return openDialog(byId('deleteProfileDialog'));
+  openSettings('deleteProfilePage');
 }
 
 function renderLibrary(state) {
@@ -794,7 +900,8 @@ function renderLibrary(state) {
     const row = node('article', 'record library-record');
     const summary = node('div');
     summary.append(node('strong', '', item.name), node('small', '',
-      (item.kind === 'extension' ? '插件 · ' + item.version : item.count + ' 条书签') + ' · ' + item.profiles.length + ' 个 Profile'));
+      item.kind === 'extension' ? '扩展 · ' + item.version : item.count + ' 条书签'),
+    node('small', '', item.profiles.map(profileName).filter(Boolean).join('、') || '尚未关联 Profile'));
     const compatibility = {
       sidePanel: '侧栏', optionalHostPermissions: '临时站点授权', identity: '扩展账号登录',
     };
@@ -803,25 +910,22 @@ function renderLibrary(state) {
     if (item.hasTemplate) summary.append(node('small', 'helper', '已保存默认配置'));
     const actions = node('div', 'record-controls');
     if (item.kind === 'extension' && (item.options || item.popup) && item.profiles.length) {
-      const configure = control('打开设置', () => configureLibraryExtension(item));
+      const configure = control('设置', () => showExtensionSettings(item));
       configure.dataset.extensionConfigure = item.id;
-      configure.disabled = extensionWork.has(item.id);
-      const debug = control('调试', () => configureLibraryExtension(item, true));
-      debug.dataset.extensionConfigure = item.id;
-      debug.disabled = configure.disabled;
-      actions.append(configure, debug);
-      if (openExtensionSettings.has(item.id)) {
-        const sync = control('保存并同步', () => syncLibraryExtension(item));
-        sync.dataset.extensionSync = item.id;
-        actions.append(sync);
-      }
+      actions.append(configure);
     }
-    actions.append(control('应用到 Profile', () => chooseLibraryTargets(item)));
+    const details = control(item.kind === 'extension' ? '详情' : '管理关联', () => chooseLibraryTargets(item));
+    details.dataset.extensionDetails = item.id;
+    actions.append(details);
+    if (item.kind === 'extension') {
+      const remove = control('删除', () => askExtensionRemoval(item), 'quiet warning-text');
+      remove.dataset.extensionRemove = item.id;
+      actions.append(remove);
+    }
     row.append(summary, actions);
     return row;
   }));
   const installed = new Set(state.extensions.map(item => item.catalogId));
-  byId('extensionCatalog').hidden = libraryCatalog.length === 0;
   byId('catalogItems').replaceChildren(...libraryCatalog.map(item => {
     const row = node('article', 'record library-record');
     const summary = node('div');
@@ -840,56 +944,85 @@ function renderLibrary(state) {
 }
 
 function showLibraryNotice(message, error = false) {
-  const notice = byId('libraryPanel').querySelector('[data-notice]');
-  notice.textContent = message;
-  notice.classList.toggle('form-error', error);
-  notice.hidden = false;
+  setNotice(byId('libraryPanel'), message, error);
 }
 
-async function configureLibraryExtension(item, debug = false) {
-  if (extensionWork.has(item.id)) return;
+function paintExtensionOptions() {
+  if (!extensionSettings) return;
+  const { item, profileId, windowId } = extensionSettings;
+  byId('extensionSettingsName').textContent = [item.name, profileName(profileId)].filter(Boolean).join(' · ');
+  byId('extensionSettingsHint').textContent = profileId
+    ? (windowId ? '在扩展窗口中保存，这份设置只应用于当前 Profile。' : '打开此 Profile 的浏览器标签后，可以编辑扩展设置。')
+    : '先在扩展窗口中保存，再点击本页底部的「保存并同步」。';
+  byId('extensionOptionsOpen').disabled = extensionWork.has(item.id) || Boolean(profileId && !windowId);
+  byId('extensionOptionsDebug').hidden = Boolean(profileId);
+  byId('extensionOptionsDebug').disabled = extensionWork.has(item.id);
+  byId('extensionOptionsSync').hidden = Boolean(profileId);
+  byId('extensionOptionsSync').disabled = !openExtensionSettings.has(item.id);
+  byId('extensionOptionsSync').dataset.extensionSync = item.id;
+}
+
+function showExtensionSettings(item, { profileId } = {}) {
+  const windowId = profileId && [...windows.values()].find(entry => entry.profileId === profileId)?.id;
+  extensionSettings = { item, profileId, windowId };
+  setNotice(byId('extensionSettingsPage'), '');
+  paintExtensionOptions();
+  openSettings('extensionSettingsPage');
+}
+
+async function configureLibraryExtension(debug = false) {
+  const context = extensionSettings;
+  if (!context) return;
+  const { item, profileId, windowId } = context;
+  if (extensionWork.has(item.id) || (profileId && !windowId)) return;
   extensionWork.add(item.id);
-  const buttons = byId('libraryItems').querySelectorAll(`[data-extension-configure="${CSS.escape(item.id)}"]`);
-  for (const button of buttons) button.disabled = true;
+  paintExtensionOptions();
   try {
-    await api.request('libraryConfigure', { extensionId: item.id, debug });
-    openExtensionSettings.add(item.id);
-    renderLibrary(await invoke('library'));
-    showLibraryNotice('在扩展中保存设置后，可以立即同步。关闭设置窗口时也会同步。');
+    if (profileId) await api.request('extensionPopup', { id: windowId, extensionId: item.id });
+    else {
+      const result = await api.request('libraryConfigure', { extensionId: item.id, debug });
+      openExtensionSettings.set(item.id, result.sourceProfileId);
+    }
+    if (context === extensionSettings) setNotice(byId('extensionSettingsPage'), '扩展设置窗口已打开。');
   } catch (error) {
+    if (context === extensionSettings) setNotice(byId('extensionSettingsPage'), errorText(error), true);
+  } finally {
     extensionWork.delete(item.id);
-    for (const button of buttons) button.disabled = false;
-    showLibraryNotice(errorText(error), true);
+    paintExtensionOptions();
   }
 }
 
-function showLibrarySync({ synced, failures, updatedKeys, skippedAreas }) {
+function showLibrarySync({ extensionId, synced, failures, updatedKeys, skippedAreas }) {
   const problems = (failures || []).map(item => (profileName(item.profileId) || '当前资料') + ' · ' + item.error);
   const message = synced?.length ? `设置已同步到 ${synced.length} 个其他 Profile。` : updatedKeys ? '设置已保存。' : '设置没有变化。';
   const skipped = [
     ...(skippedAreas?.some(item => item.reason === 'unavailable') ? ['部分存储区域无法同步。'] : []),
     ...(skippedAreas?.some(item => item.reason === 'private') ? ['目标 Profile 的私密设置已保留。'] : []),
   ].join('');
-  showLibraryNotice(message + skipped + (problems.length ? '同步遇到问题。' + problems.join('。') : ''), Boolean(problems.length));
+  const notice = message + skipped + (problems.length ? '同步遇到问题。' + problems.join('。') : '');
+  showLibraryNotice(notice, Boolean(problems.length));
+  if (extensionSettings?.item.id === extensionId) setNotice(byId('extensionSettingsPage'), notice, Boolean(problems.length));
 }
 
-async function syncLibraryExtension(item) {
-  const button = byId('libraryItems').querySelector(`[data-extension-sync="${CSS.escape(item.id)}"]`);
-  if (!button || button.disabled) return;
+async function syncLibraryExtension() {
+  const id = extensionSettings?.item.id;
+  const button = byId('extensionOptionsSync');
+  if (!id || button.disabled) return;
   button.disabled = true;
   try {
-    const result = await api.request('librarySyncNow', { extensionId: item.id });
+    const result = await api.request('librarySyncNow', { extensionId: id });
     showLibrarySync(result);
     renderLibrary(await invoke('library'));
-  } catch (error) { showLibraryNotice(errorText(error), true); }
-  finally { button.disabled = false; }
+  } catch (error) { setNotice(byId('extensionSettingsPage'), errorText(error), true); }
+  finally { paintExtensionOptions(); }
 }
 
 async function libraryConfigured(result) {
   extensionWork.delete(result.extensionId);
   openExtensionSettings.delete(result.extensionId);
+  paintExtensionOptions();
   showLibrarySync(result);
-  if (!byId('libraryPanel').hidden) renderLibrary(await invoke('library'));
+  renderLibrary(await invoke('library'));
 }
 
 function githubExtensionStatus(message, error = false) {
@@ -948,7 +1081,18 @@ async function installOfficialExtension(event) {
 
 function chooseLibraryTargets(item) {
   librarySelection = item;
+  byId('applyLibraryTitle').textContent = item.kind === 'extension' ? '扩展详情' : '书签关联';
   byId('applyLibraryName').textContent = item.name;
+  byId('libraryTargetsStatus').hidden = true;
+  setLinkedProfiles(item);
+  openSettings('applyLibraryPanel');
+  void openLibraryTargets();
+}
+
+async function openLibraryTargets() {
+  const item = librarySelection;
+  if (!item || currentSettings() !== 'applyLibraryPanel') return;
+  byId('libraryTargetsName').textContent = item.name;
   const choices = profiles.map(profile => {
     const label = node('label', 'check-row');
     const input = document.createElement('input');
@@ -964,9 +1108,8 @@ function chooseLibraryTargets(item) {
   byId('extensionSourceField').hidden = item.kind !== 'extension' || !sources.length;
   byId('extensionSource').replaceChildren(profileOption('', item.hasTemplate ? '新应用的 Profile 使用默认配置' : '保留各 Profile 当前设置'),
     ...sources.map(profile => profileOption(profile.id, profile.name)));
-  byId('applyLibraryForm').querySelector('[data-notice]').hidden = true;
-  byId('applyLibraryPanel').hidden = false;
-  byId('applyProfiles').querySelector('input')?.focus();
+  await openDialog(byId('libraryTargetsDialog'));
+  if (byId('libraryTargetsDialog').open) byId('applyProfiles').querySelector('input')?.focus();
 }
 
 async function importLibrary(action, args) {
@@ -979,7 +1122,7 @@ async function showImportedLibraryItem(imported) {
   renderLibrary(state);
   const entries = imported.kind === 'extension' ? state?.extensions : state?.collections;
   const item = entries?.find(entry => entry.id === imported.id);
-  if (item) chooseLibraryTargets({ ...item, ...imported });
+  if (item && ['libraryPanel', 'extensionCatalog'].includes(currentSettings())) chooseLibraryTargets({ ...item, ...imported });
 }
 
 async function paintBookmarks() {
@@ -990,7 +1133,7 @@ async function paintBookmarks() {
   const items = links.map(link => {
     const row = node('article', 'record library-record');
     const open = control(link.title, async () => {
-      byId('bookmarksDialog').close();
+      backSettings();
       await invoke('act', { id, type: 'navigate', url: link.url });
     }, 'text-action');
     open.title = link.url;
@@ -1013,7 +1156,7 @@ function startPasswordEdit(record = {}) {
   byId('passwordOrigin').value = record.origin || '';
   byId('passwordUsername').value = record.username || '';
   byId('passwordValue').value = record.password || '';
-  byId('passwordForm').hidden = false;
+  openSettings('passwordEditPage');
   byId('passwordOrigin').focus();
 }
 
@@ -1021,11 +1164,11 @@ async function inspectPassword(record, edit) {
   clearPasswordDetail();
   const request = passwordReadVersion;
   const result = await invoke('passwordRead', { profileId: passwordProfileId(), id: record.id });
-  if (!result || request !== passwordReadVersion || !byId('passwordDialog').open) return;
+  if (!result || request !== passwordReadVersion || currentSettings() !== 'passwordPage') return;
   if (edit) startPasswordEdit(result);
   else {
     byId('revealedValue').value = result.password;
-    byId('passwordReveal').hidden = false;
+    openSettings('passwordReveal');
     byId('revealedValue').focus();
   }
 }
@@ -1033,7 +1176,7 @@ async function inspectPassword(record, edit) {
 function askPasswordDeletion(record) {
   confirmDelete = { id: record.id, profileId: passwordProfileId() };
   byId('deletePasswordDetails').textContent = record.origin + ' · ' + (record.username || '未设置账号');
-  void openDialog(byId('deletePasswordDialog'));
+  openSettings('deletePasswordPage');
 }
 
 async function fillPassword(record, windowId) {
@@ -1044,7 +1187,7 @@ async function fillPassword(record, windowId) {
       return;
     }
     clearPasswordDetail();
-    byId('passwordDialog').close();
+    finishSettingsSave('passwordPage');
     announce('已填入当前页面');
   } catch (error) { showError(error); }
 }
@@ -1083,38 +1226,41 @@ async function showPasswords() {
   else if (!byId('passwordProfile').value) byId('passwordProfile').value = defaultProfileId || '';
   clearPasswordDetail();
   byId('passwordList').replaceChildren(node('p', 'helper', '正在读取密码列表…'));
-  await openDialog(byId('passwordDialog'));
-  if (byId('passwordDialog').open) await paintPasswords();
+  openSettings('passwordPage');
+  await paintPasswords();
 }
 
 for (const dialog of document.querySelectorAll('dialog')) {
   dialog.querySelectorAll('[data-close]').forEach(button => button.addEventListener('click', () => dialog.close()));
   dialog.addEventListener('close', restorePage);
 }
-byId('deletePasswordDialog').addEventListener('close', async event => {
-  const dialog = event.currentTarget;
-  const operation = confirmDelete;
-  const confirmed = dialog.returnValue === 'delete';
-  dialog.returnValue = '';
-  confirmDelete = undefined;
-  if (!confirmed || !operation) return;
-  try {
-    await api.request('passwordRemove', operation);
-    clearPasswordDetail();
-    await paintPasswords();
-    announce('已删除密码');
-  } catch (error) { showError(error); }
+byId('settingsBack').addEventListener('click', backSettings);
+byId('settingsClose').addEventListener('click', goOverview);
+for (const button of document.querySelectorAll('[data-settings-back]')) button.addEventListener('click', backSettings);
+document.addEventListener('keydown', event => {
+  if (!currentSettings() || event.defaultPrevented || document.querySelector('dialog:modal')) return;
+  if (event.key !== 'Escape' && !(event.altKey && event.key === 'ArrowLeft')) return;
+  event.preventDefault();
+  backSettings();
 });
-byId('passwordDialog').addEventListener('close', clearPasswordDetail);
+onSave(byId('deletePasswordPage').querySelector('form'), async () => {
+  const operation = confirmDelete;
+  if (!operation) return;
+  await api.request('passwordRemove', operation);
+  await paintPasswords();
+  finishSettingsSave('deletePasswordPage');
+  announce('已删除密码');
+});
 byId('createProfile').addEventListener('click', () => {
-  if (toggleHomePanel('createProfile')) byId('newProfileName').focus();
+  openSettings('newProfilePage');
+  byId('newProfileName').focus();
 });
 byId('tabNew').addEventListener('click', () => createWindow(windows.get(active)?.profileId));
 byId('npcWebsite').addEventListener('click', event => {
   event.preventDefault();
   invoke('openNpcWebsite');
 });
-byId('overviewLink').addEventListener('click', () => selectWindow());
+byId('overviewLink').addEventListener('click', goOverview);
 byId('minimize').addEventListener('click', () => selectWindow());
 byId('back').addEventListener('click', () => invoke('act', { id: active, type: 'back' }));
 byId('reload').addEventListener('click', () => invoke('act', { id: active, type: 'reload' }));
@@ -1128,48 +1274,77 @@ byId('addressForm').addEventListener('submit', event => {
 });
 byId('activeProfile').addEventListener('click', () => showProfileSettings(windows.get(active)?.profileId));
 byId('deleteActiveProfile').addEventListener('click', () => askProfileDeletion(windows.get(active)?.profileId));
-byId('deleteProfileDialog').addEventListener('close', event => {
-  const dialog = event.currentTarget;
-  const confirmed = dialog.returnValue === 'delete';
-  dialog.returnValue = '';
+onSave(byId('deleteProfilePage').querySelector('form'), async () => {
   const id = profileToDelete;
-  profileToDelete = undefined;
-  if (confirmed && id) void mutateProfile('profileDelete', { id }, '已删除 Profile');
+  if (!id || !await mutateProfile('profileDelete', { id }, '已删除 Profile')) return;
+  if (currentSettings() === 'deleteProfilePage') await goOverview();
 });
-byId('newProfileForm').addEventListener('submit', async event => {
-  event.preventDefault();
-  const form = event.currentTarget;
-  const submit = form.querySelector('button[type="submit"]');
-  if (submit.disabled) return;
-  submit.disabled = true;
-  try {
-    const profile = await api.request('profileCreate', {
-      name: byId('newProfileName').value, source: byId('newProfileSource').value || undefined
-    });
-    form.reset();
-    toggleHomePanel('createProfile', false);
-    await createWindow(profile.id);
-  } catch (error) { showError(error); }
-  finally { submit.disabled = false; }
+onSave(byId('newProfileForm'), async form => {
+  const profile = await api.request('profileCreate', {
+    name: byId('newProfileName').value, source: byId('newProfileSource').value || undefined
+  });
+  form.reset();
+  if (currentSettings() !== 'newProfilePage') return;
+  backSettings();
+  await createWindow(profile.id);
+  announce('Profile 已保存');
 });
 byId('passwordLink').addEventListener('click', showPasswords);
 byId('passwordProfile').addEventListener('change', () => { clearPasswordDetail(); void paintPasswords(); });
 byId('passwordAdd').addEventListener('click', () => startPasswordEdit());
-byId('passwordEditCancel').addEventListener('click', clearPasswordDetail);
-byId('passwordHide').addEventListener('click', clearPasswordDetail);
-byId('passwordForm').addEventListener('submit', async event => {
-  event.preventDefault();
-  try {
-    await api.request('passwordSave', {
-      profileId: passwordProfileId(), id: editPasswordId, origin: byId('passwordOrigin').value,
-      username: byId('passwordUsername').value, password: byId('passwordValue').value
-    });
-    clearPasswordDetail();
-    await paintPasswords();
-    announce('已保存密码');
-  } catch (error) { showError(error); }
+byId('passwordEditCancel').addEventListener('click', backSettings);
+byId('passwordHide').addEventListener('click', backSettings);
+onSave(byId('passwordForm'), async () => {
+  await api.request('passwordSave', {
+    profileId: passwordProfileId(), id: editPasswordId, origin: byId('passwordOrigin').value,
+    username: byId('passwordUsername').value, password: byId('passwordValue').value
+  });
+  await paintPasswords();
+  finishSettingsSave('passwordEditPage');
+  announce('已保存密码');
 });
-modeSwitch(mode => switchWindowMode(active, mode), byId('collectionMode'));
+buildModeChoices(byId('profileModeChoices'));
+byId('collectionMode').addEventListener('click', () => showModeSettings(windows.get(active)?.profileId));
+byId('profileModeLink').addEventListener('click', () => showModeSettings(profileSettingsId));
+onSave(byId('profileModeForm'), async form => {
+  const id = modeProfileId;
+  const mode = new FormData(form).get('profile-mode');
+  if (!mode || !await switchProfileMode(id, mode)) return;
+  if (id === modeProfileId && currentSettings() === 'profileModePage') {
+    const label = modeChoices.find(([value]) => value === mode)[1];
+    setNotice(form, `已保存 · ${label}`);
+  }
+});
+byId('profileRenameLink').addEventListener('click', () => {
+  byId('profileRenameName').value = profileName(profileSettingsId);
+  openSettings('profileRenamePage');
+  byId('profileRenameName').focus();
+});
+onSave(byId('profileRenameForm'), async () => {
+  const id = profileSettingsId;
+  const name = byId('profileRenameName').value;
+  if (!await mutateProfile('profileRename', { id, name }, '已保存名称')) return;
+  if (profileSettingsId === id) byId('profileSettingsName').textContent = profileName(id);
+  finishSettingsSave('profileRenamePage');
+});
+byId('profileDefaultLink').addEventListener('click', () => {
+  const choice = byId('defaultProfileChoice');
+  choice.replaceChildren(...profiles.map(profile => profileOption(profile.id, profile.name)));
+  choice.value = profileSettingsId || defaultProfileId;
+  openSettings('profileDefaultPage');
+});
+onSave(byId('profileDefaultForm'), async () => {
+  if (await mutateProfile('profileDefault', { id: byId('defaultProfileChoice').value }, '已保存默认 Profile')) finishSettingsSave('profileDefaultPage');
+});
+byId('profileCacheLink').addEventListener('click', () => {
+  byId('profileCacheName').textContent = profileName(profileSettingsId);
+  openSettings('profileCachePage');
+});
+onSave(byId('profileCacheForm'), async () => {
+  if (await mutateProfile('clearProfileCache', { id: profileSettingsId }, '已清除该 Profile 的缓存')) finishSettingsSave('profileCachePage');
+});
+byId('profileDeleteLink').addEventListener('click', () => askProfileDeletion(profileSettingsId));
+byId('profileExtensionsLink').addEventListener('click', () => showProfileExtensions(profileSettingsId));
 byId('manual').addEventListener('click', () => invoke('manual', { id: active }));
 byId('onePassword').addEventListener('click', () => invoke('onePasswordLogin', { id: active }));
 byId('closeAllTabs').addEventListener('click', () => closeOpenTabs());
@@ -1184,16 +1359,24 @@ byId('copyAgentMcp').addEventListener('click', async () => {
   if (await invoke('copyAgentConnection')) announce('已复制 MCP 配置');
 });
 byId('connectAgentLink').addEventListener('click', async () => {
-  if (!toggleHomePanel('connectAgentLink')) return;
+  openSettings('agentGuidePanel');
   paintObservedAgents();
   const version = agentActivityVersion;
   const current = await invoke('agentConnections');
   if (version === agentActivityVersion && current) updateObservedAgents(current);
 });
+for (const button of document.querySelectorAll('[data-agent-guide]')) {
+  button.addEventListener('click', () => {
+    byId('agentClientTitle').textContent = button.textContent;
+    byId('agentClientSteps').replaceChildren(byId('agentClientGuide' + button.dataset.agentGuide).content.cloneNode(true));
+    openSettings('agentClientPage', button);
+  });
+}
 byId('agentGuide').addEventListener('click', () => invoke('openAgentGuide'));
 byId('download').addEventListener('click', () => invoke('openDownload', { id: active }));
 byId('activityLogLink').addEventListener('click', () => {
-  if (toggleHomePanel('activityLogLink')) void refreshActivityLog();
+  openSettings('activityLogPanel');
+  void refreshActivityLog();
 });
 byId('activityLogRefresh').addEventListener('click', refreshActivityLog);
 byId('activityLogFolder').addEventListener('click', async event => {
@@ -1203,7 +1386,7 @@ byId('activityLogFolder').addEventListener('click', async event => {
   catch (error) { setActivityLogStatus(errorText(error), true); }
   finally { button.disabled = false; }
 });
-byId('cleanupLink').addEventListener('click', () => toggleHomePanel('cleanupLink'));
+byId('cleanupLink').addEventListener('click', () => openSettings('cleanupPanel'));
 byId('cleanupConfirm').addEventListener('click', async event => {
   const button = event.currentTarget;
   button.disabled = true;
@@ -1217,12 +1400,8 @@ byId('cleanupConfirm').addEventListener('click', async event => {
   } catch (error) { showError(error); }
   finally { button.disabled = false; }
 });
-byId('libraryLink').addEventListener('click', async () => {
-  if (!toggleHomePanel('libraryLink')) return;
-  const [state, catalog] = await Promise.all([invoke('library'), invoke('libraryCatalog')]);
-  libraryCatalog = catalog?.extensions || [];
-  renderLibrary(state);
-});
+byId('libraryLink').addEventListener('click', showLibraryPage);
+byId('extensionStoreLink').addEventListener('click', () => openSettings('extensionCatalog'));
 byId('libraryFile').addEventListener('click', () => importLibrary('chooseLibraryFile'));
 byId('libraryFolder').addEventListener('click', () => importLibrary('chooseLibraryFile', { folder: true }));
 byId('githubExtensionForm').addEventListener('submit', inspectGitHubExtension);
@@ -1230,69 +1409,93 @@ byId('officialExtensionForm').addEventListener('submit', installOfficialExtensio
 for (const button of document.querySelectorAll('[data-extension-source]')) {
   button.addEventListener('click', () => invoke('openExtensionSource', { source: button.dataset.extensionSource }));
 }
-byId('overview').addEventListener('dragover', event => {
+const allowLibraryDrop = event => {
   if (!event.dataTransfer?.types.includes('Files')) return;
   event.preventDefault();
   event.dataTransfer.dropEffect = 'copy';
-});
-byId('overview').addEventListener('drop', async event => {
+};
+const dropIntoLibrary = async event => {
   if (!event.dataTransfer?.types.includes('Files')) return;
   event.preventDefault();
   const paths = api.droppedFiles([...event.dataTransfer.files]);
   if (!paths.length) return;
-  toggleHomePanel('libraryLink', true);
+  await showLibraryPage();
   for (const file of paths) await importLibrary('libraryImport', { file });
+};
+for (const target of [byId('overview'), byId('libraryPanel')]) {
+  target.addEventListener('dragover', allowLibraryDrop);
+  target.addEventListener('drop', dropIntoLibrary);
+}
+byId('manageLibraryTargets').addEventListener('click', openLibraryTargets);
+byId('applyLibraryForm').addEventListener('change', event => {
+  if (event.target.name === 'target' || event.target.id === 'extensionSource') {
+    setNotice(byId('applyLibraryForm'), '有未保存的关联更改。');
+  }
 });
-byId('applyLibraryCancel').addEventListener('click', () => { byId('applyLibraryPanel').hidden = true; });
-byId('applyLibraryForm').addEventListener('submit', async event => {
-  event.preventDefault();
-  if (!librarySelection) return;
-  const form = event.currentTarget;
-  const button = form.querySelector('button[type=submit], button:not([type])');
-  button.disabled = true;
+onSave(byId('applyLibraryForm'), async form => {
+  const selection = librarySelection;
+  if (!selection) return;
   try {
-    const result = await api.request('libraryApply', { id: librarySelection.id, kind: librarySelection.kind,
+    const result = await api.request('libraryApply', { id: selection.id, kind: selection.kind,
       targets: new FormData(form).getAll('target'), source: byId('extensionSource').value || undefined });
-    renderLibrary(await invoke('library'));
+    const state = await invoke('library');
+    renderLibrary(state);
+    for (const id of selection.profiles.filter(id => !result.applied.includes(id))) forgetExtensionSettings(selection.id, id);
+    if (librarySelection !== selection) return;
+    const items = selection.kind === 'extension' ? state?.extensions : state?.collections;
+    const saved = items?.find(item => item.id === selection.id);
+    librarySelection = { ...selection, ...saved, profiles: result.applied };
+    setLinkedProfiles(librarySelection);
     if (result.failures.length) {
-      const notice = form.querySelector('[data-notice]');
-      notice.textContent = result.failures.map(item => (profileName(item.profileId) || 'Profile') + ' · ' + item.error).join('；');
-      notice.hidden = false;
+      setNotice(form, result.failures.map(item => (profileName(item.profileId) || 'Profile') + ' · ' + item.error).join('；'), true);
     } else {
-      byId('applyLibraryPanel').hidden = true;
-      announce(`已应用到 ${result.applied.length} 个 Profile`);
+      if (byId('libraryTargetsDialog').open) byId('libraryTargetsDialog').close();
+      const message = `已保存关联 · ${result.applied.length} 个 Profile`;
+      const status = byId('libraryTargetsStatus');
+      status.textContent = message;
+      status.hidden = false;
+      byId('manageLibraryTargets').focus();
     }
-  } catch (error) { showError(error); }
-  finally { button.disabled = false; }
+  } catch (error) { setNotice(form, errorText(error), true); }
 });
-byId('bookmarksLink').addEventListener('click', async () => {
-  await paintBookmarks();
-  await openDialog(byId('bookmarksDialog'));
+byId('extensionOptionsOpen').addEventListener('click', () => configureLibraryExtension());
+byId('extensionOptionsDebug').addEventListener('click', () => configureLibraryExtension(true));
+byId('extensionOptionsSync').addEventListener('click', syncLibraryExtension);
+onSave(byId('removeExtensionForm'), async form => {
+  if (!extensionRemoval) return;
+  const { item, profileId } = extensionRemoval;
+  try {
+    const result = profileId
+      ? await api.request('libraryDetachExtension', { id: item.id, profileId })
+      : await api.request('libraryRemoveExtension', { id: item.id });
+    forgetExtensionSettings(item.id, profileId);
+    renderLibrary(await invoke('library'));
+    if (profileId) await refreshProfileExtensions(profileId);
+    finishSettingsSave('removeExtensionPage');
+    announce(result.cleanupPending ? '扩展已卸载，剩余文件将在稍后清理。'
+      : profileId ? '已保存，此 Profile 与扩展的关联已解除。' : '扩展已删除。');
+  } catch (error) { setNotice(form, errorText(error), true); }
+});
+byId('bookmarksLink').addEventListener('click', () => {
+  openSettings('bookmarksPage');
+  void paintBookmarks();
 });
 byId('bookmarkAdd').addEventListener('click', async () => {
-  if (await invoke('bookmarkAdd', { id: active })) await paintBookmarks();
+  if (await invoke('bookmarkAdd', { id: active })) {
+    await paintBookmarks();
+    announce('书签已保存');
+  }
 });
-byId('extensionsLink').addEventListener('click', async () => {
-  const id = active;
-  const extensions = await invoke('activeExtensions', { id });
-  if (!extensions) return;
-  byId('extensionItems').replaceChildren(...(extensions.length ? extensions.map(item => {
-    const row = node('article', 'record library-record');
-    row.append(node('strong', '', item.name));
-    if (item.popup) row.append(control('打开设置', () => invoke('extensionPopup', { id, extensionId: item.id })));
-    return row;
-  }) : [node('p', 'empty-state', '在主页导入插件并应用到这个 Profile。')]));
-  await openDialog(byId('extensionsDialog'));
-});
-byId('jobsLink').addEventListener('click', async () => {
+byId('extensionsLink').addEventListener('click', () => showProfileExtensions(windows.get(active)?.profileId));
+byId('jobsLink').addEventListener('click', () => openSettings('jobsPage'));
+byId('scriptHistoryLink').addEventListener('click', () => {
   const select = byId('scriptWindow');
   select.replaceChildren(...[...windows.values()].map(entry => profileOption(entry.id,
     `${entry.profileName || profileName(entry.profileId)} · ${entry.title}`)));
   if (active) select.value = active;
-  await openDialog(byId('jobsDialog'));
-  if (byId('scriptHistory').open) void paintScriptHistory();
+  openSettings('scriptHistory');
+  void paintScriptHistory();
 });
-byId('scriptHistory').addEventListener('toggle', event => { if (event.target.open) void paintScriptHistory(); });
 byId('scriptWindow').addEventListener('change', paintScriptHistory);
 
 new ResizeObserver(positionPage).observe(byId('browserPanel'));
@@ -1315,7 +1518,7 @@ api.subscribe(({ topic, data }) => {
   else if (topic === 'agents') updateObservedAgents(data);
   else if (topic === 'libraryCatalogChanged') {
     libraryCatalog = data.extensions || [];
-    if (!byId('libraryPanel').hidden) void invoke('library').then(renderLibrary);
+    if (['libraryPanel', 'extensionCatalog'].includes(currentSettings())) void invoke('library').then(renderLibrary);
   }
   else if (topic === 'libraryConfigured') void libraryConfigured(data);
   else if (topic === 'error') showError(data);
