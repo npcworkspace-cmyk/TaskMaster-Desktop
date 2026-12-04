@@ -857,6 +857,7 @@ async function shellRequest(action, args) {
       return true;
     }
     case 'bookmarkRemove': return library.removeBookmark(entryFor(args.id).profileId, args.bookmarkId);
+    case 'openNpcWebsite': return shell.openExternal('https://www.npctech.site/');
     case 'openAgentGuide':
       return shell.openExternal('https://github.com/npcworkspace-cmyk/TaskMaster-Desktop/blob/main/docs/connect-agent.md');
     case 'profileCreate':

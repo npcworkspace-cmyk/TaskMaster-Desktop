@@ -5,7 +5,7 @@ const { promisify } = require('node:util');
 const { createServer } = require('node:http');
 const { setTimeout: sleep } = require('node:timers/promises');
 const path = require('node:path');
-const { app, BrowserWindow, nativeImage, clipboard } = require('electron');
+const { app, BrowserWindow, nativeImage, clipboard, shell } = require('electron');
 const { checkRealtimeOutcomes } = require('./realtime-smoke.cjs');
 const { checkFirstPass } = require('./first-pass-smoke.cjs');
 
@@ -366,7 +366,9 @@ async function checkForegroundLinks({ shellRequest, createWindow, windows, execu
       await until(() => bingPage.executeJavaScript(`Boolean(document.querySelector('${searchBox}'))`), 'Bing home search box', 9000);
       assert.equal(await click(bing, searchBox), true, 'Bing search box accepts pointer input');
       await bingPage.insertText('Microsoft Learn documentation');
-      for (const type of ['keyDown', 'keyUp']) bingPage.sendInputEvent({ type, keyCode: 'Enter' });
+      if (!await click(bing, 'label[for="sb_form_go"], #sb_form_go, #search_icon')) {
+        for (const type of ['keyDown', 'char', 'keyUp']) bingPage.sendInputEvent({ type, keyCode: 'Enter' });
+      }
       const selector = '.b_algo h2 a[href^="http"], .b_algo h2 a[href*="/ck/a"]';
       try {
         await until(() => bingPage.executeJavaScript(`Boolean(document.querySelector(${JSON.stringify(selector)}))`), 'live Bing results', 12000);
@@ -466,6 +468,18 @@ async function smoke({ host, windows, dispatch, createWindow, shellRequest, demo
     getComputedStyle(document.querySelector('.home-actions .quiet')).backgroundColor,
     getComputedStyle(document.querySelector('.card .activity-robot')).visibility
   ]`), ['rgb(255, 255, 255)', 'rgb(16, 17, 19)', 'rgb(241, 243, 244)', 'hidden']);
+  await until(() => execute('document.querySelector("#npcWebsite img")?.naturalWidth === 660'), 'bundled NPC logo loaded');
+  assert.equal(await execute('document.querySelector("#npcWebsite").href'), 'https://www.npctech.site/');
+  const originalOpenExternal = shell.openExternal;
+  const desktopUrl = host.webContents.getURL();
+  let externalUrl;
+  try {
+    shell.openExternal = async url => { externalUrl = url; };
+    await execute('document.querySelector("#npcWebsite img").click()');
+    await until(() => externalUrl, 'clicking the NPC logo opens an external URL');
+    assert.equal(externalUrl, 'https://www.npctech.site/');
+    assert.equal(host.webContents.getURL(), desktopUrl);
+  } finally { shell.openExternal = originalOpenExternal; }
   await execute('document.querySelector(".open-card").click()');
   await until(() => execute('!document.querySelector("#focused").hidden'), 'expanded browser');
   const browserPanel = await execute('document.querySelector("#browserPanel").getBoundingClientRect().toJSON()');

@@ -30,8 +30,12 @@ h1, h2, p { margin: 0; }
   display: flex; align-items: center; gap: 16px; height: var(--bar-height); padding: 0 22px;
   border-bottom: 1px solid var(--line); background: #f7f8f9;
 }
-.identity { display: flex; flex: none; align-items: center; gap: 9px; font-size: 15px; font-weight: 700; white-space: nowrap; }
-.logo { display: block; width: 28px; height: 28px; border-radius: 8px; background: url("app-icon.png") center / cover; }
+.identity {
+  display: flex; flex: none; align-items: center; gap: 8px; min-height: 34px; border-radius: 6px;
+  color: var(--ink); font-size: 15px; font-weight: 700; text-decoration: none; white-space: nowrap;
+}
+.identity:hover span { text-decoration: underline; text-underline-offset: 3px; }
+.logo { display: block; width: 72px; height: 24px; }
 .window-nav { display: flex; align-items: center; min-width: 0; flex: 1; gap: 6px; align-self: stretch; }
 .top-actions, .overview-actions, .home-actions, .record-controls, .card-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .top-actions { flex: none; }

@@ -823,6 +823,10 @@ byId('createProfile').addEventListener('click', () => {
   if (toggleHomePanel('createProfile')) byId('newProfileName').focus();
 });
 byId('tabNew').addEventListener('click', () => createWindow(windows.get(active)?.profileId));
+byId('npcWebsite').addEventListener('click', event => {
+  event.preventDefault();
+  invoke('openNpcWebsite');
+});
 byId('overviewLink').addEventListener('click', () => selectWindow());
 byId('minimize').addEventListener('click', () => selectWindow());
 byId('back').addEventListener('click', () => invoke('act', { id: active, type: 'back' }));
