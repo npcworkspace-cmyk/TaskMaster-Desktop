@@ -5,6 +5,7 @@ const start = [
   'Use browser_profiles to choose a Profile. For a temporary task, choose a unique taskId and pass it to every browser_open for that task. Reuse the tab IDs returned for this task.',
   'A persistent Profile can belong to one MCP connection at a time. If profile_busy names another Agent, keep the requested login isolated and report the idle alternatives. Switch only when the user has authorized the alternative Profile.',
   'For a task without an existing login, browser_open with ephemeral:true and taskId uses one in-memory Profile shared by that task’s ephemeral tabs. Omit profile and newProfile. Finish releases the temporary Profile after the tabs close.',
+  'TaskMaster Desktop has a durable local task ledger. Call browser_jobs with recoverableOnly:true when the user asks what can be continued, or without the filter when reviewing tasks they might cancel. Start with a small limit.',
   'Before giving your final answer, call browser_finish_task with this task’s taskId. Use an empty argument object only for tabs you opened without a taskId.',
 ];
 const realtime = [
@@ -29,7 +30,7 @@ const onPageFeed = '2. JSON the current site already requests: browser_feed star
 const crawl = [
   '3. Multiple public pages: browser_crawl. Start with http. Use browser render when JavaScript is needed.',
   '   Both crawl renderers use a separate session without the selected Profile’s login.',
-  '   Give the crawl a recognizable purpose. When the user asks to continue a previous task, find its checkpoint in browser_jobs and call browser_resume_job with jobId. Previously approved work keeps its original Profile and does not ask the user to toggle the mode again.',
+  '   Give the crawl a recognizable purpose.',
   '   Default strategy auto starts fast and permits a single compatibility retry for a Chromium readiness failure associated with filtered media. Use fast only when requested or cautious for ordinary resource loading and lower concurrency.',
   '   An interactive verification in the Chromium crawler is shown to the user in its original window. Wait for the user; no collection input is sent there.',
   '   Follow the job with browser_wait_job and read its results with browser_crawl_rows.',
@@ -43,7 +44,8 @@ const scripted = [
 const collection = [
   'Before a background job, request 批量采集 on the chosen Profile with browser_request_collection.',
   'Pass the returned after cursor to browser_wait_collection and continue when ready.',
-  'When a job has a checkpoint, browser_resume_job continues the original job in the same window.',
+  'When the user asks to continue or cancel, use the ledger. If multiple tasks could match, present purpose, Profile name and progress and ask which task to continue or cancel. A single clear match can be resumed by jobId in the original Profile after restart, without a mode switch.',
+  'browser_stop_job pauses at its checkpoint. Use browser_cancel_job only when the user confirms that specific task. Cancellation keeps saved results and prevents further resume.',
 ];
 const finish = [
   'For human verification, pause input with browser_request_verification and wait with browser_wait_handoff. The app can hand back automatically once the original tab has recovered. On expired:true stop polling and wait for the user to confirm completion in chat, then call browser_resume_verification with userConfirmed:true. A resumedJobId means the job already resumed.',

@@ -135,7 +135,7 @@ function tool(name, action, description, properties, required = [], readOnly = f
   return { action, tool: { name, description, inputSchema: {
     type: 'object', properties, required, additionalProperties: false,
   }, ...(readOnly && { annotations: { readOnlyHint: true } }),
-  ...(['close', 'finishTask'].includes(action) && { annotations: { readOnlyHint: false, destructiveHint: true } }) } };
+  ...(['close', 'finishTask', 'cancelJob'].includes(action) && { annotations: { readOnlyHint: false, destructiveHint: true } }) } };
 }
 
 const tools = [
@@ -264,7 +264,9 @@ const tools = [
     includeLinks: { type: 'boolean', description: 'Defaults to true. Set false to omit each row’s links.' },
     maxTextChars: { ...integer(0, 65536), description: 'Maximum text length per row. 0 returns empty text when the row has text. Truncated text is marked with truncated:true.' },
   }, ['id', 'jobId'], true),
-  tool('browser_jobs', 'jobs', 'List jobs or look up one job. Includes status, timestamps, progress, hasCheckpoint, error and resultFile when ready. Use browser_wait_job to wait and browser_job_result for MJS JSON output.', { id, jobId: string }, [], true),
+  tool('browser_jobs', 'jobs', 'Read the local task ledger across app restarts. Lists purpose, Profile, status, progress, canResume and canCancel. Set recoverableOnly:true for tasks with a saved checkpoint, or jobId for one task. If the user’s request matches several tasks, show their name, Profile and progress so the user can choose.', {
+    id, jobId: string, recoverableOnly: boolean, limit: integer(1, 100),
+  }, [], true),
   tool('browser_wait_job', 'waitJob', 'Wait up to 30 seconds for this job to settle. Inspect job.verification on a Chromium crawl. If its state is expired, stop polling and wait for the user to confirm in chat, then call browser_resume_verification with the owning window and jobId. Otherwise repeat when ready is false.', {
     jobId: string, timeoutMs: integer(50, 30000),
   }, ['jobId'], true),
@@ -281,14 +283,17 @@ const tools = [
   tool('browser_rerun_script', 'rerunScript', 'Start one historical script version as a fresh job in the same Profile in collection mode.', {
     id, jobId: string,
   }, ['id', 'jobId']),
-  tool('browser_stop_job', 'stopJob', 'Stop a background browser job.', { jobId: string }, ['jobId']),
+  tool('browser_stop_job', 'stopJob', 'Pause a background job while keeping its checkpoint available for later resume.', { jobId: string }, ['jobId']),
+  tool('browser_cancel_job', 'cancelJob', 'Cancel the named task after the user confirms that exact task. Keeps existing results and marks the task as cancelled in the ledger so it cannot be resumed.', {
+    jobId: string, userConfirmed: { type: 'boolean', const: true },
+  }, ['jobId', 'userConfirmed']),
 ];
 
 const toolsets = {
   interactive: new Set(['list', 'profiles', 'open', 'close', 'finishTask', 'service', 'requestCollection', 'waitCollection',
-    'observe', 'find', 'wait', 'capture', 'setViewport', 'diagnostic', 'extract', 'feed', 'pageErrors', 'act', 'batch', 'status', 'requestVerification', 'waitHandoff', 'resumeVerification']),
+    'observe', 'find', 'wait', 'capture', 'setViewport', 'diagnostic', 'extract', 'feed', 'pageErrors', 'act', 'batch', 'status', 'jobs', 'requestVerification', 'waitHandoff', 'resumeVerification']),
   crawl: new Set(['list', 'profiles', 'open', 'close', 'finishTask', 'service', 'requestCollection', 'waitCollection',
-    'feed', 'status', 'crawl', 'crawlRows', 'jobs', 'waitJob', 'diagnostic', 'resumeJob', 'stopJob', 'requestVerification', 'waitHandoff', 'resumeVerification']),
+    'feed', 'status', 'crawl', 'crawlRows', 'jobs', 'waitJob', 'diagnostic', 'resumeJob', 'stopJob', 'cancelJob', 'requestVerification', 'waitHandoff', 'resumeVerification']),
   full: null,
 };
 
@@ -585,12 +590,13 @@ const usage = `TaskMaster Desktop browser commands
   wait-handoff <id> [--after <revision>] [--timeout <milliseconds>]
   crawl <id> '<project-json>'
   crawl-rows <id> <job-id> [--after <rows>] [--limit <rows>] [--no-links] [--max-text-chars <characters>]
-  jobs [id]
+  jobs [id] [--recoverable] [--limit <jobs>]
   submit-job <id> <filename> --project '<json-object>'
-  resume-job <id> <job-id>
+  resume-job [<id>] <job-id>
   script-versions <id>
   rerun-script <id> <job-id>
   stop-job <job-id>
+  cancel-job <job-id> --confirm
   mcp [--toolset interactive|crawl|full]
 
 Supply --op <id> for replay safety on a direct action.
@@ -630,7 +636,7 @@ function getCommand(command, positionals, values) {
   const withWindow = {
     observe: 1, find: 2, wait: 2, extract: 2, feed: 2, errors: 2, crawl: 2, 'crawl-rows': 2,
     click: 2, 'click-match': 2, 'set-checked': 1, fill: 3, press: 2, hover: 2, dblclick: 2, 'right-click': 2, 'select-option': 3, navigate: 2, back: 1,
-    reload: 1, scroll: 1, batch: 2, status: 1, 'submit-job': 2, 'resume-job': 2, 'stop-job': 1,
+    reload: 1, scroll: 1, batch: 2, status: 1, 'submit-job': 2, 'resume-job': 2, 'stop-job': 1, 'cancel-job': 1,
     'request-verification': 2, 'wait-handoff': 1, 'wait-collection': 1, 'script-versions': 1, 'rerun-script': 2,
   };
   if (command === 'list' && !positionals.length) return ['list', {}];
@@ -651,7 +657,9 @@ function getCommand(command, positionals, values) {
     }
     return ['requestCollection', { id: window, reason: arg }];
   }
-  if (command === 'jobs' && positionals.length < 2) return ['jobs', window ? { id: window } : {}];
+  if (command === 'jobs' && positionals.length < 2) return ['jobs', { ...(window && { id: window }),
+    ...(values.recoverable && { recoverableOnly: true }), limit: optionInteger(values.limit, '--limit', 1, 100) }];
+  if (command === 'resume-job' && positionals.length === 1) return ['resumeJob', { jobId: window }];
   if (command === 'upload' || command === 'upload-chooser') {
     const files = positionals.slice(2);
     if (!window?.trim() || !arg?.trim() || !values.revision?.trim() || values['wait-for'] !== undefined || !validUploadPaths(files)) {
@@ -760,6 +768,10 @@ function getCommand(command, positionals, values) {
   }
   if (command === 'resume-job') return ['resumeJob', { ...args, jobId: arg }];
   if (command === 'stop-job') return ['stopJob', { jobId: window }];
+  if (command === 'cancel-job') {
+    if (!values.confirm) throw Error('cancel-job requires --confirm for the selected task');
+    return ['cancelJob', { jobId: window, userConfirmed: true }];
+  }
 
   if (command === 'set-checked') {
     if (!values.name?.trim() || !['true', 'false'].includes(values.checked)) {
@@ -814,7 +826,7 @@ async function runCli(argv = process.argv.slice(2)) {
       frame: { type: 'string' }, focused: { type: 'boolean' }, geometry: { type: 'boolean' }, receipt: { type: 'boolean' },
       exact: { type: 'boolean' }, context: { type: 'string' }, name: { type: 'string' }, checked: { type: 'string' },
       task: { type: 'boolean' }, ref: { type: 'string' }, label: { type: 'boolean' },
-      job: { type: 'string' },
+      job: { type: 'string' }, recoverable: { type: 'boolean' }, confirm: { type: 'boolean' },
       profile: { type: 'string' }, 'new-profile': { type: 'string' },
     } });
     const [command, ...args] = positionals;
@@ -823,6 +835,8 @@ async function runCli(argv = process.argv.slice(2)) {
       return 0;
     }
     if (values.output && command !== 'capture') throw Error('--output is only available for capture');
+    if (values.recoverable !== undefined && command !== 'jobs') throw Error('--recoverable is only available for jobs');
+    if (values.confirm !== undefined && command !== 'cancel-job') throw Error('--confirm is only available for cancel-job');
     if (values.capture !== undefined && !Object.hasOwn(coordinateCommands, command)) throw Error('--capture is only for coordinate actions');
     if (values.focus !== undefined && command !== 'observe') throw Error('--focus is only for observe');
     if ((values['delta-x'] !== undefined || values['delta-y'] !== undefined) && command !== 'wheel-at') {

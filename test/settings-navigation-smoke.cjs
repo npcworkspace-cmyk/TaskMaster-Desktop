@@ -5,7 +5,7 @@ const { randomUUID } = require('node:crypto');
 const { access, mkdir, writeFile } = require('node:fs/promises');
 const path = require('node:path');
 const { setTimeout: sleep } = require('node:timers/promises');
-const { app } = require('electron');
+const { app, BrowserWindow } = require('electron');
 
 async function eventually(check, description) {
   const deadline = Date.now() + 7500;
@@ -201,7 +201,15 @@ async function checkSettingsNavigation({ host, windows, createWindow, shellReque
     await mkdir(fixture);
     await writeFile(path.join(fixture, 'manifest.json'), JSON.stringify({
       manifest_version: 3, name: fixtureName, version: '1.0.0',
+      action: { default_popup: 'popup.html' }, background: { service_worker: 'worker.js' },
     }), 'utf8');
+    await writeFile(path.join(fixture, 'popup.html'), '<!doctype html><title>Extension popup test</title><script defer src="popup.js"></script><p id="proof"></p>');
+    await writeFile(path.join(fixture, 'popup.js'), `chrome.runtime.sendMessage('proof').then(reply => {
+      document.getElementById('proof').textContent = reply;
+    });`);
+    await writeFile(path.join(fixture, 'worker.js'), `chrome.runtime.onMessage.addListener((message, sender, reply) => {
+      if (message === 'proof') reply('Verified extension worker');
+    });`);
     imported = await shellRequest('libraryImport', { file: fixture });
     const itemSelector = `[data-extension-details="${imported.id}"]`;
     await click('#overviewLink');
@@ -256,6 +264,46 @@ async function checkSettingsNavigation({ host, windows, createWindow, shellReque
     await click('#settingsClose');
     await expectOverview();
 
+    const extensionPickerOpen = () => execute('document.getElementById("extensionPicker").matches(":popover-open")');
+    await click(`#grid [data-profile-id="${source.id}"] .open-card`);
+    await expectBrowser(first);
+    await click('#extensionsLink');
+    await eventually(extensionPickerOpen, 'the extension picker opens from the toolbar');
+    await eventually(() => execute(`document.getElementById('extensionPickerStatus').textContent.includes('暂无启用的扩展') &&
+      document.getElementById('extensionToolbarDot').hidden`), 'the detached Profile shows no extension and no status light');
+    await openPage('#extensionPickerManage', 'profileExtensionsPage');
+    await click('#settingsBack');
+    await expectBrowser(first);
+    await click('#overviewLink');
+    await expectOverview();
+
+    await click(`#grid [data-profile-id="${target.id}"] .open-card`);
+    await expectBrowser(second);
+    const targetSession = windows.get(second.id).view.webContents.session;
+    const targetOrigin = `chrome-extension://${loaded(second).id}`;
+    await targetSession.serviceWorkers.startWorkerForScope(targetOrigin + '/');
+    await eventually(() => execute(`!document.getElementById('extensionToolbarDot').hidden &&
+      document.getElementById('extensionToolbarDot').dataset.state === 'running'`), 'green light for the running extension worker');
+    await click('#extensionsLink');
+    await eventually(extensionPickerOpen, 'picker opens for the attached Profile');
+    await eventually(() => execute(`document.getElementById('extensionPickerList').textContent.includes(${JSON.stringify(fixtureName)}) &&
+      document.getElementById('extensionPickerList').textContent.includes('后台运行中')`), 'picker shows the actual running state');
+    assert.equal(windows.get(second.id).engine.presented, false, 'native browser surface does not obscure the extension picker');
+    if (process.env.TASKMASTER_SMOKE_EXTENSION_PICKER_SCREENSHOT) {
+      await writeFile(process.env.TASKMASTER_SMOKE_EXTENSION_PICKER_SCREENSHOT, (await host.webContents.capturePage()).toPNG());
+    }
+    await click(`#extensionPickerList [data-extension-id="${imported.id}"]`);
+    const popup = await eventually(() => BrowserWindow.getAllWindows().find(window =>
+      window.webContents.getURL() === targetOrigin + '/popup.html'), 'the extension opens its declared popup');
+    try {
+      assert.equal(popup.webContents.session, targetSession, 'the popup uses the selected Profile session');
+      await eventually(() => popup.webContents.executeJavaScript(`document.getElementById('proof')?.textContent === 'Verified extension worker'`),
+        'the extension popup executes its own script and talks to its own background worker');
+    } finally { popup.destroy(); }
+    await expectBrowser(second);
+    await click('#overviewLink');
+    await expectOverview();
+
     await openPage('#libraryLink', 'libraryPanel');
     await openPage(`[data-extension-remove="${imported.id}"]`, 'removeExtensionPage');
     assert.ok(await libraryItem(imported.id), 'global removal requires confirmation');
@@ -272,7 +320,7 @@ async function checkSettingsNavigation({ host, windows, createWindow, shellReque
     return { dedicatedSettings: true, focusedBrowserRestored: true, explicitModeSave: true,
       explicitProfileRename: true, passwordBackDiscards: true, explicitPasswordSave,
       explicitProfileTargets: true, profileUninstall: true, globalUninstall: true, agentOnlyCollectionControls: true,
-      collectionVerificationNotices: true, ...(supportsDefaultBrowser && { defaultBrowserAction: true }) };
+      collectionVerificationNotices: true, profileExtensionToolbar: true, ...(supportsDefaultBrowser && { defaultBrowserAction: true }) };
   } finally {
     if (imported && await libraryItem(imported.id)) {
       await shellRequest('libraryRemoveExtension', { id: imported.id }).catch(() => {});

@@ -176,6 +176,8 @@ Agent 可以用 `browser_request_collection` 留下应用内提醒，回执提�
 
 软件重启后，在 Agent 对话中说「继续某个采集任务」即可。Agent 用 `browser_jobs` 找到匹配的任务，再用 `browser_resume_job` 传入 `jobId`，在原 Profile 恢复已批准任务的断点。
 
+断点账本保存在本机后台。Agent 找到多个可能匹配的任务时，会列出任务名、Profile 和已完成进度，让你选继续或取消哪一个。暂停保留续跑能力。确认取消后，已经采到的结果仍可读取。
+
 Agent 选择 `render:"http"` 并指定 URL，就能直接处理公开 HTML、JSON 和文本。对必须执行 JavaScript 的网页可选 `render:"browser"`，设 `readySelector` 来等待数据就绪。两种采集都使用独立会话。登录页面可在已有 Profile 的标签页直接用 `extract` 和 `feed`。完整结果保存在 NDJSON，`crawl-rows` 用行游标分页。
 
 采集默认使用快速策略。Chromium 快速档跳过顶层网页的音视频请求，保留脚本、样式、图片和内嵌页面。明确的数据就绪信号遗漏且本次确实过滤过媒体时，软件会用完整资源重试一次。指定「只能快速采集」会固定快速策略，「谨慎采集」会保留网页资源并降低并发。可见的人工验证会在原 Chromium 采集窗口打开，由用户操作。

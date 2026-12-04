@@ -10,6 +10,7 @@ const { cleanUrl, withinScope, SECRET } = require('./crawl-url.cjs');
 const { removeManagedFile } = require('./managed-cleanup.cjs');
 
 const ACTIVE = new Set(['running', 'stopping']);
+const RESUMABLE = new Set(['interrupted', 'stopped', 'failed']);
 const RETRYABLE = new Set([408, 425, 429, 500, 502, 503, 504]);
 const REDIRECT = new Set([301, 302, 303, 307, 308]);
 const OMIT_ELEMENTS = new Set(['script', 'style', 'template', 'noscript', 'svg', 'iframe']);
@@ -332,6 +333,7 @@ class CrawlManager {
     this.resultOffsets = new Map();
     this.runs = new Map();
     this.pending = new Map();
+    this.cancellations = new Map();
     this.origins = new Map();
     this.usageFile = path.join(this.root, 'requests.log');
     this.usage = new Map();
@@ -421,7 +423,7 @@ class CrawlManager {
   async resume({ id, jobId } = {}, { priorApproval } = {}) {
     this.assertGate(id, priorApproval);
     const record = this.records.get(jobId);
-    if (!record || record.windowId !== id || !['interrupted', 'stopped', 'failed'].includes(record.status)) {
+    if (!record || record.windowId !== id || this.cancellations.has(jobId) || !RESUMABLE.has(record.status)) {
       throw new Error('找不到此窗口可继续的采集任务。');
     }
     const waiting = Promise.withResolvers();
@@ -442,7 +444,7 @@ class CrawlManager {
     }
     if (record.profileId && record.profileId !== window.profileId) throw new Error('当前窗口的 Profile 已切换，请返回原 Profile。');
     if (priorApproval === true && (this.records.get(record.id) !== record || record.hasCheckpoint !== true ||
-        !['interrupted', 'stopped', 'failed'].includes(record.status))) {
+        !RESUMABLE.has(record.status))) {
       throw new Error('此采集任务没有已保存的断点。');
     }
     if (record.project.render === 'browser' && typeof this.browserPage !== 'function') {
@@ -478,9 +480,37 @@ class CrawlManager {
     return structuredClone(run.record);
   }
 
+  cancel(jobId) {
+    if (this.cancellations.has(jobId)) return this.cancellations.get(jobId);
+    const cancellation = Promise.resolve().then(async () => {
+      const record = this.records.get(jobId);
+      if (!record) throw new Error('找不到此采集任务。');
+      if (record.status === 'cancelled') return structuredClone(record);
+      const pending = this.pending.get(record.windowId);
+      if (pending) await pending;
+      const run = this.runs.get(jobId);
+      if (run) {
+        run.controller.abort(new Halt('cancelled'));
+        await run.result;
+      }
+      if (record.status === 'cancelled') return structuredClone(record);
+      if (!RESUMABLE.has(record.status)) throw new Error('此采集任务已结束，无法取消。');
+      const cancelled = { ...record, status: 'cancelled', error: null, updatedAt: new Date().toISOString() };
+      delete cancelled.verification;
+      await replaceJson(this.recordFile(jobId), cancelled);
+      delete record.verification;
+      Object.assign(record, cancelled);
+      this.emit(record);
+      return structuredClone(record);
+    }).finally(() => this.cancellations.delete(jobId));
+    this.cancellations.set(jobId, cancellation);
+    return cancellation;
+  }
+
   async close() {
     this.closing = true;
     await Promise.all(this.pending.values());
+    await Promise.allSettled(this.cancellations.values());
     const runs = [...this.runs.values()];
     for (const run of runs) run.controller.abort(new Halt('interrupted'));
     await Promise.allSettled(runs.map((run) => run.result));
@@ -492,7 +522,7 @@ class CrawlManager {
   async cleanup(includeResults) {
     const result = { temporary: 0, outputs: 0 };
     for (const record of this.records.values()) {
-      if (ACTIVE.has(record.status) || this.pending.has(record.windowId)) continue;
+      if (ACTIVE.has(record.status) || this.pending.has(record.windowId) || this.cancellations.has(record.id)) continue;
       const directory = path.join(this.managedRoot, record.id);
       if (await removeManagedFile(directory, 'crawl.json.tmp')) result.temporary++;
       if (includeResults && record.status === 'completed' && record.resultFile &&
@@ -852,6 +882,10 @@ class CrawlManager {
         await handle?.close();
         update(false);
         record.updatedAt = new Date().toISOString();
+        if (terminal.status !== 'completed' && this.cancellations.has(record.id)) {
+          terminal = { status: 'cancelled', error: null };
+          delete record.verification;
+        }
         await replaceJson(this.recordFile(record.id), { ...record, ...terminal });
       } catch (error) {
         terminal = { status: 'failed', error: String(error.message).slice(0, 500) };

@@ -321,6 +321,7 @@ async function openBrowserLibrary({ filename, root, profileSession, isProfileOpe
   const configurations = new Map();
   const popupWindows = new Map();
   const loadedProfiles = new Map();
+  const loadFailures = new Set();
   let pending = Promise.resolve();
   const serialize = change => {
     const result = pending.then(change);
@@ -329,14 +330,23 @@ async function openBrowserLibrary({ filename, root, profileSession, isProfileOpe
   };
   const loaded = (item, profileId) => profileSession(profileId).extensions.getAllExtensions()
     .find(extension => extension.path === extensionPath(item));
+  const loadKey = (item, profileId) => `${profileId}:${item.id}`;
   async function load(item, profileId) {
-    let extension = loaded(item, profileId);
-    const activePackage = item.extensionId && store.get().extensions.find(other =>
-      other.extensionId === item.extensionId && other.profiles.includes(profileId));
-    if (!extension && activePackage && activePackage.id !== item.id) {
-      throw Error('此 Profile 已应用同一个扩展的其他安装包，请先取消应用。');
+    const key = loadKey(item, profileId);
+    let extension;
+    try {
+      extension = loaded(item, profileId);
+      const activePackage = item.extensionId && store.get().extensions.find(other =>
+        other.extensionId === item.extensionId && other.profiles.includes(profileId));
+      if (!extension && activePackage && activePackage.id !== item.id) {
+        throw Error('此 Profile 已应用同一个扩展的其他安装包，请先取消应用。');
+      }
+      extension ||= await profileSession(profileId).extensions.loadExtension(extensionPath(item));
+    } catch (error) {
+      loadFailures.add(key);
+      throw error;
     }
-    extension ||= await profileSession(profileId).extensions.loadExtension(extensionPath(item));
+    loadFailures.delete(key);
     const knownProfiles = loadedProfiles.get(item.id) || new Set();
     knownProfiles.add(profileId);
     loadedProfiles.set(item.id, knownProfiles);
@@ -345,6 +355,7 @@ async function openBrowserLibrary({ filename, root, profileSession, isProfileOpe
   function unload(item, profileId) {
     const extension = loaded(item, profileId);
     if (extension) profileSession(profileId).extensions.removeExtension(extension.id);
+    loadFailures.delete(loadKey(item, profileId));
     const knownProfiles = loadedProfiles.get(item.id);
     knownProfiles?.delete(profileId);
     if (knownProfiles?.size === 0) loadedProfiles.delete(item.id);
@@ -575,6 +586,7 @@ async function openBrowserLibrary({ filename, root, profileSession, isProfileOpe
         configurations.delete(id);
         popupWindows.delete(id);
         loadedProfiles.delete(id);
+        for (const profileId of affectedProfiles) loadFailures.delete(loadKey(item, profileId));
         return { id, removed: true, ...(!await purgeRemoval(staged) && { cleanupPending: true }) };
       });
     },
@@ -665,6 +677,29 @@ async function openBrowserLibrary({ filename, root, profileSession, isProfileOpe
     },
     active(profileId) {
       return activeItems(profileId).map(publicExtension);
+    },
+    extensionStatus(profileId) {
+      const items = activeItems(profileId);
+      if (!items.length) return [];
+      const session = profileSession(profileId);
+      const extensions = new Map(session.extensions.getAllExtensions().map(extension => [extension.path, extension]));
+      let runningScopes;
+      try {
+        runningScopes = new Set(Object.values(session.serviceWorkers.getAllRunning()).map(worker => worker.scope));
+      } catch { /* Electron can report loaded packages without background worker telemetry. */ }
+      return items.map(item => {
+        const extension = extensions.get(extensionPath(item));
+        const manifest = extension?.manifest;
+        let worker = 'none';
+        if (manifest?.background?.service_worker) {
+          if (!runningScopes) worker = 'unavailable';
+          else worker = runningScopes.has(`chrome-extension://${extension.id}/`) ? 'running' : 'idle';
+        }
+        return { id: item.id, name: item.name, version: item.version, loaded: Boolean(extension), worker,
+          ...(loadFailures.has(loadKey(item, profileId)) && !extension && { loadError: true }),
+          hasPopup: Boolean(manifest?.action?.default_popup || manifest?.browser_action?.default_popup),
+          hasOptions: Boolean(manifest?.options_ui?.page || manifest?.options_page) };
+      });
     },
     activate(profileId) {
       if (activeItems(profileId).some(item => !loaded(item, profileId))) {

@@ -1107,6 +1107,17 @@ function jobDiagnostic(job) {
   const diagnostic = job.status === 'failed' && failureDiagnostics.job(job.id);
   return diagnostic ? { ...job, diagnostic } : job;
 }
+function jobProfileId(job) {
+  return job.profileId || windows.get(job.windowId)?.profileId || closedTabs.get(job.windowId)?.profileId;
+}
+function ledgerJob(job) {
+  const profileId = jobProfileId(job);
+  const profileName = profileId && profiles.get(profileId)?.name;
+  const recoverable = ['stopped', 'interrupted', 'failed'].includes(job.status);
+  return { ...job, ...(profileId && { profileId }), ...(profileName && { profileName }),
+    canResume: Boolean(profileName && recoverable && job.hasCheckpoint),
+    canCancel: Boolean(profileName && (recoverable || ['queued', 'running', 'stopping'].includes(job.status))) };
+}
 function waitJob({ jobId, timeoutMs = 25000 }) {
   const job = allJobs().find(item => item.id === jobId);
   if (!job) throw Error('找不到此后台任务。');
@@ -1249,6 +1260,12 @@ async function dispatchBrowser(action, args, source, client) {
     if (!accessible(entry)) throw Error('找不到浏览器窗口。');
   };
   const scopeFor = taskId => ({ sessionId, name: client?.name || 'Agent', taskId });
+  const checkJob = jobId => {
+    const job = allJobs().find(item => item.id === jobId);
+    const profileId = job && jobProfileId(job);
+    if (external && profileId) checkAgentProfile(profileId, sessionId);
+    return job;
+  };
   if (action === 'list') {
     const { profile, offset = 0, limit } = args;
     if (!Number.isSafeInteger(offset) || offset < 0 || (limit !== undefined && (!Number.isSafeInteger(limit) || limit < 1 || limit > 100))) {
@@ -1290,15 +1307,39 @@ async function dispatchBrowser(action, args, source, client) {
     return closeWindow(args.id, false, true);
   }
   if (action === 'diagnostic') return failureDiagnostics.read(args.id, args.image === true);
-  if (action === 'jobs') return allJobs(args.id).filter(job => !args.jobId || args.jobId === job.id);
-  if (action === 'waitJob') return waitJob(args);
-  if (action === 'jobResult') return jobs.result(args);
-  if (action === 'crawlRows') return crawls.rows(args);
+  if (action === 'jobs') {
+    if ((args.recoverableOnly !== undefined && typeof args.recoverableOnly !== 'boolean') ||
+        (args.limit !== undefined && (!Number.isSafeInteger(args.limit) || args.limit < 1 || args.limit > 100))) {
+      throw Error('请输入有效的账本筛选条件。');
+    }
+    const items = allJobs(args.id).filter(job => !args.jobId || args.jobId === job.id).map(ledgerJob)
+      .filter(job => {
+        const owner = external && job.profileId && agentProfileLeases.owner(job.profileId);
+        return (!owner || owner.sessionId === sessionId) && (!args.recoverableOnly || job.canResume);
+      });
+    if (args.recoverableOnly) items.sort((left, right) => String(right.updatedAt).localeCompare(String(left.updatedAt)));
+    return items.slice(0, args.limit ?? items.length);
+  }
+  if (action === 'waitJob' || action === 'jobResult' || action === 'crawlRows') {
+    checkJob(args.jobId);
+    if (action === 'waitJob') return waitJob(args);
+    return action === 'jobResult' ? jobs.result(args) : crawls.rows(args);
+  }
   if (action === 'stopJob') {
-    const job = allJobs().find(item => item.id === args.jobId);
-    const entry = job && windows.get(job.windowId);
-    if (entry) checkEntry(entry);
+    checkJob(args.jobId);
     return isCrawl(args.jobId) ? crawls.stop(args.jobId).then(crawlSummary) : jobs.stop(args.jobId);
+  }
+  if (action === 'cancelJob') {
+    if (args.userConfirmed !== true) throw Error('请先确认用户要取消这一项任务。');
+    const job = checkJob(args.jobId);
+    if (!job) throw Error('找不到要取消的任务。');
+    const profileId = jobProfileId(job);
+    const cancel = () => job.kind === 'crawl' ? crawls.cancel(job.id).then(crawlSummary).then(ledgerJob)
+      : jobs.cancel(job.id).then(ledgerJob);
+    if (!external || !sessionId || !profileId) return cancel();
+    checkAgentConnection(sessionId);
+    const scope = windows.get(job.windowId)?.taskScope;
+    return agentProfileLeases.run(profileId, scopeFor(scope?.sessionId === sessionId ? scope.taskId : undefined), cancel);
   }
   if (action === 'resumeJob') {
     const job = allJobs().find(item => item.id === args.jobId);
@@ -1607,7 +1648,8 @@ async function completeVerification(entry, details) {
   } finally { entry.finishingVerification = false; }
 }
 
-const internalShellCalls = new Set(['init', 'layout', 'obscure', 'agentConnections', 'activityLogRecent']);
+const internalShellCalls = new Set(['init', 'layout', 'obscure', 'agentConnections', 'activityLogRecent',
+  'defaultBrowserStatus', 'extensionStatus']);
 
 async function shellRequest(action, args = {}) {
   if (internalShellCalls.has(action) ||
@@ -1641,6 +1683,7 @@ async function handleShellRequest(action, args) {
         '按原样保留 command、args 和 env，以 stdio 启动服务。如果 taskmaster 已经连接这份安装，使用现有条目。如果同名连接指向其他服务，保留它，使用 taskmaster-desktop 作为名称。',
         '添加后刷新工具列表，在当前 Agent 中实际调用 browser_profiles 验证，只需告诉我连接结果。如果需要重开对话或客户端，请告诉我具体的一步。如果当前对话无法访问本机配置或运行命令，请告诉我该用哪个本机入口。',
         '后续每次使用 TaskMaster Desktop 做任务时，打开标签用同一个 taskId，回答前用该 taskId 调用 browser_finish_task 回收这些标签。',
+        '这台电脑保存采集任务的断点账本。用户要继续或取消时，先用 browser_jobs 查询。有多个匹配项时，列出任务名、Profile 和进度，请用户选择。',
         '', '```json', config, '```'
       ].join('\n') : config;
       clipboard.writeText(text);
@@ -1750,6 +1793,7 @@ async function handleShellRequest(action, args) {
     }
     case 'activeExtensions': return library.active(entryFor(args.id).profileId);
     case 'extensionPopup': return library.popup(args.extensionId, entryFor(args.id).profileId, profile => extensionWindow(profile, true));
+    case 'extensionStatus': return library.extensionStatus(entryFor(args.id).profileId);
     case 'bookmarks': return library.bookmarks();
     case 'bookmarkAdd': {
       const entry = entryFor(args.id);

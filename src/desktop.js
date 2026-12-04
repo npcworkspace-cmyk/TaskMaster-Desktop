@@ -19,6 +19,7 @@ let active, toastTimer, defaultProfileId, profilesKey, editPasswordId, confirmDe
 let desktopPlatform;
 let tabLayoutFrame, tabWindowProfile, tabPickerKey;
 let tabWindowStart = 0, tabPickerOpening = false;
+let extensionPickerOpening = false, extensionPickerKey, extensionStatusRequest;
 let jobList = [], profiles = [], modalOpening = 0, passwordReadVersion = 0, passwordListVersion = 0;
 let agentActivityVersion = 0, agentActivityTimer;
 let profileToDelete, librarySelection;
@@ -361,6 +362,113 @@ async function toggleTabPicker() {
   }
 }
 
+function browserOverlayOpen() {
+  return tabPickerOpening || extensionPickerOpening || Boolean(document.querySelector('#tabPicker:popover-open, #extensionPicker:popover-open'));
+}
+
+function extensionStatusColor(item) {
+  if (item.loadError) return 'error';
+  if (item.loaded && item.worker === 'running') return 'running';
+  return '';
+}
+
+function paintExtensionToolbar(items) {
+  const button = byId('extensionsLink');
+  const states = items.map(extensionStatusColor);
+  const state = states.includes('error') ? 'error' : states.includes('running') ? 'running' : '';
+  const dot = byId('extensionToolbarDot');
+  if (dot.dataset.state === state) return;
+  dot.dataset.state = state;
+  dot.hidden = !state;
+  button.setAttribute('aria-label', state === 'error' ? '扩展，有扩展加载失败' : state === 'running' ? '扩展，有扩展后台正在运行' : '扩展');
+}
+
+function paintExtensionPicker(id, items, message) {
+  const picker = byId('extensionPicker');
+  if (!picker.matches(':popover-open')) return;
+  const key = JSON.stringify([id, items, message]);
+  if (extensionPickerKey === key) return;
+  extensionPickerKey = key;
+  const list = byId('extensionPickerList');
+  const previouslyFocused = list.contains(document.activeElement) ? document.activeElement.dataset.extensionId : undefined;
+  let restoreFocus;
+  const status = byId('extensionPickerStatus');
+  status.textContent = message || (items.length ? '' : '此 Profile 暂无启用的扩展。');
+  status.hidden = !status.textContent;
+  list.replaceChildren(...items.map(item => {
+    const row = node('li');
+    const info = node('div');
+    const color = extensionStatusColor(item);
+    const text = item.loadError ? '加载失败' : !item.loaded ? '未加载' :
+      item.worker === 'running' ? '后台运行中' : item.worker === 'idle' ? '已加载 · 后台空闲' :
+        item.worker === 'unavailable' ? '已加载 · 后台状态不可用' : '已加载';
+    const state = node('p', 'extension-picker-state helper');
+    if (color) {
+      const dot = node('span', 'extension-status-dot');
+      dot.dataset.state = color;
+      dot.setAttribute('aria-hidden', 'true');
+      state.append(dot);
+    }
+    state.append(text);
+    info.append(node('strong', '', item.name), state);
+    row.append(info);
+    if (item.loaded && (item.hasPopup || item.hasOptions)) {
+      const label = item.hasPopup ? '打开' : '设置';
+      const open = control(label, () => {
+        if (active !== id) return;
+        picker.hidePopover();
+        void invoke('extensionPopup', { id, extensionId: item.id });
+      });
+      open.dataset.extensionId = item.id;
+      open.setAttribute('aria-label', `${label} ${item.name}`);
+      row.append(open);
+      if (previouslyFocused === item.id) restoreFocus = open;
+    }
+    return row;
+  }));
+  if (previouslyFocused) (restoreFocus || byId('extensionPickerManage')).focus({ preventScroll: true });
+}
+
+async function refreshExtensionStatus() {
+  const id = active;
+  if (!id || currentSettings() || extensionStatusRequest?.id === id ||
+      (document.hidden && !byId('extensionPicker').matches(':popover-open'))) return;
+  const request = { id };
+  extensionStatusRequest = request;
+  try {
+    const items = await api.request('extensionStatus', { id });
+    if (extensionStatusRequest !== request || active !== id || currentSettings()) return;
+    paintExtensionToolbar(items);
+    paintExtensionPicker(id, items);
+  } catch {
+    if (extensionStatusRequest !== request || active !== id || currentSettings()) return;
+    paintExtensionToolbar([]);
+    paintExtensionPicker(id, [], '暂时无法读取扩展状态。');
+  } finally {
+    if (extensionStatusRequest === request) extensionStatusRequest = undefined;
+  }
+}
+
+async function toggleExtensionPicker() {
+  const picker = byId('extensionPicker');
+  if (picker.matches(':popover-open')) return picker.hidePopover();
+  const id = active;
+  if (!id || extensionPickerOpening || currentSettings()) return;
+  extensionPickerOpening = true;
+  try {
+    await api.request('obscure', { hidden: true });
+    if (active !== id || currentSettings() || document.querySelector('dialog:modal')) return;
+    byId('extensionPickerProfile').textContent = profileName(windows.get(id)?.profileId);
+    picker.showPopover({ source: byId('extensionsLink') });
+    paintExtensionPicker(id, [], '正在读取扩展状态…');
+    void refreshExtensionStatus();
+  } catch (error) { showError(error); }
+  finally {
+    extensionPickerOpening = false;
+    if (!picker.matches(':popover-open')) void restorePage();
+  }
+}
+
 function paintTabSelection() {
   const profileId = windows.get(active)?.profileId;
   for (const [id, item] of tabs) {
@@ -527,7 +635,7 @@ function paintFocused(entry) {
 }
 
 function positionPage() {
-  if (!active || currentSettings() || tabPickerOpening || modalOpening || document.querySelector('dialog:modal, #tabPicker:popover-open')) return;
+  if (!active || currentSettings() || browserOverlayOpen() || modalOpening || document.querySelector('dialog:modal')) return;
   const { x, y, width, height } = byId('browserPanel').getBoundingClientRect();
   if (width > 0 && height > 0) invoke('layout', { id: active, x, y, width, height });
 }
@@ -535,6 +643,12 @@ function positionPage() {
 function setActive(id, userInitiated = false) {
   const previous = active;
   active = windows.has(id) ? id : undefined;
+  if (active !== previous) {
+    extensionStatusRequest = undefined;
+    if (byId('extensionPicker').matches(':popover-open')) byId('extensionPicker').hidePopover();
+    paintExtensionToolbar([]);
+    void refreshExtensionStatus();
+  }
   paintScene();
   if (active) {
     const entry = windows.get(active);
@@ -631,7 +745,7 @@ function applyState(state) {
 
 async function restorePage() {
   if (modalOpening || document.querySelector('dialog:modal')) return;
-  await invoke('obscure', { hidden: Boolean(currentSettings()) || tabPickerOpening || byId('tabPicker').matches(':popover-open') });
+  await invoke('obscure', { hidden: Boolean(currentSettings()) || browserOverlayOpen() });
   requestAnimationFrame(positionPage);
 }
 
@@ -784,6 +898,7 @@ function paintScene() {
   byId('settings').hidden = !page;
   byId('overview').hidden = Boolean(active || page);
   byId('focused').hidden = !active || Boolean(page);
+  if ((!active || page) && byId('extensionPicker').matches(':popover-open')) byId('extensionPicker').hidePopover();
   byId('tabStrip').hidden = !active || Boolean(page);
   byId('tabList').hidden = !active || Boolean(page);
   byId('tabNew').hidden = !active || Boolean(page);
@@ -1732,7 +1847,17 @@ onSave(byId('browserImportForm'), async form => {
 });
 byId('bookmarkAdd').addEventListener('click', saveCurrentBookmark);
 byId('bookmarkCurrent').addEventListener('click', saveCurrentBookmark);
-byId('extensionsLink').addEventListener('click', () => showProfileExtensions(windows.get(active)?.profileId));
+byId('extensionsLink').addEventListener('click', toggleExtensionPicker);
+byId('extensionPicker').addEventListener('toggle', ({ newState }) => {
+  byId('extensionsLink').setAttribute('aria-expanded', String(newState === 'open'));
+  if (newState === 'closed') void restorePage();
+});
+byId('extensionPickerManage').addEventListener('click', () => {
+  byId('extensionPicker').hidePopover();
+  void showProfileExtensions(windows.get(active)?.profileId);
+});
+document.addEventListener('visibilitychange', () => void refreshExtensionStatus());
+setInterval(refreshExtensionStatus, 2000);
 
 new ResizeObserver(positionPage).observe(byId('browserPanel'));
 new ResizeObserver(queueTabLayout).observe(byId('tabStrip'));

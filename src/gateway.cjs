@@ -5,6 +5,7 @@ const path = require('node:path');
 const os = require('node:os');
 const fs = require('node:fs/promises');
 const { randomBytes, timingSafeEqual } = require('node:crypto');
+const { setTimeout: delay } = require('node:timers/promises');
 const { SNAPSHOT_ACTIONS, RECEIPT_ACTIONS, projectBrowserResponse } = require('./browser-response.cjs');
 const { MAX_UPLOAD_FILES, validUploadPaths } = require('./file-upload.cjs');
 const { coordinateTypes, usesCoordinates, validGesture } = require('./realtime-input.cjs');
@@ -25,7 +26,7 @@ const COLLECTION_REASON_LIMIT = 400;
 const AGENT_NAME_LIMIT = 64;
 const ACTIONS = new Set(['list', 'profiles', 'open', 'close', 'finishTask', 'disconnectTaskSession', 'service', 'requestCollection', 'waitCollection',
   'observe', 'find', 'wait', 'capture', 'setViewport', 'extract', 'feed', 'pageErrors', 'act', 'batch', 'status', 'requestVerification', 'waitHandoff', 'resumeVerification',
-  'crawl', 'crawlRows', 'jobs', 'waitJob', 'jobResult', 'submitJob', 'resumeJob', 'stopJob', 'scriptVersions', 'rerunScript', 'diagnostic']);
+  'crawl', 'crawlRows', 'jobs', 'waitJob', 'jobResult', 'submitJob', 'resumeJob', 'stopJob', 'cancelJob', 'scriptVersions', 'rerunScript', 'diagnostic']);
 
 function defaultEndpointFile(env = process.env) {
   if (env.TASKMASTER_ENDPOINT_FILE) return path.resolve(env.TASKMASTER_ENDPOINT_FILE);
@@ -354,7 +355,16 @@ async function startGateway({ dispatch, endpointFile = defaultEndpointFile(), on
   const temporary = `${endpointFile}.${process.pid}.${token.slice(0, 8)}.tmp`;
   try {
     await fs.writeFile(temporary, JSON.stringify(endpoint), { mode: 0o600, flag: 'wx' });
-    await fs.rename(temporary, endpointFile);
+    for (let attempt = 0; ; attempt += 1) {
+      try {
+        await fs.rename(temporary, endpointFile);
+        break;
+      } catch (error) {
+        // Windows readers can briefly hold the previous file after a restart.
+        if (process.platform !== 'win32' || attempt >= 5 || !['EPERM', 'EACCES', 'EBUSY'].includes(error.code)) throw error;
+        await delay(30 * 2 ** attempt);
+      }
+    }
   } catch (error) {
     server.close();
     await fs.rm(temporary, { force: true });

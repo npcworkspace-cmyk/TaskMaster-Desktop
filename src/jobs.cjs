@@ -137,6 +137,7 @@ class JobManager {
     this.scriptCopies = new Map();
     this.runs = new Map();
     this.pending = new Map();
+    this.cancellations = new Map();
     this.closing = false;
     fs.mkdirSync(this.root, { recursive: true });
     this.managedRoot = fs.realpathSync(this.root);
@@ -209,7 +210,9 @@ class JobManager {
     if (!Number.isSafeInteger(offset) || offset < 0 || offset > MAX_VALUE_BYTES ||
         !Number.isSafeInteger(limit) || limit < 1 || limit > 20000) throw Error('无效的结果分页参数。');
     const record = this.records.get(jobId);
-    if (record?.status !== 'completed' || !record.resultFile) throw Error('此任务的 JSON 结果尚未生成或已清理。');
+    if (!record?.resultFile || !['completed', 'cancelled'].includes(record.status)) {
+      throw Error('此任务的 JSON 结果尚未生成或已清理。');
+    }
     const directory = await files.realpath(this.directory(jobId));
     const filename = path.join(directory, 'result.json');
     if (directory !== path.join(this.managedRoot, jobId) || record.resultFile !== path.join(this.directory(jobId), 'result.json') ||
@@ -289,7 +292,7 @@ class JobManager {
     this.checkGate(id, verifiedHandoff, priorApproval);
     if (this.owns(id)) throw new Error('当前窗口已有后台任务。');
     const record = this.records.get(jobId);
-    if (!record || record.windowId !== id || !RESUMABLE_STATES.has(record.status)) {
+    if (!record || record.windowId !== id || this.cancellations.has(jobId) || !RESUMABLE_STATES.has(record.status)) {
       throw new Error('找不到此窗口可继续的后台任务。');
     }
     const profileId = record.profileId || this.profileForWindow(id);
@@ -328,10 +331,34 @@ class JobManager {
     return publicRecord(run.record);
   }
 
+  cancel(jobId) {
+    if (this.cancellations.has(jobId)) return this.cancellations.get(jobId);
+    const cancellation = Promise.resolve().then(async () => {
+      const record = this.records.get(jobId);
+      if (!record) throw new Error('找不到此后台任务。');
+      if (record.status === 'cancelled') return publicRecord(record);
+      const pending = this.pending.get(record.windowId);
+      if (pending) await pending;
+      const run = this.runs.get(jobId);
+      if (run) await this.finish(run, 'cancelled');
+      if (record.status === 'cancelled') return publicRecord(record);
+      if (!RESUMABLE_STATES.has(record.status)) throw new Error('此后台任务已结束，无法取消。');
+      const cancelled = { ...record, status: 'cancelled', error: null };
+      await this.save(cancelled);
+      Object.assign(record, cancelled);
+      this.pruneScripts();
+      this.emit(record);
+      return publicRecord(record);
+    }).finally(() => this.cancellations.delete(jobId));
+    this.cancellations.set(jobId, cancellation);
+    return cancellation;
+  }
+
   async close() {
     this.closing = true;
     clearInterval(this.scriptCleanup);
     await Promise.all(this.pending.values());
+    await Promise.allSettled(this.cancellations.values());
     await Promise.all([...this.runs.values()].map((run) => this.finish(run, 'interrupted')));
   }
 
@@ -394,7 +421,7 @@ class JobManager {
     const retained = new Set(this.versionGroups().flatMap(group => [...group.versions.values()].map(record => record.id)));
     for (const id of this.scriptCopies.keys()) {
       const record = this.records.get(id);
-      if (retained.has(id) || !VERSION_STATES.has(record.status) || !Number.isFinite(scriptExpiry(record)) ||
+      if (retained.has(id) || (!VERSION_STATES.has(record.status) && record.status !== 'cancelled') || !Number.isFinite(scriptExpiry(record)) ||
           (RESUMABLE_STATES.has(record.status) && record.checkpoint !== null && record.checkpoint !== undefined)) continue;
       try {
         const directory = fs.realpathSync(this.directory(id));
@@ -413,7 +440,7 @@ class JobManager {
   async cleanup(includeResults) {
     const result = { scripts: this.pruneScripts(), temporary: 0, outputs: 0 };
     for (const record of this.records.values()) {
-      if (ACTIVE_STATES.has(record.status) || this.pending.has(record.windowId)) continue;
+      if (ACTIVE_STATES.has(record.status) || this.pending.has(record.windowId) || this.cancellations.has(record.id)) continue;
       const directory = path.join(this.managedRoot, record.id);
       for (const name of ['job.json.tmp', 'result.json.tmp']) {
         if (await removeManagedFile(directory, name)) result.temporary++;
@@ -592,6 +619,10 @@ class JobManager {
         await run.worker?.terminate();
         await run.chain.catch(() => {});
         await run.feed?.close().catch(() => {});
+        if (status !== 'completed' && this.cancellations.has(record.id)) {
+          status = 'cancelled';
+          fault = null;
+        }
         const settled = { ...record, status, error: fault ? String(fault).slice(0, 2000) : null };
         if (status === 'completed') {
           const filename = path.join(this.directory(record.id), 'result.json');

@@ -477,6 +477,9 @@ test('new commands share dispatch and MCP crops are images, not JSON-encoded pix
       ['crawl', { id: 'w1', project: { seeds: ['https://example.com/'], maxPages: 2, requestTimeoutMs: 1500,
         readySelector: '#ready', render: 'browser', maxOutputBytes: 4096 } }]],
     [['crawl-rows', 'w1', 'c1', '--after', '3'], ['crawlRows', { id: 'w1', jobId: 'c1', after: 3 }]],
+    [['jobs', '--recoverable', '--limit', '3'], ['jobs', { recoverableOnly: true, limit: 3 }]],
+    [['resume-job', 'c1'], ['resumeJob', { jobId: 'c1' }]],
+    [['cancel-job', 'c1', '--confirm'], ['cancelJob', { jobId: 'c1', userConfirmed: true }]],
   ];
   for (const [args, expected] of checks) {
     const result = await runCli(endpoint, args);
@@ -562,10 +565,10 @@ test('MCP toolsets advertise and accept only their own tools, with a full defaul
   const prefix = names => names.split(' ').map(name => `browser_${name}`);
   const service = 'list profiles open close finish_task service request_collection wait_collection';
   const handoff = ' status request_verification wait_handoff resume_verification';
-  assert.deepEqual(interactive.names, prefix(service + ' observe find wait capture set_viewport diagnostic page_errors extract feed act batch' + handoff));
-  assert.deepEqual(crawl.names, prefix(service + ' diagnostic feed' + handoff + ' crawl crawl_rows jobs wait_job resume_job stop_job'));
+  assert.deepEqual(interactive.names, prefix(service + ' observe find wait capture set_viewport diagnostic page_errors extract feed act batch' + handoff + ' jobs'));
+  assert.deepEqual(crawl.names, prefix(service + ' diagnostic feed' + handoff + ' crawl crawl_rows jobs wait_job resume_job stop_job cancel_job'));
   assert.deepEqual(full.names, prefix(service + ' observe find wait capture set_viewport diagnostic page_errors extract feed act batch' + handoff +
-    ' crawl crawl_rows jobs wait_job job_result submit_job resume_job script_versions rerun_script stop_job'));
+    ' crawl crawl_rows jobs wait_job job_result submit_job resume_job script_versions rerun_script stop_job cancel_job'));
   const byName = new Map(JSON.parse(interactive.line).result.tools.map(entry => [entry.name, entry.inputSchema.properties]));
   assert.equal(byName.get('browser_open').taskId.maxLength, 80);
   assert.equal(byName.get('browser_open').ephemeral.type, 'boolean');
@@ -586,6 +589,10 @@ test('MCP toolsets advertise and accept only their own tools, with a full defaul
   assert.equal(byName.get('browser_find').context.maxLength, 200);
   const tools = JSON.parse(interactive.line).result.tools;
   assert.equal(tools.find(entry => entry.name === 'browser_profiles').annotations.readOnlyHint, true);
+  assert.equal(tools.find(entry => entry.name === 'browser_jobs').annotations.readOnlyHint, true);
+  const cancel = JSON.parse(full.line).result.tools.find(entry => entry.name === 'browser_cancel_job');
+  assert.equal(cancel.annotations.destructiveHint, true);
+  assert.equal(cancel.inputSchema.properties.userConfirmed.const, true);
   assert.equal(tools.find(entry => entry.name === 'browser_finish_task').annotations.destructiveHint, true);
   for (const name of ['browser_open', 'browser_request_collection', 'browser_request_verification', 'browser_resume_verification']) {
     assert.equal(tools.find(entry => entry.name === name).annotations?.readOnlyHint, undefined);
@@ -618,6 +625,8 @@ test('MCP sends workflow directions and exposes the runnable job contract withou
     assert.ok(initialize.result.instructions.includes(name));
   }
   assert.match(initialize.result.instructions, /Before giving your final answer, call browser_finish_task with this task’s taskId/);
+  assert.match(initialize.result.instructions, /durable local task ledger/);
+  assert.match(initialize.result.instructions, /purpose, Profile name and progress/);
   assert.ok(list.result.resources.some(resource => resource.uri === uri));
   const document = read.result.contents[0];
   assert.equal(document.uri, uri);

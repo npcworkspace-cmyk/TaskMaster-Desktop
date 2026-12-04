@@ -7,6 +7,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { setTimeout: delay } = require('node:timers/promises');
 const { JobManager } = require('../src/jobs.cjs');
+const { CrawlManager } = require('../src/crawl.cjs');
 
 const project = {
   background: true,
@@ -145,6 +146,101 @@ test('resumes the accepted script from a durable checkpoint in its original wind
   const done = await until(() => replacement.list()[0].status !== 'running' && replacement.list()[0]);
   assert.equal(done.status, 'completed', done.error);
   assert.deepEqual(JSON.parse(await fs.readFile(done.resultFile)), { next: 71 });
+  await assert.rejects(replacement.cancel(first.id), /已结束/);
+});
+
+test('cancels an active or concurrently resuming MJS task without reopening its checkpoint after restart', async (t) => {
+  const transitions = [];
+  const { jobs, windows, filename, create } = await fixture(t, { observe() {}, act() {} }, {
+    onChange: record => transitions.push(record.status),
+  });
+  windows.a.batchEnabled = true;
+  await fs.writeFile(filename, `
+    export async function run({ checkpoint }) {
+      await checkpoint({ row: 3 });
+      await new Promise(() => {});
+    }
+  `);
+  const active = await jobs.submit({ id: 'a', filename, project });
+  await until(() => jobs.list()[0]?.hasCheckpoint);
+  const [first, repeated] = await Promise.all([jobs.cancel(active.id), jobs.cancel(active.id)]);
+  assert.equal(first.status, 'cancelled');
+  assert.equal(first.hasCheckpoint, true);
+  assert.deepEqual(repeated, first);
+  assert.deepEqual([...new Set(transitions)], ['running', 'cancelled']);
+  assert.equal(jobs.owns('a'), false);
+
+  const paused = await jobs.submit({ id: 'a', filename, project });
+  await until(() => jobs.list().find(record => record.id === paused.id)?.hasCheckpoint);
+  assert.equal((await jobs.stop(paused.id)).status, 'stopped');
+  const resuming = jobs.resume({ id: 'a', jobId: paused.id });
+  const cancelling = jobs.cancel(paused.id);
+  await resuming;
+  assert.equal((await cancelling).status, 'cancelled');
+  await assert.rejects(jobs.cancel('missing'), /找不到/);
+
+  await jobs.close();
+  const restored = create();
+  t.after(() => restored.close());
+  assert.deepEqual(restored.list().map(record => record.status), ['cancelled', 'cancelled']);
+  assert.deepEqual(restored.scriptVersions('a').workflows, []);
+  await assert.rejects(fs.access(restored.scriptFile(paused.id)), { code: 'ENOENT' });
+  await assert.rejects(restored.resume({ id: 'a', jobId: paused.id }, { priorApproval: true }), /可继续/);
+  assert.deepEqual(await restored.cancel(active.id), first);
+});
+
+test('cancels a crawl and preserves previously committed rows and their window ownership', { timeout: 10000 }, async (t) => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'taskmaster-cancel-crawl-'));
+  const window = { profileId: 'original', collectionEnabled: true };
+  const started = Promise.withResolvers();
+  const transitions = [];
+  const create = () => new CrawlManager({
+    root,
+    getWindow: id => id === 'a' ? window : undefined,
+    onChange: record => transitions.push(record.status),
+    browserPage: async ({ url, signal, onVerification }) => {
+      if (url.endsWith('/wait')) {
+        onVerification({ url, state: 'watching' });
+        started.resolve();
+        await delay(30000, undefined, { signal });
+      }
+      return { url, status: 200, title: 'First row', text: 'Retained' };
+    },
+  });
+  const crawler = create();
+  t.after(async () => {
+    await crawler.close();
+    await fs.rm(root, { recursive: true, force: true });
+  });
+  const firstUrl = 'https://example.com/first';
+  const job = await crawler.submit({ id: 'a', project: {
+    seeds: [firstUrl, 'https://example.com/wait'], render: 'browser', concurrency: 1, maxPages: 2,
+  } });
+  await started.promise;
+  window.collectionEnabled = false;
+  const [cancelled, repeated] = await Promise.all([crawler.cancel(job.id), crawler.cancel(job.id)]);
+  assert.equal(cancelled.status, 'cancelled');
+  assert.equal(cancelled.verification, undefined);
+  assert.equal(cancelled.progress.done, 1);
+  assert.deepEqual(repeated, cancelled);
+  assert.deepEqual([...new Set(transitions)], ['running', 'cancelled']);
+
+  await crawler.close();
+  const restored = create();
+  t.after(() => restored.close());
+  assert.equal(restored.list()[0].status, 'cancelled');
+  await assert.rejects(restored.resume({ id: 'a', jobId: job.id }, { priorApproval: true }), /可继续/);
+  await assert.rejects(restored.rows({ id: 'b', jobId: job.id }), /找不到/);
+  const result = await restored.rows({ id: 'a', jobId: job.id });
+  assert.deepEqual(result.rows.map(row => [row.requestedUrl, row.text]), [[firstUrl, 'Retained']]);
+  assert.equal(result.done, true);
+
+  window.collectionEnabled = true;
+  const paused = await restored.submit({ id: 'a', project: { seeds: ['https://example.com/wait'], render: 'browser' } });
+  await until(() => restored.list().find(record => record.id === paused.id)?.verification);
+  assert.equal((await restored.stop(paused.id)).status, 'stopped');
+  assert.equal((await restored.cancel(paused.id)).status, 'cancelled');
+  await assert.rejects(restored.resume({ id: 'a', jobId: paused.id }), /可继续/);
 });
 
 test('MJS waits in the original Profile, reads its DOM, and releases a passive feed when stopped', async (t) => {
