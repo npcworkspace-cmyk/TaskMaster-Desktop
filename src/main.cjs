@@ -27,6 +27,8 @@ const { locateChrome } = require('./chrome-locator.cjs');
 const { NativeChromeProvider } = require('./chrome-runtime.cjs');
 const { BitBrowserProvider, isBitBuiltinUrl } = require('./bitbrowser-provider.cjs');
 const { scanInstalledBitKernels, buildKernelDiagnosisReport, runTenPointCdpProbe } = require('./cdp-compat-probe.cjs');
+const { PasswordCsvImportManager } = require('./password-csv-import.cjs');
+const { checkProfileSessions, clearSingleSiteData } = require('./session-watchdog.cjs');
 const { createTemporaryProfiles } = require('./temporary-profiles.cjs');
 const { createAgentProfileLeases, PROFILE_LEASE_ACTIONS } = require('./agent-profile-leases.cjs');
 const { validFormBatch } = require('./form-batch.cjs');
@@ -81,6 +83,7 @@ let bitProfiles = [];
 let bitConfig = { enabled: false, baseUrl: 'http://127.0.0.1:54345', hasToken: false, maxConcurrentWindows: 8, keepOpenIds: [], keepOpenGroups: [] };
 let appSettings = { customChromePath: '', defaultLaunchMode: 'behind', copilotOverlay: false };
 let chromeDetection = { available: false, selected: null, candidates: [] };
+const passwordCsvImporter = new PasswordCsvImportManager();
 let cleaning, suspendBlocker;
 let stateWrite = Promise.resolve();
 let quitting = false;
@@ -1992,6 +1995,99 @@ async function handleShellRequest(action, args) {
       return { attached };
     }
 
+    // --- Site-by-site Password CSV Migration (#22) ---
+    case 'passwordCsvChoose': {
+      const choice = await dialog.showOpenDialog(host, {
+        title: '选择 Chrome / Edge / 1Password 导出的密码 CSV',
+        properties: ['openFile'],
+        filters: [{ name: 'CSV 密码文件', extensions: ['csv'] }],
+      });
+      if (choice.canceled || !choice.filePaths[0]) return null;
+      return passwordCsvImporter.loadFromFile(choice.filePaths[0]);
+    }
+    case 'passwordCsvExportToProfile': {
+      if (!args.profileId || !profiles.get(args.profileId)) throw Error('请选择目标本机 Chrome Profile。');
+      const written = await passwordCsvImporter.writeSubsetCsv(args.sessionId, {
+        domains: args.domains,
+        recordIds: args.recordIds,
+      });
+      // Open target Profile directly to Chrome's native Password Manager settings page
+      await openProfile(args.profileId, { url: 'chrome://password-manager/settings', launchMode: 'foreground' });
+      shell.showItemInFolder(written.filePath);
+      return written;
+    }
+    case 'passwordCsvDispose': return passwordCsvImporter.disposeSession(args.sessionId);
+
+    // --- Session Watchdog & Single-Site Precision Clear ---
+    case 'sessionWatchdogCheck': {
+      const conn = isBitProfileId(args.profileId)
+        ? bitBrowser.getConnection(rawBitId(args.profileId))?.conn
+        : chromeProvider.getInstance(args.profileId)?.conn;
+      if (!conn) throw Error('请先启动该 Profile 再执行登录态巡检。');
+      return checkProfileSessions(conn, args.urls || []);
+    }
+    case 'clearSiteData': {
+      const conn = isBitProfileId(args.profileId)
+        ? bitBrowser.getConnection(rawBitId(args.profileId))?.conn
+        : chromeProvider.getInstance(args.profileId)?.conn;
+      if (!conn) throw Error('请先启动该 Profile 再清理单站缓存。');
+      return clearSingleSiteData(conn, args.origin, args.storageTypes);
+    }
+
+    // --- Non-sensitive Config Export / Import ---
+    case 'exportConfig': {
+      const choice = await dialog.showSaveDialog(host, {
+        title: '导出非敏感配置（不含密码、代理密钥与 Cookie）',
+        defaultPath: 'taskmaster-config.json',
+        filters: [{ name: 'JSON 配置', extensions: ['json'] }],
+      });
+      if (choice.canceled || !choice.filePath) return null;
+      const payload = {
+        schemaVersion: 1,
+        exportedAt: new Date().toISOString(),
+        settings: { defaultLaunchMode: appSettings.defaultLaunchMode, copilotOverlay: appSettings.copilotOverlay },
+        profiles: profiles.list().profiles.map(({ id, ...rest }) => rest),
+        bitbrowser: {
+          enabled: bitConfig.enabled,
+          baseUrl: bitConfig.baseUrl,
+          maxConcurrentWindows: bitConfig.maxConcurrentWindows,
+          keepOpenGroups: bitConfig.keepOpenGroups,
+        },
+      };
+      await saveJson(choice.filePath, payload);
+      return { saved: true, path: choice.filePath, profileCount: payload.profiles.length };
+    }
+    case 'importConfig': {
+      const choice = await dialog.showOpenDialog(host, {
+        title: '导入非敏感配置 JSON',
+        properties: ['openFile'],
+        filters: [{ name: 'JSON 配置', extensions: ['json'] }],
+      });
+      if (choice.canceled || !choice.filePaths[0]) return null;
+      const raw = JSON.parse(await readFile(choice.filePaths[0], 'utf8'));
+      if (!raw || raw.schemaVersion !== 1 || !Array.isArray(raw.profiles)) throw Error('配置文件格式不受支持。');
+      const existingNames = new Set(profiles.list().profiles.map(p => p.name.toLowerCase()));
+      let importedProfiles = 0;
+      for (const p of raw.profiles) {
+        if (typeof p?.name !== 'string' || !p.name.trim()) continue;
+        if (existingNames.has(p.name.trim().toLowerCase())) continue;
+        const created = await profiles.create(p.name.trim());
+        await profiles.updateMeta(created.id, p);
+        existingNames.add(p.name.trim().toLowerCase());
+        importedProfiles++;
+      }
+      if (raw.bitbrowser) {
+        await saveBitBrowserConfig({
+          enabled: raw.bitbrowser.enabled,
+          baseUrl: raw.bitbrowser.baseUrl,
+          maxConcurrentWindows: raw.bitbrowser.maxConcurrentWindows,
+          keepOpenGroups: raw.bitbrowser.keepOpenGroups,
+        });
+      }
+      emit('state', publicState());
+      return { importedProfiles };
+    }
+
     case 'cleanup': return cleanFiles(args.includeResults === true);
     case 'library': return library.state();
     case 'libraryCatalog': {
@@ -2295,6 +2391,7 @@ app.on('before-quit', event => {
   bitBrowser?.detachAll();
 
   Promise.allSettled([
+    passwordCsvImporter.disposeAll(),
     jobs?.close(),
     crawls?.close(),
     gateway?.close(),
