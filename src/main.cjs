@@ -15,6 +15,7 @@ const { BrowserEngine } = require('./browser.cjs');
 const { JobManager } = require('./jobs.cjs');
 const { CrawlManager, crawlSummary } = require('./crawl.cjs');
 const { ChromeCrawlBrowserPool } = require('./crawl-chrome.cjs');
+const { runAuthenticatedFanout } = require('./fanout.cjs');
 const { captureRegion } = require('./visual.cjs');
 const { NetworkJsonTap } = require('./network-json.cjs');
 const { PageErrorTap } = require('./page-errors.cjs');
@@ -1551,6 +1552,31 @@ async function dispatchWindowAction(action, args, source, client, sessionId, ent
   if (action === 'observe') return readPage(() => entry.engine.observe(args));
   if (action === 'find') return readPage(() => entry.engine.find(args));
   if (action === 'extract') return readPage(() => entry.engine.extract(args));
+  if (action === 'fanout') {
+    checkLogin();
+    if (entry.temporaryProfile) throw Object.assign(Error('请在持久 Profile 中运行登录态多标签并行提取。'), { code: 'persistent_profile_required' });
+    const conn = isBitProfileId(entry.profileId)
+      ? bitBrowser.getConnection(rawBitId(entry.profileId))?.conn
+      : chromeProvider.getInstance(entry.profileId)?.conn;
+    if (!conn || !conn.isOpen()) throw Error('当前 Profile 连接未就绪，无法并行提取。');
+    return runAuthenticatedFanout({
+      urls: args.urls,
+      concurrency: args.concurrency,
+      mode: args.mode,
+      selector: args.selector,
+      fields: args.fields,
+      readySelector: args.readySelector,
+      timeoutMs: args.timeoutMs,
+      async openWorkerTab(url, { timeoutMs }) {
+        const page = await conn.createPage({ url: 'about:blank', background: true });
+        await page.loadURL(url, { timeoutMs });
+        return { page, engine: new BrowserEngine({ view: { webContents: page }, id: 'fanout-' + randomUUID().slice(0, 8) }) };
+      },
+      async closeWorkerTab({ page }) {
+        await conn.send('Target.closeTarget', { targetId: page.targetId }).catch(() => {});
+      },
+    });
+  }
   if (action === 'wait') {
     checkLogin();
     const waitCtrl = entry.agentPageWait ||= new AbortController();

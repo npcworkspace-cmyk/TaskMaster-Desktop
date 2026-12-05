@@ -90,4 +90,147 @@ function checkSelector(selector, state) {
   return state === 'hidden' ? !visible : visible;
 }
 
-module.exports = { extractionOptions, readRows, checkSelector, selectorValue };
+// Selector-free Readability-style clean Markdown article extractor (#M8).
+function readArticle({ maxChars = 24000 } = {}) {
+  const skipTags = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'SVG', 'CANVAS', 'IFRAME', 'NAV', 'FOOTER', 'ASIDE', 'HEADER', 'FORM', 'BUTTON']);
+  const root = document.querySelector('article,main,[role="main"]') || document.body;
+  if (!root) return { mode: 'article', title: document.title || '', markdown: '', textLength: 0 };
+
+  const clean = s => String(s || '').replace(/\s+/g, ' ').trim();
+  const safeHref = raw => {
+    if (!raw) return '';
+    const t = raw.trim();
+    if (/^mailto:[^\s@/?#]+@[^\s@/?#]+/i.test(t)) return t.slice(0, 320);
+    if (/^tel:[+\d().\s-]{3,56}$/i.test(t)) return t.slice(0, 64);
+    try {
+      const u = new URL(t, document.baseURI);
+      return /^https?:$/.test(u.protocol) && !u.username && !u.password ? u.href.slice(0, 512) : '';
+    } catch { return ''; }
+  };
+
+  const blocks = [];
+  let chars = 0;
+  const push = line => {
+    const trimmed = line.trim();
+    if (!trimmed || chars >= maxChars) return;
+    blocks.push(trimmed);
+    chars += trimmed.length + 2;
+  };
+
+  function walk(node) {
+    if (!node || chars >= maxChars) return;
+    if (node.nodeType === 1) {
+      if (skipTags.has(node.tagName)) return;
+      if (node.matches?.('[hidden],[aria-hidden="true"]')) return;
+      const tag = node.tagName;
+      if (/^H[1-6]$/.test(tag)) {
+        const level = Number(tag[1]);
+        const txt = clean(node.innerText);
+        if (txt) push('#'.repeat(level) + ' ' + txt);
+        return;
+      }
+      if (tag === 'LI') {
+        const txt = clean(node.innerText);
+        if (txt) push('- ' + txt);
+        return;
+      }
+      if (tag === 'P' || tag === 'BLOCKQUOTE') {
+        const parts = [];
+        for (const child of node.childNodes) {
+          if (child.nodeType === 3) parts.push(child.textContent);
+          else if (child.nodeType === 1 && child.tagName === 'A') {
+            const label = clean(child.textContent);
+            const href = safeHref(child.getAttribute('href'));
+            parts.push(href && label ? `[${label}](${href})` : label);
+          } else if (child.nodeType === 1 && !skipTags.has(child.tagName)) {
+            parts.push(child.textContent);
+          }
+        }
+        const txt = clean(parts.join(''));
+        if (txt) push((tag === 'BLOCKQUOTE' ? '> ' : '') + txt);
+        return;
+      }
+      if (tag === 'A' && !node.closest('p,li,h1,h2,h3,h4,h5,h6')) {
+        const href = safeHref(node.getAttribute('href'));
+        const label = clean(node.textContent);
+        if (href && (href.startsWith('mailto:') || href.startsWith('tel:'))) {
+          push(`[${label || href}](${href})`);
+          return;
+        }
+      }
+      for (const child of node.children) walk(child);
+    }
+  }
+  walk(root);
+  const markdown = (blocks.length ? blocks.join('\n\n') : clean(root.innerText)).slice(0, maxChars);
+  return {
+    mode: 'article',
+    title: clean(document.title).slice(0, 300),
+    markdown,
+    textLength: markdown.length,
+  };
+}
+
+// Selector-free structured HTML/ARIA table extractor (#M8, includes mailto:/tel:/https: links).
+function readTable({ selector = '', offset = 0, limit = 100 } = {}) {
+  const clean = s => String(s || '').replace(/\s+/g, ' ').trim().slice(0, 320);
+  const safeHref = raw => {
+    if (!raw) return '';
+    const t = raw.trim();
+    if (/^mailto:[^\s@/?#]+@[^\s@/?#]+/i.test(t)) return t.slice(0, 320);
+    if (/^tel:[+\d().\s-]{3,56}$/i.test(t)) return t.slice(0, 64);
+    try {
+      const u = new URL(t, document.baseURI);
+      return /^https?:$/.test(u.protocol) && !u.username && !u.password ? u.href.slice(0, 512) : '';
+    } catch { return ''; }
+  };
+
+  let table = selector ? document.querySelector(selector) : null;
+  if (!table) {
+    const candidates = Array.from(document.querySelectorAll('table,[role="table"],[role="grid"]'));
+    table = candidates.sort((a, b) => b.querySelectorAll('tr,[role="row"]').length - a.querySelectorAll('tr,[role="row"]').length)[0];
+  }
+  if (!table) return { mode: 'table', headers: [], rows: [], count: 0, next: null };
+
+  const allRows = Array.from(table.querySelectorAll('tr,[role="row"]'));
+  if (!allRows.length) return { mode: 'table', headers: [], rows: [], count: 0, next: null };
+
+  let headers = [];
+  let dataRows = allRows;
+  const headerCells = allRows[0].querySelectorAll('th,[role="columnheader"]');
+  if (headerCells.length) {
+    headers = Array.from(headerCells).map((c, idx) => clean(c.innerText) || `col_${idx + 1}`);
+    dataRows = allRows.slice(1);
+  } else {
+    const firstCells = allRows[0].querySelectorAll('td,[role="cell"],[role="gridcell"]');
+    headers = Array.from(firstCells).map((c, idx) => clean(c.innerText) || `col_${idx + 1}`);
+    dataRows = allRows.slice(1);
+  }
+
+  const rows = [];
+  let used = 0;
+  for (let i = offset; i < Math.min(dataRows.length, offset + limit); i++) {
+    const cells = Array.from(dataRows[i].querySelectorAll('td,th,[role="cell"],[role="gridcell"],[role="rowheader"]'));
+    if (!cells.length) continue;
+    const obj = {};
+    const links = [];
+    cells.forEach((cell, idx) => {
+      const col = headers[idx] || `col_${idx + 1}`;
+      obj[col] = clean(cell.innerText);
+      const a = cell.querySelector('a[href]');
+      if (a) {
+        const href = safeHref(a.getAttribute('href'));
+        if (href) links.push({ column: col, href });
+      }
+    });
+    if (links.length) obj._links = links;
+    const sz = JSON.stringify(obj).length;
+    if (used + sz > 32000 && rows.length) break;
+    used += sz;
+    rows.push(obj);
+  }
+  const next = offset + rows.length;
+  return { mode: 'table', headers, rows, count: dataRows.length, next: next < dataRows.length ? next : null };
+}
+
+module.exports = { extractionOptions, readRows, readArticle, readTable, checkSelector, selectorValue };

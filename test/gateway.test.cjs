@@ -566,9 +566,9 @@ test('MCP toolsets advertise and accept only their own tools, with a full defaul
   const service = 'list profiles open close finish_task service request_collection wait_collection';
   const handoff = ' status request_verification wait_handoff resume_verification';
   assert.deepEqual(interactive.names, prefix(service + ' observe find wait capture set_viewport diagnostic page_errors extract feed act batch' + handoff + ' jobs'));
-  assert.deepEqual(crawl.names, prefix(service + ' diagnostic feed' + handoff + ' crawl crawl_rows jobs wait_job resume_job stop_job cancel_job'));
+  assert.deepEqual(crawl.names, prefix(service + ' diagnostic feed' + handoff + ' crawl fanout crawl_rows jobs wait_job resume_job stop_job cancel_job'));
   assert.deepEqual(full.names, prefix(service + ' observe find wait capture set_viewport diagnostic page_errors extract feed act batch' + handoff +
-    ' crawl crawl_rows jobs wait_job job_result submit_job resume_job script_versions rerun_script stop_job cancel_job'));
+    ' crawl fanout crawl_rows jobs wait_job job_result submit_job resume_job script_versions rerun_script stop_job cancel_job'));
   const byName = new Map(JSON.parse(interactive.line).result.tools.map(entry => [entry.name, entry.inputSchema.properties]));
   assert.equal(byName.get('browser_open').taskId.maxLength, 80);
   assert.equal(byName.get('browser_open').ephemeral.type, 'boolean');

@@ -200,14 +200,21 @@ const tools = [
     after: { ...integer(0, Number.MAX_SAFE_INTEGER), description: 'Read only. Pass next from the latest response to continue without repeats.' },
     limit: { ...integer(1, MAX_PAGE_ERRORS_READ), description: 'Read only. Maximum rows, defaults to 8.' },
   }, ['id', 'mode'], true),
-  tool('browser_extract', 'extract', 'Read typed CSS-selected rows in the current tab. Returns rows, total count, and next. Pass next as offset with the same selector, fields, frame and revision until next is null.', {
-    id, selector: string, fields, frameId, revision: string, limit: integer(1, 200),
+  tool('browser_extract', 'extract', 'Read structured data in the current tab: selector+fields rows, or selector-free mode (article Markdown, structured table, or managed pdf export via Page.printToPDF).', {
+    id, mode: { enum: ['article', 'table', 'pdf'] }, selector: string, fields, frameId, revision: string,
+    limit: integer(1, 200), maxChars: integer(500, 65536),
     offset: { ...integer(0, Number.MAX_SAFE_INTEGER), description: 'Zero-based row offset. Use next from the preceding result.' },
-  }, ['id', 'selector', 'fields'], true),
-  tool('browser_feed', 'feed', 'Observe bounded 2xx JSON responses from page-initiated requests at a same-origin path. Check application-level success fields before using a response as evidence of a submission.', {
+  }, ['id'], true),
+  tool('browser_feed', 'feed', 'Observe bounded 2xx JSON responses (up to 512KB with pick projection, same-site API subdomains, GraphQL operationName filter, and optional WS/SSE streams).', {
     id, mode: { enum: ['start', 'read', 'stop'] },
-    prefix: { type: 'string', description: 'Required on start. Same-origin path such as /api/items.' },
-    after: integer(0, Number.MAX_SAFE_INTEGER), limit: integer(1, 20), maxBytes: integer(512, 65536),
+    prefix: { type: 'string', description: 'Required on start. Path prefix such as /api/items.' },
+    allowSubdomains: { type: 'boolean', description: 'Allow same-site API subdomains (e.g. api.example.com).' },
+    origin: { type: 'string', description: 'Explicit same-site API origin (e.g. https://api.example.com).' },
+    pick: { type: 'array', maxItems: 24, items: string, description: 'Field paths to project (e.g. data.items[].email).' },
+    graphqlOperation: { type: 'string', maxLength: 120, description: 'Filter GraphQL requests by operationName.' },
+    includeStreams: { type: 'boolean', description: 'Also capture same-site WebSocket and SSE messages.' },
+    maxBodyBytes: integer(1024, 524288),
+    after: integer(0, Number.MAX_SAFE_INTEGER), limit: integer(1, 20), maxBytes: integer(512, 524288),
   }, ['id', 'mode'], true),
   tool('browser_act', 'act', 'Execute one action on a window. Use captureId and image-pixel points for clickAt, hoverAt and drag. dblclick and rightClick accept a ref or visual points. setChecked requires match with role checkbox and checked. Omit ref and waitFor. upload selects files on a native input. uploadChooser explicitly activates a chooser control. Include waitFor.download for the saved path and bytes.', {
     id, ...actionProperties, geometry, receiptOnly, diagnostics,
@@ -273,6 +280,13 @@ const tools = [
   tool('browser_crawl', 'crawl', 'Start a bounded public-page crawl in a Profile in 批量采集. Default HTTP extracts page text and links or returns the JSON/text body. Use browser render for JavaScript. Neither renderer inherits Profile login. Use extract/feed on a signed-in tab.', {
     id, project: crawlProject,
   }, ['id', 'project']),
+  tool('browser_fanout', 'fanout', 'Extract 1-25 URLs in parallel inside the same logged-in Profile using controlled-concurrency temporary tabs (auto-closed after extraction). Strictly isolated to crawl/full toolsets.', {
+    id,
+    urls: { type: 'array', minItems: 1, maxItems: 25, items: string },
+    concurrency: integer(1, 4),
+    mode: { enum: ['article', 'table', 'rows'] },
+    selector: string, fields, readySelector: string, timeoutMs: integer(1000, 60000),
+  }, ['id', 'urls']),
   tool('browser_crawl_rows', 'crawlRows', 'Read a bounded NDJSON page. Rows report requestedUrl, url, status, attempts, elapsedMs, strategy, fallbackReason when the policy changed, and title/text/links for HTML, data for JSON, text for plain text, or error. Set includeLinks:false or maxTextChars to reduce the reply. Saved results are unchanged. Continue with next as after. done becomes true when the job ends and all rows are read.', {
     id, jobId: string, after: integer(0, 5000), limit: integer(1, 100),
     includeLinks: { type: 'boolean', description: 'Defaults to true. Set false to omit each row’s links.' },
@@ -307,7 +321,7 @@ const toolsets = {
   interactive: new Set(['list', 'profiles', 'open', 'close', 'finishTask', 'service', 'requestCollection', 'waitCollection',
     'observe', 'find', 'wait', 'capture', 'setViewport', 'diagnostic', 'extract', 'feed', 'pageErrors', 'act', 'batch', 'status', 'jobs', 'requestVerification', 'waitHandoff', 'resumeVerification']),
   crawl: new Set(['list', 'profiles', 'open', 'close', 'finishTask', 'service', 'requestCollection', 'waitCollection',
-    'feed', 'status', 'crawl', 'crawlRows', 'jobs', 'waitJob', 'diagnostic', 'resumeJob', 'stopJob', 'cancelJob', 'requestVerification', 'waitHandoff', 'resumeVerification']),
+    'feed', 'status', 'crawl', 'fanout', 'crawlRows', 'jobs', 'waitJob', 'diagnostic', 'resumeJob', 'stopJob', 'cancelJob', 'requestVerification', 'waitHandoff', 'resumeVerification']),
   full: null,
 };
 
@@ -924,4 +938,4 @@ async function runCli(argv = process.argv.slice(2)) {
 
 if (require.main === module) runCli().then(code => { process.exitCode = code; });
 
-module.exports = { runCli, serveMcp, makeClient };
+module.exports = { runCli, serveMcp, makeClient, toolsFor };

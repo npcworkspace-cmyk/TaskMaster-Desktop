@@ -3,14 +3,15 @@
 const { FORM_TARGET_ROLES } = require('./form-batch.cjs');
 
 const { createHash, randomUUID } = require('node:crypto');
-const { existsSync, renameSync, statSync } = require('node:fs');
+const { existsSync, mkdirSync, renameSync, statSync, writeFileSync } = require('node:fs');
+const { tmpdir } = require('node:os');
 const path = require('node:path');
 const { isAbsolute } = path;
 const { setTimeout: delay } = require('node:timers/promises');
 const { PageSignals } = require('./page-signals.cjs');
 const { FrameSessions, flattenFrames } = require('./frame-sessions.cjs');
 const { loadWithinDeadline } = require('./navigation-admission.cjs');
-const { extractionOptions, readRows, checkSelector, selectorValue } = require('./dom-read.cjs');
+const { extractionOptions, readRows, readArticle, readTable, checkSelector, selectorValue } = require('./dom-read.cjs');
 const { classifyPageResource, RESOURCE_EVIDENCE_ATTRIBUTES } = require('./page-resources.cjs');
 const { canFocus, measureFocusedCandidates, focusSignature } = require('./focused-find.cjs');
 const { uploadFiles } = require('./file-upload.cjs');
@@ -1371,7 +1372,11 @@ class BrowserEngine {
   }
 
   async extract(options = {}) {
-    const spec = extractionOptions(options);
+    const mode = options.mode;
+    if (mode !== undefined && !['article', 'table', 'pdf'].includes(mode)) {
+      throw contextError('invalid_mode', 'extract mode must be article, table, or pdf.');
+    }
+    const spec = mode ? null : extractionOptions(options);
     return this.enqueue(async () => {
       const started = performance.now();
       const current = options.revision ? await this.readCurrent() : null;
@@ -1381,6 +1386,47 @@ class BrowserEngine {
         : (await this.command('Page.getFrameTree')).frameTree.frame;
       if (!before) throw contextError('frame_unavailable', 'The requested frame is no longer available.');
       if (current && !options.frameId && current.key !== documentKey(before)) throw contextError('page_changed', 'The page changed while extracting.');
+
+      // Managed PDF export via CDP Page.printToPDF (#M8)
+      if (mode === 'pdf') {
+        const printed = await this.command('Page.printToPDF', {
+          printBackground: true,
+          preferCSSPageSize: true,
+        }, before.sessionId);
+        const buf = Buffer.from(printed?.data || '', 'base64');
+        const outDir = this.contents.downloadDir || path.join(tmpdir(), 'taskmaster-pdf');
+        mkdirSync(outDir, { recursive: true });
+        const rawTitle = sanitizeDownloadName((this.contents.getTitle() || 'page').slice(0, 80));
+        const filename = rawTitle.toLowerCase().endsWith('.pdf') ? rawTitle : `${rawTitle}.pdf`;
+        const targetPath = uniqueDownloadTarget(outDir, filename);
+        writeFileSync(targetPath, buf);
+        return {
+          mode: 'pdf',
+          url: before.url,
+          title: this.contents.getTitle() || '',
+          path: targetPath,
+          filename: path.basename(targetPath),
+          bytes: buf.length,
+          elapsedMs: Math.round(performance.now() - started),
+        };
+      }
+
+      if (mode === 'article') {
+        const result = await this.pageEval(before.id, readArticle, [{ maxChars: boundedNumber(options.maxChars, 24000, 500, 65536) }], before.sessionId);
+        return { url: before.url, ...(options.frameId ? { frameId: before.id } : {}), ...(current ? { revision: current.revision } : {}), ...result,
+          elapsedMs: Math.round(performance.now() - started) };
+      }
+
+      if (mode === 'table') {
+        const tableOpts = {
+          selector: typeof options.selector === 'string' && options.selector.trim() ? selectorValue(options.selector) : '',
+          offset: Number.isSafeInteger(options.offset) ? Math.max(0, options.offset) : 0,
+          limit: Number.isInteger(options.limit) ? Math.max(1, Math.min(200, options.limit)) : 100,
+        };
+        const result = await this.pageEval(before.id, readTable, [tableOpts], before.sessionId);
+        return { url: before.url, ...(options.frameId ? { frameId: before.id } : {}), ...(current ? { revision: current.revision } : {}), ...result,
+          elapsedMs: Math.round(performance.now() - started) };
+      }
 
       // Built-in PDF viewer text extraction: detect .pdf URL or Chrome's embedded PDF viewer (#M6)
       const isPdfUrl = typeof before.url === 'string' && /\.pdf(?:$|[?#])/i.test(before.url);
