@@ -146,7 +146,7 @@ class BitBrowserProvider extends EventEmitter {
             new Error(
               isRedirect ? '出于安全考虑，已拒绝比特浏览器 API 重定向响应。'
                 : isTimeout ? `比特浏览器接口响应超时 (${endpoint})。`
-                : '无法连接比特浏览器，请确认比特客户端已启动并开启 Local API。',
+                : '无法连接比特浏览器，请确认比特客户端已启动并开启 Local API（Windows 若默认 54345 端口被 Hyper-V/WSL 保留段占用，可在比特设置中改用其他端口如 54445 后重启）。',
             ),
             { code: isRedirect ? 'bitbrowser_redirect_rejected' : isTimeout ? 'bitbrowser_timeout' : 'bitbrowser_offline' },
           );
@@ -167,6 +167,11 @@ class BitBrowserProvider extends EventEmitter {
 
         if (payload?.success === false) {
           const msg = String(payload.msg || payload.message || '比特浏览器接口调用失败。');
+          if (/login\s*out|未登录|登录失效|not\s*log(?:ged)?\s*in/i.test(msg)) {
+            throw Object.assign(new Error('比特浏览器客户端未登录或会话已过期，请先在比特客户端内登录后重试。'), {
+              code: 'bitbrowser_logged_out',
+            });
+          }
           const syncing = /同步|关闭中|closing|sync/i.test(msg);
           if (syncing && attempt < maxRetries) {
             attempt++;
@@ -207,10 +212,15 @@ class BitBrowserProvider extends EventEmitter {
     const profiles = [];
     let aliveMap = {};
     try {
-      const alive = await this.apiRequest('/browser/pids/alive', {}, { timeoutMs: 5000, maxRetries: 0 });
+      const alive = await this.apiRequest('/browser/pids/all', {}, { timeoutMs: 5000, maxRetries: 0 });
       if (alive && typeof alive === 'object') aliveMap = alive;
     } catch {
-      // Optional endpoint on older BitBrowser builds.
+      try {
+        const alive = await this.apiRequest('/browser/pids/alive', {}, { timeoutMs: 5000, maxRetries: 0 });
+        if (alive && typeof alive === 'object') aliveMap = alive;
+      } catch {
+        // Optional endpoint on older BitBrowser builds.
+      }
     }
 
     for (let page = 0; page < maxPages; page++) {
@@ -265,9 +275,15 @@ class BitBrowserProvider extends EventEmitter {
 
   async checkAlivePid(bitProfileId) {
     try {
-      const alive = await this.apiRequest('/browser/pids/alive', {}, { timeoutMs: 4000, maxRetries: 0 });
+      const alive = await this.apiRequest('/browser/pids/alive', { ids: [bitProfileId] }, { timeoutMs: 4000, maxRetries: 0 });
       if (alive && typeof alive === 'object' && alive[bitProfileId]) return Number(alive[bitProfileId]) || true;
-    } catch {}
+      return false;
+    } catch {
+      try {
+        const all = await this.apiRequest('/browser/pids/all', {}, { timeoutMs: 4000, maxRetries: 0 });
+        if (all && typeof all === 'object' && all[bitProfileId]) return Number(all[bitProfileId]) || true;
+      } catch {}
+    }
     return false;
   }
 

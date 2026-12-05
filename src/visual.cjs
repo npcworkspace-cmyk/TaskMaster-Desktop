@@ -227,10 +227,20 @@ async function captureRegion({ engine, options = {} }) {
         }) : image;
         data = raster.toJPEG(quality).toString('base64');
       } else {
-        ({ data } = await beforeDeadline(() => send('Page.captureScreenshot', {
-          format: 'jpeg', quality, fromSurface: true, captureBeyondViewport: Boolean(fullPage), optimizeForSpeed: true,
-          clip: { x, y, width: rect.width, height: rect.height, scale },
-        }), deadline));
+        try {
+          ({ data } = await beforeDeadline(() => send('Page.captureScreenshot', {
+            format: 'jpeg', quality, fromSurface: true, captureBeyondViewport: Boolean(fullPage), optimizeForSpeed: true,
+            clip: { x, y, width: rect.width, height: rect.height, scale },
+          }), deadline));
+        } catch (shotErr) {
+          if (typeof engine.contents?.bringToFront !== 'function') throw shotErr;
+          // Legacy Chromium (<115) fallback: activate surface & omit optimizeForSpeed if needed (#35).
+          await engine.contents.bringToFront().catch(() => {});
+          ({ data } = await beforeDeadline(() => send('Page.captureScreenshot', {
+            format: 'jpeg', quality, fromSurface: true, captureBeyondViewport: Boolean(fullPage),
+            clip: { x, y, width: rect.width, height: rect.height, scale },
+          }), Math.max(deadline, performance.now() + 2500)));
+        }
       }
       if (!annotate) await verify?.();
       if (typeof data !== 'string' || data.length > 8 * 1024 * 1024) {

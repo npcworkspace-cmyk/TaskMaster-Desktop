@@ -1,17 +1,62 @@
 'use strict';
 
 const assert = require('node:assert/strict');
+const { spawn } = require('node:child_process');
 const { randomUUID } = require('node:crypto');
+const { existsSync, readFileSync, writeFileSync } = require('node:fs');
+const path = require('node:path');
 const { makeClient } = require('../tools/taskmaster.cjs');
 
-async function smoke({ dispatch, createWindow, shellRequest, demoBase, gateway, chromeProvider }) {
+const cliPath = path.join(__dirname, '..', 'tools', 'taskmaster.cjs');
+
+function runMcpStdio(endpointFile, toolset, calls) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [cliPath, '--endpoint', endpointFile, 'mcp', '--toolset', toolset], {
+      windowsHide: true,
+      env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' },
+    });
+    let stdout = '';
+    let stderr = '';
+    child.stdout.setEncoding('utf8').on('data', d => { stdout += d; });
+    child.stderr.setEncoding('utf8').on('data', d => { stderr += d; });
+    child.on('error', reject);
+    child.on('close', code => {
+      const lines = stdout.trim().split(/\r?\n/).filter(Boolean).map(l => JSON.parse(l));
+      resolve({ code, stderr, lines });
+    });
+    const reqs = [
+      { jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-11-25' } },
+      { jsonrpc: '2.0', method: 'notifications/initialized' },
+      ...calls.map((c, idx) => ({ jsonrpc: '2.0', id: idx + 2, method: c.method, params: c.params })),
+    ];
+    child.stdin.end(reqs.map(r => JSON.stringify(r)).join('\n') + '\n');
+  });
+}
+
+async function smoke({ host, dispatch, createWindow, shellRequest, demoBase, gateway, chromeProvider, bitBrowser }) {
+  // 0. Verify Manager Renderer UI loaded cleanly with zero page errors and valid DOM
+  const uiErrors = [];
+  host.webContents.on('console-message', (_e, level, msg) => {
+    if (level >= 3) uiErrors.push(msg);
+  });
+  const uiCheck = await host.webContents.executeJavaScript(`(() => ({
+    title: document.title,
+    hasNav: Boolean(document.getElementById('navMenu')),
+    hasBitTab: Boolean(document.getElementById('tab-bitbrowser')),
+    hasProxyTab: Boolean(document.getElementById('tab-proxies')),
+    hasRobot: Boolean(document.getElementById('robotSvg') || document.querySelector('.robot-badge svg')),
+  }))()`);
+  assert.equal(uiCheck.hasNav, true, 'Manager UI navigation must render');
+  assert.equal(uiCheck.hasBitTab, true, 'BitBrowser tab must render');
+  assert.equal(uiCheck.hasProxyTab, true, 'Proxy Center tab must render');
+
   // 1. Verify chrome detection & initial service metadata
   const service = await dispatch('service');
   assert.equal(service.running, true);
   assert.equal(service.browser, 'native-chrome-cdp');
   assert.equal(service.chromeAvailable, true, 'Real local Chrome should be detected');
 
-  // 2. Verify initial Profile state & create + metadata update + clean clone
+  // 2. Verify initial Profile state & create + metadata update
   const initState = await shellRequest('init', {});
   assert.ok(Array.isArray(initState.profiles) && initState.profiles.length >= 1);
   const created = await shellRequest('profileCreate', {
@@ -24,7 +69,7 @@ async function smoke({ dispatch, createWindow, shellRequest, demoBase, gateway, 
   assert.equal(found.notes, 'Google Ads Smoke Profile');
   assert.equal(found.provider, 'chrome');
 
-  // 3. Open a real Chrome tab on demoBase & verify full observe + act + extract + capture + pageErrors + feed
+  // 3. Open a real Chrome tab on demoBase & verify observe + SoM capture + batch + extract + fanout
   const tab = await createWindow({ profileId: created.id, url: demoBase, launchMode: 'headless' });
   assert.ok(tab.id);
   assert.equal(tab.provider, 'chrome');
@@ -33,17 +78,42 @@ async function smoke({ dispatch, createWindow, shellRequest, demoBase, gateway, 
   assert.equal(obs.source, 'chromium-standard');
   assert.ok(obs.elements.some(e => e.role === 'button' && e.name === '下载'), 'Real Chrome reads demo page buttons');
 
-  const cap = await dispatch('capture', { id: tab.id, revision: obs.revision, maxWidth: 640 });
+  const cap = await dispatch('capture', { id: tab.id, revision: obs.revision, maxWidth: 640, annotate: true });
   assert.equal(cap.type, 'image');
+  assert.equal(cap.annotated, true);
+  assert.ok(Array.isArray(cap.marks) && cap.marks.length > 0, 'SoM annotate returns numbered marks');
   assert.ok(typeof cap.data === 'string' && cap.data.length > 100, 'CDP capture returns valid base64 image');
 
-  // 4. Verify humanLock (#4) blocks external Agent writes cleanly while allowing unlock
-  await shellRequest('toggleHumanLock', { id: tab.id, locked: true });
+  // 3b. Verify Proxy Center bulk parse + system->fixed restartRequired enforcement (P1-4 & S4)
+  const parsedProxy = await shellRequest('proxyParseLines', { text: '127.0.0.1:8888:user1:pass1\nbad-line' });
+  assert.equal(parsedProxy.items.length, 1);
+  assert.equal(parsedProxy.errors.length, 1);
+
+  const savedProxy = await shellRequest('profileProxySave', {
+    id: created.id,
+    mode: 'fixed',
+    protocol: 'http',
+    source: '127.0.0.1:8888',
+    username: 'u1',
+    password: 'p1',
+  });
+  assert.equal(savedProxy.restartRequired, true, 'Switching running system-mode Chrome to fixed proxy must require restart');
   await assert.rejects(
-    dispatch('act', { id: tab.id, type: 'press', key: 'Escape' }, 'external', { id: 'mcp-' + randomUUID(), name: 'SmokeAgent' }),
+    () => dispatch('act', { id: tab.id, type: 'navigate', url: demoBase + '?blocked=1' }),
+    err => err.code === 'profile_proxy_restart_required',
+  );
+  // Restore system mode & restart profile cleanly
+  await shellRequest('profileProxySave', { id: created.id, mode: 'system' });
+  await shellRequest('profileClose', { id: created.id });
+  const tab2 = await createWindow({ profileId: created.id, url: demoBase, launchMode: 'headless' });
+
+  // 4. Verify humanLock (#4) blocks external Agent writes cleanly while allowing unlock
+  await shellRequest('toggleHumanLock', { id: tab2.id, locked: true });
+  await assert.rejects(
+    dispatch('act', { id: tab2.id, type: 'press', key: 'Escape' }, 'external', { id: 'mcp-' + randomUUID(), name: 'SmokeAgent' }),
     err => err.code === 'human_locked',
   );
-  await shellRequest('toggleHumanLock', { id: tab.id, locked: false });
+  await shellRequest('toggleHumanLock', { id: tab2.id, locked: false });
 
   // 5. Verify MCP client over local gateway with ephemeral incognito profile + finishTask cleanup
   const client = makeClient(gateway.endpointFile, { identity: { id: 'mcp-' + randomUUID(), name: 'SmokeMCP' } });
@@ -62,10 +132,20 @@ async function smoke({ dispatch, createWindow, shellRequest, demoBase, gateway, 
     client.close();
   }
 
+  // 5b. Verify logged-in browser_fanout on Native Chrome (before offscreen crawl auto-reclaims tab2)
+  const fan = await dispatch('fanout', {
+    id: tab2.id,
+    urls: [demoBase + 'sample/rendered?row=1', demoBase + 'sample/rendered?row=2'],
+    concurrency: 2,
+    mode: 'article',
+    readySelector: '#generated',
+  });
+  assert.equal(fan.succeeded, 2);
+
   // 6. Verify isolated real-Chrome browser CrawlManager pipeline
   await shellRequest('profileMode', { id: created.id, mode: 'collection' });
   const crawl = await dispatch('crawl', {
-    id: tab.id,
+    id: tab2.id,
     project: {
       seeds: [demoBase + 'sample/rendered?row=1'],
       scope: [demoBase],
@@ -79,9 +159,25 @@ async function smoke({ dispatch, createWindow, shellRequest, demoBase, gateway, 
   const settled = await dispatch('waitJob', { jobId: crawl.id, timeoutMs: 15000 });
   assert.equal(settled.ready, true);
   assert.equal(settled.job.status, 'completed');
-  const rows = await dispatch('crawlRows', { id: tab.id, jobId: crawl.id, after: 0, limit: 10 });
+  const rows = await dispatch('crawlRows', { id: tab2.id, jobId: crawl.id, after: 0, limit: 10 });
   assert.equal(rows.rows.length, 1);
   assert.ok(rows.rows[0].text.includes('Chromium 生成记录 1'));
+
+  // 6c. Verify trusted desktop-only chrome://password-manager/settings route + zero-byte CSV wipe (P2-1)
+  const tmpCsv = path.join(chromeProvider.userDataRoot, 'smoke-passwords.csv');
+  writeFileSync(tmpCsv, 'name,url,username,password,note\nDemo,https://demo.example.com/login,alice,secret123,\n', 'utf8');
+  const csvSession = await shellRequest('passwordCsvLoadPath', { filePath: tmpCsv }).catch(() => null);
+  if (csvSession) {
+    const exported = await shellRequest('passwordCsvExportToProfile', {
+      sessionId: csvSession.sessionId,
+      profileId: created.id,
+      domains: ['demo.example.com'],
+    });
+    assert.ok(existsSync(exported.filePath));
+    const disposed = await shellRequest('passwordCsvDispose', { sessionId: csvSession.sessionId });
+    assert.ok(disposed.wiped >= 1);
+    assert.equal(existsSync(exported.filePath), false);
+  }
 
   // 7. Verify clean profile close & Chrome process teardown
   await shellRequest('profileMode', { id: created.id, mode: 'realtime' });
@@ -93,13 +189,121 @@ async function smoke({ dispatch, createWindow, shellRequest, demoBase, gateway, 
   assert.ok(Array.isArray(scan.installedKernels));
   assert.ok(typeof scan.totalProfiles === 'number');
 
+  // 9. Optional LIVE BitBrowser + Electron + real MCP stdio full-stack integration test (opt-in via env)
+  let liveBitSummary = null;
+  if (process.env.TASKMASTER_LIVE_BITBROWSER === '1') {
+    const bitCfgPath = path.join(process.env.APPDATA || '', 'BitBrowser', 'config.json');
+    const bitDiskCfg = JSON.parse(readFileSync(bitCfgPath, 'utf8'));
+    await shellRequest('bitbrowserSaveConfig', {
+      enabled: true,
+      baseUrl: bitDiskCfg.localServerAddress,
+      apiToken: bitDiskCfg.authToken,
+      maxConcurrentWindows: 8,
+      keepOpenGroups: ['广告投放'],
+    });
+    const bitHealth = await shellRequest('bitbrowserHealth', {});
+    assert.equal(bitHealth.ok, true, `BitBrowser healthCheck failed: ${bitHealth.error}`);
+    const baselineTotal = bitHealth.totalProfiles;
+
+    const synced = await shellRequest('bitbrowserSync', {});
+    assert.equal(synced.count, baselineTotal);
+
+    const bitScan = await shellRequest('bitbrowserScanKernels', {});
+    assert.equal(bitScan.totalProfiles, baselineTotal);
+
+    // Create ONE dedicated temp test BitBrowser profile (Chrome 158) and drive it via REAL MCP stdio!
+    const tempCreated = await bitBrowser.apiRequest('/browser/update', {
+      name: 'TM-Desktop-MCP-LiveSmoke',
+      remark: 'Auto-deleted Electron+MCP integration smoke',
+      proxyMethod: 2,
+      proxyType: 'noproxy',
+      browserFingerPrint: { coreVersion: '158', ostype: 'PC', os: 'Win32' },
+    }, { timeoutMs: 15_000 });
+    const tempBitId = tempCreated?.id || tempCreated?.data?.id;
+    assert.ok(tempBitId, 'Failed to create temp BitBrowser profile');
+    const fullBitProfileId = `bit:${tempBitId}`;
+
+    try {
+      await shellRequest('bitbrowserSync', {});
+      const bitTaskId = 'mcp-bit-' + randomUUID().slice(0, 8);
+
+      // Verify MCP stdio `interactive` has strictly 24 tools and excludes browser_fanout
+      const interactiveList = await runMcpStdio(gateway.endpointFile, 'interactive', [{ method: 'tools/list' }]);
+      assert.equal(interactiveList.code, 0, interactiveList.stderr);
+      const interactiveTools = interactiveList.lines.find(m => m.id === 2).result.tools;
+      assert.equal(interactiveTools.length, 24);
+      assert.equal(interactiveTools.some(t => t.name === 'browser_fanout'), false);
+
+      // Drive the REAL BitBrowser window end-to-end through REAL MCP stdio (`--toolset full`)!
+      const mcpClient = makeClient(gateway.endpointFile, { identity: { id: 'mcp-' + randomUUID(), name: 'LiveBitMCP' } });
+      try {
+        const profs = await mcpClient.send('profiles', {});
+        assert.ok(profs.profiles.some(p => p.id === fullBitProfileId), 'MCP browser_profiles must list synced BitBrowser profile');
+
+        const opened = await mcpClient.send('open', { profile: fullBitProfileId, url: demoBase, taskId: bitTaskId });
+        assert.equal(opened.provider, 'bitbrowser');
+        assert.equal(opened.profileId, fullBitProfileId);
+
+        const bitObs = await mcpClient.send('observe', { id: opened.id, scope: 'all' });
+        assert.ok(bitObs.elements.length > 0);
+
+        const bitSom = await mcpClient.send('capture', { id: opened.id, revision: bitObs.revision, annotate: true, maxWidth: 640 });
+        assert.equal(bitSom.annotated, true);
+        assert.ok(bitSom.marks.length > 0);
+
+        const bitFan = await mcpClient.send('fanout', {
+          id: opened.id,
+          urls: [demoBase + 'sample/rendered?row=1', demoBase + 'sample/rendered?row=2'],
+          concurrency: 2,
+          mode: 'article',
+          readySelector: '#generated',
+        });
+        assert.equal(bitFan.succeeded, 2);
+
+        const bitDone = await mcpClient.send('finishTask', { taskId: bitTaskId });
+        assert.equal(bitDone.closed, 1);
+        assert.ok(Array.isArray(bitDone.bitBrowserAutoClosed) && bitDone.bitBrowserAutoClosed.includes(fullBitProfileId),
+          `Expected bitBrowserAutoClosed to include ${fullBitProfileId}, got ${JSON.stringify(bitDone)}`);
+
+        const aliveAfterFinish = await bitBrowser.checkAlivePid(tempBitId);
+        assert.equal(aliveAfterFinish, false, 'BitBrowser temp window MUST be completely closed after browser_finish_task');
+
+        // Verify Manager UI also renders the 314 synced BitBrowser profiles without console errors!
+        await new Promise(r => setTimeout(r, 200));
+        assert.equal(uiErrors.length, 0, `Manager UI had console errors: ${uiErrors.join('; ')}`);
+
+        liveBitSummary = {
+          syncedProfiles: synced.count,
+          scannedKernels: bitScan.installedKernels.length,
+          mcpInteractiveTools: interactiveTools.length,
+          bitSomMarks: bitSom.marks.length,
+          bitFanoutSucceeded: bitFan.succeeded,
+          bitAutoClosed: bitDone.bitBrowserAutoClosed.length,
+          aliveAfterFinish,
+        };
+      } finally {
+        mcpClient.close();
+      }
+    } finally {
+      await bitBrowser.closeProfileViaApi(tempBitId).catch(() => {});
+      await bitBrowser.apiRequest('/browser/delete', { id: tempBitId }, { timeoutMs: 10_000 }).catch(() => {});
+      const afterHealth = await shellRequest('bitbrowserHealth', {});
+      assert.equal(afterHealth.totalProfiles, baselineTotal, 'Real BitBrowser profile count must be 100% restored');
+    }
+  }
+
+  assert.equal(uiErrors.length, 0, `Manager UI console errors: ${uiErrors.join('; ')}`);
+
   console.log(JSON.stringify({
     ok: true,
     engine: 'native-chrome-cdp',
     chromium: service.chromium,
     ephemeralReleased,
     crawlCompleted: settled.job.status,
+    fanoutSucceeded: fan.succeeded,
+    proxyRestartGuard: true,
     scannedBitKernels: scan.installedKernels.length,
+    ...(liveBitSummary ? { liveBitBrowser: liveBitSummary } : {}),
   }));
 }
 

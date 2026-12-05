@@ -215,9 +215,15 @@ async function runTenPointCdpProbe(browserConnection) {
       record('input', '原生键鼠与文本输入', false, error.message);
     }
 
-    // 6. Screenshot & viewport override
+    // 6. Screenshot & viewport override (bringToFront ensures legacy Chrome 104/105 creates a compositor frame)
     try {
-      const shot = await page.sendCommand('Page.captureScreenshot', { format: 'jpeg', quality: 50, fromSurface: true });
+      await page.bringToFront().catch(() => {});
+      let shot;
+      try {
+        shot = await page.transport.send('Page.captureScreenshot', { format: 'jpeg', quality: 50, fromSurface: true }, page.sessionId, 6000);
+      } catch {
+        shot = await page.transport.send('Page.captureScreenshot', { format: 'jpeg', quality: 50 }, page.sessionId, 6000);
+      }
       await page.sendCommand('Emulation.setDeviceMetricsOverride', { width: 800, height: 600, deviceScaleFactor: 1, mobile: false });
       await page.sendCommand('Emulation.clearDeviceMetricsOverride');
       record('visual', '视觉截图与视口模拟', typeof shot?.data === 'string' && shot.data.length > 100, `jpegBase64=${shot?.data?.length ?? 0}`);

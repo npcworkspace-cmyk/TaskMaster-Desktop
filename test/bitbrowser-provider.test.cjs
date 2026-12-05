@@ -40,8 +40,18 @@ test('BitBrowserProvider handles pagination, 429 backoff, auto-close policy, kee
     }
 
     res.writeHead(200, { 'Content-Type': 'application/json' });
-    if (req.url === '/browser/pids/alive') {
+    if (req.url === '/browser/pids/all') {
       res.end(JSON.stringify({ success: true, data: alivePids }));
+      return;
+    }
+    if (req.url === '/browser/pids/alive') {
+      if (!Array.isArray(body.ids)) {
+        res.end(JSON.stringify({ success: false, msg: 'ids参数为数组必传' }));
+        return;
+      }
+      const subset = {};
+      for (const id of body.ids) if (alivePids[id]) subset[id] = alivePids[id];
+      res.end(JSON.stringify({ success: true, data: subset }));
       return;
     }
     if (req.url === '/browser/list') {
@@ -220,6 +230,16 @@ test('BitBrowserProvider bridges end-to-end onto a real Chrome CDP WebSocket', a
       bit.detachAll();
       await new Promise(resolve => mockBitApi.close(resolve));
     }
+
+    // Verify logged-out BitBrowser Local API response maps to bitbrowser_logged_out
+    const loggedOutBit = new BitBrowserProvider({
+      minIntervalMs: 0,
+      fetchImpl: async () => ({ status: 200, json: async () => ({ success: false, msg: 'Login out！' }) }),
+    });
+    await assert.rejects(
+      () => loggedOutBit.apiRequest('/browser/list', {}),
+      err => err.code === 'bitbrowser_logged_out',
+    );
   } finally {
     await chromeProvider.shutdownAll();
     try { rmSync(scratch, { recursive: true, force: true }); } catch {}
