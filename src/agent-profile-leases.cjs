@@ -1,7 +1,7 @@
 'use strict';
 
 const PROFILE_LEASE_ACTIONS = new Set(['act', 'batch', 'setViewport', 'requestVerification', 'resumeVerification',
-  'requestCollection', 'submitJob', 'resumeJob', 'rerunScript', 'crawl']);
+  'requestCollection', 'submitJob', 'resumeJob', 'rerunScript', 'crawl', 'fanout']);
 
 function createAgentProfileLeases() {
   const profiles = new Map();

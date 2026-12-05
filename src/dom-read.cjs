@@ -199,12 +199,21 @@ function readTable({ selector = '', offset = 0, limit = 100 } = {}) {
   let dataRows = allRows;
   const headerCells = allRows[0].querySelectorAll('th,[role="columnheader"]');
   if (headerCells.length) {
-    headers = Array.from(headerCells).map((c, idx) => clean(c.innerText) || `col_${idx + 1}`);
+    const seen = new Map();
+    headers = Array.from(headerCells).map((c, idx) => {
+      const base = clean(c.innerText) || `col_${idx + 1}`;
+      const count = (seen.get(base) || 0) + 1;
+      seen.set(base, count);
+      return count === 1 ? base : `${base} (${count})`;
+    });
     dataRows = allRows.slice(1);
   } else {
-    const firstCells = allRows[0].querySelectorAll('td,[role="cell"],[role="gridcell"]');
-    headers = Array.from(firstCells).map((c, idx) => clean(c.innerText) || `col_${idx + 1}`);
-    dataRows = allRows.slice(1);
+    const maxCols = allRows.reduce(
+      (max, row) => Math.max(max, row.querySelectorAll('td,th,[role="cell"],[role="gridcell"],[role="rowheader"]').length),
+      0,
+    );
+    headers = Array.from({ length: maxCols }, (_, idx) => `col_${idx + 1}`);
+    dataRows = allRows;
   }
 
   const rows = [];

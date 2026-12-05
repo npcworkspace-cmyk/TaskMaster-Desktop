@@ -194,6 +194,7 @@ async function loadProfileProxies(filename, safeStorage, { sessionFor, allowLoop
   request = fetch, exitUrl = PROXY_EXIT_URL, requestExit = fetchProxyExit, onStatusChange = () => {} }) {
   const store = await openProfileData(filename, () => [], validRecords);
   const workspaces = new Map();
+  const bridgeStates = new Map();
   const appliedSessions = new WeakSet();
   const find = (records, profileId) => records.find(record => record.profileId === profileId);
 
@@ -220,6 +221,21 @@ async function loadProfileProxies(filename, safeStorage, { sessionFor, allowLoop
 
   function status(profileId) {
     const record = find(store.get(), profileId);
+    const bridge = bridgeStates.get(profileId);
+    if (bridge) {
+      const active = Boolean(bridge.active);
+      return {
+        mode: record?.mode ?? 'system',
+        protocol: record?.protocol ?? 'http',
+        configured: Boolean(record),
+        hasCredentials: record?.hasCredentials === true,
+        inUse: active,
+        active,
+        egressStatus: active ? bridge.egressStatus : 'inactive',
+        egress: active && bridge.egress ? { ...bridge.egress } : null,
+        restartRequired: Boolean(bridge.restartRequired),
+      };
+    }
     const workspace = workspaces.get(profileId);
     const active = Boolean(workspace?.endpoint && !workspace.closing);
     // Display the routing choice without returning any link, endpoint or credentials to the shell.
@@ -294,11 +310,13 @@ async function loadProfileProxies(filename, safeStorage, { sessionFor, allowLoop
   }
 
   function release(profileId) {
+    const hadBridge = bridgeStates.delete(profileId);
+    if (hadBridge) notify(profileId);
     const workspace = workspaces.get(profileId);
     if (!workspace) return Promise.resolve();
     if (workspace.closing) return workspace.closing;
-    workspace.closing = workspace.ready.catch(() => {}).then(async () => {
-      if (workspace.endpoint) await workspace.session.closeAllConnections();
+    workspace.closing = Promise.resolve(workspace.ready).catch(() => {}).then(async () => {
+      if (workspace.endpoint) await workspace.session?.closeAllConnections?.();
     }).catch(() => {}).finally(() => {
       workspaces.delete(profileId);
       if (workspace.endpoint) notify(profileId);
@@ -375,33 +393,61 @@ async function loadProfileProxies(filename, safeStorage, { sessionFor, allowLoop
       const inst = chromeProvider?.getInstance(profileId);
       if (inst?.bridge) {
         inst.bridge.updateUpstream(upstream);
+        inst.proxyRestartRequired = false;
         const exit = await probeBridgeExit(inst.bridge.port, exitProbeOpts);
-        let workspace = workspaces.get(profileId);
-        if (!workspace) {
-          workspace = { endpoint: upstream, secret: find(store.get(), profileId)?.secret ?? null, egressStatus: 'checking' };
-          workspaces.set(profileId, workspace);
-        }
-        workspace.endpoint = upstream;
-        workspace.egress = exit.ok ? { ip: exit.ip, country: exit.country } : null;
-        workspace.egressStatus = exit.ok ? 'ready' : 'unavailable';
+        bridgeStates.set(profileId, {
+          active: true,
+          endpoint: upstream,
+          secret: find(store.get(), profileId)?.secret ?? null,
+          egress: exit.ok ? { ip: exit.ip, country: exit.country } : null,
+          egressStatus: exit.ok ? 'ready' : 'unavailable',
+          restartRequired: false,
+        });
         notify(profileId);
         return { rotated: true, liveHotSwap: true, exit };
       }
       return { rotated: true, liveHotSwap: false, upstream: { scheme: upstream.scheme, host: upstream.host, port: upstream.port } };
     },
-    recordBridgeEgress(profileId, exit) {
-      let workspace = workspaces.get(profileId);
-      if (!workspace) {
-        workspace = { endpoint: null, secret: find(store.get(), profileId)?.secret ?? null, egressStatus: 'inactive' };
-        workspaces.set(profileId, workspace);
-      }
-      workspace.egress = exit?.ok ? { ip: exit.ip, country: exit.country } : null;
-      workspace.egressStatus = exit?.ok ? 'ready' : 'unavailable';
+    attachBridge(profileId, upstream) {
+      const existing = bridgeStates.get(profileId);
+      bridgeStates.set(profileId, {
+        active: Boolean(upstream),
+        endpoint: upstream || null,
+        secret: find(store.get(), profileId)?.secret ?? null,
+        egress: existing?.egress || null,
+        egressStatus: upstream ? (existing?.egress ? 'ready' : 'checking') : 'inactive',
+        restartRequired: false,
+      });
       notify(profileId);
     },
-    // Bulk save static proxies with per-row target profileId + hot-update running bridges.
+    recordBridgeEgress(profileId, exit) {
+      const existing = bridgeStates.get(profileId);
+      bridgeStates.set(profileId, {
+        active: true,
+        endpoint: existing?.endpoint || null,
+        secret: find(store.get(), profileId)?.secret ?? null,
+        egress: exit?.ok ? { ip: exit.ip, country: exit.country } : null,
+        egressStatus: exit?.ok ? 'ready' : 'unavailable',
+        restartRequired: Boolean(existing?.restartRequired),
+      });
+      notify(profileId);
+    },
+    markBridgeRestartRequired(profileId, required = true) {
+      const existing = bridgeStates.get(profileId);
+      bridgeStates.set(profileId, {
+        active: Boolean(existing?.active),
+        endpoint: existing?.endpoint || null,
+        secret: existing?.secret ?? null,
+        egress: existing?.egress || null,
+        egressStatus: existing?.egressStatus || 'inactive',
+        restartRequired: Boolean(required),
+      });
+      notify(profileId);
+    },
+    // Bulk save static proxies with per-row target profileId + hot-update running bridges or enforce restart when switching system<->proxy.
     async saveBatchStatic(assignments = [], chromeProvider = null) {
       const saved = [];
+      const restartRequiredIds = [];
       for (const row of assignments) {
         if (!isProfileId(row?.profileId)) continue;
         await this.save({
@@ -413,13 +459,25 @@ async function loadProfileProxies(filename, safeStorage, { sessionFor, allowLoop
           password: row.password || '',
           clearCredentials: !row.username,
         });
-        if (chromeProvider?.getInstance(row.profileId)?.bridge) {
-          const upstream = await this.resolveUpstream(row.profileId).catch(() => null);
-          if (upstream) chromeProvider.updateProfileProxy(row.profileId, upstream);
+        const inst = chromeProvider?.getInstance(row.profileId);
+        if (inst) {
+          if (inst.bridge) {
+            const upstream = await this.resolveUpstream(row.profileId).catch(() => null);
+            if (upstream) {
+              chromeProvider.updateProfileProxy(row.profileId, upstream);
+              inst.proxyRestartRequired = false;
+              this.attachBridge(row.profileId, upstream);
+            }
+          } else {
+            // Running system-mode Chrome has no proxy bridge -> require restart before further navigation!
+            inst.proxyRestartRequired = true;
+            this.markBridgeRestartRequired(row.profileId, true);
+            restartRequiredIds.push(row.profileId);
+          }
         }
         saved.push(row.profileId);
       }
-      return { count: saved.length, profileIds: saved };
+      return { count: saved.length, profileIds: saved, restartRequiredIds };
     },
     credentialsFor(browserSession, details, authInfo) {
       if (!authInfo?.isProxy || details?.firstAuthAttempt === false || !browserSession) return undefined;

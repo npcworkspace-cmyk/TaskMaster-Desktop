@@ -53,30 +53,56 @@ function browserCrawlError(code, message, extra = {}) {
 // Isolated real-Chrome incognito browser crawler implementing the CrawlBrowserPool contract.
 // Never shares cookies or logins with any user Profile.
 class ChromeCrawlBrowserPool {
-  constructor({ chromeProvider, limit = 6, verificationWaitMs = MAX_VERIFICATION_WATCH_MS } = {}) {
+  constructor({ chromeProvider, limit = 6, verificationWaitMs = MAX_VERIFICATION_WATCH_MS, headless = true, presentVerification = null } = {}) {
     this.chromeProvider = chromeProvider;
     this.limit = limit;
     this.verificationWaitMs = verificationWaitMs;
-    this.jobContexts = new Map(); // jobId -> { browserContextId, activeCount }
-    this.pendingConfirmations = new Map();
+    this.headless = headless;
+    this.presentVerification = typeof presentVerification === 'function' ? presentVerification : null;
+    this.jobContexts = new Map(); // jobId -> { host, browserContextId, activeCount, controllers }
+    this.jobContextsPending = new Map(); // jobId -> Promise
+    this.pendingConfirmations = new Map(); // jobId -> { verify, resolve }
     this.closed = false;
   }
 
   async ensureJobContext(jobId) {
-    let ctx = this.jobContexts.get(jobId);
-    if (ctx) return ctx;
-    const host = await this.chromeProvider.ensureEphemeralHost({ headless: true });
-    const { browserContextId } = await host.conn.send('Target.createBrowserContext', { disposeOnDetach: true });
-    ctx = { host, browserContextId, activeCount: 0, controllers: new Set() };
-    this.jobContexts.set(jobId, ctx);
-    return ctx;
+    const existing = this.jobContexts.get(jobId);
+    if (existing) return existing;
+    if (this.jobContextsPending.has(jobId)) return this.jobContextsPending.get(jobId);
+
+    const leaseKey = `crawl:${jobId}`;
+    this.chromeProvider.acquireEphemeralHostLease?.(leaseKey);
+    const pending = (async () => {
+      try {
+        const host = await this.chromeProvider.ensureEphemeralHost({ headless: this.headless });
+        const { browserContextId } = await host.conn.send('Target.createBrowserContext', { disposeOnDetach: true });
+        if (this.closed) {
+          await host.conn.send('Target.disposeBrowserContext', { browserContextId }).catch(() => {});
+          throw new Error('浏览器采集服务正在关闭。');
+        }
+        const ctx = { host, browserContextId, activeCount: 0, controllers: new Set(), leaseKey };
+        this.jobContexts.set(jobId, ctx);
+        return ctx;
+      } catch (error) {
+        await this.chromeProvider.releaseEphemeralHostLease?.(leaseKey).catch?.(() => {});
+        throw error;
+      }
+    })().finally(() => {
+      this.jobContextsPending.delete(jobId);
+    });
+    this.jobContextsPending.set(jobId, pending);
+    return pending;
   }
 
-  confirmVerification(jobId) {
-    const confirm = this.pendingConfirmations.get(jobId);
-    if (!confirm) return false;
-    this.pendingConfirmations.delete(jobId);
-    confirm();
+  async confirmVerification(jobId) {
+    const entry = this.pendingConfirmations.get(jobId);
+    if (!entry) return false;
+    const cleared = await entry.verify().catch(() => false);
+    if (!cleared) return false;
+    if (this.pendingConfirmations.get(jobId) === entry) {
+      this.pendingConfirmations.delete(jobId);
+    }
+    entry.resolve();
     return true;
   }
 
@@ -90,6 +116,16 @@ class ChromeCrawlBrowserPool {
     if (!['fast', 'cautious'].includes(strategy)) throw new Error('Unknown browser crawl strategy.');
     signal?.throwIfAborted();
 
+    const isUrlAllowed = candidateUrl => {
+      if (!candidateUrl || candidateUrl === 'about:blank') return true;
+      return typeof inScope === 'function'
+        ? Boolean(inScope(candidateUrl))
+        : (!Array.isArray(scope) || !scope.length || withinScope(candidateUrl, scope));
+    };
+    if (!isUrlAllowed(url)) {
+      throw new Error('Crawler browser navigation left the requested scope.');
+    }
+
     const ctx = await this.ensureJobContext(jobId);
     const localAbort = new AbortController();
     ctx.controllers.add(localAbort);
@@ -102,8 +138,22 @@ class ChromeCrawlBrowserPool {
 
     let status = 200;
     let mediaBlocked = false;
+    let outOfScopeError = null;
+    let fetchEnabled = false;
     const onCdpMsg = (_ev, method, params = {}, sid) => {
       if (sid) return;
+      if (method === 'Fetch.requestPaused' && params.requestId) {
+        const isMainDoc = params.resourceType === 'Document'
+          && (!params.frameId || !page._mainFrameId || params.frameId === page._mainFrameId);
+        const reqUrl = params.request?.url || '';
+        if (isMainDoc && !isUrlAllowed(reqUrl)) {
+          outOfScopeError = new Error('Crawler browser navigation left the requested scope.');
+          void page.sendCommand('Fetch.failRequest', { requestId: params.requestId, errorReason: 'Aborted' }).catch(() => {});
+          return;
+        }
+        void page.sendCommand('Fetch.continueRequest', { requestId: params.requestId }).catch(() => {});
+        return;
+      }
       if (method === 'Network.responseReceived' && params.type === 'Document' && params.response) {
         status = params.response.status || status;
         const headers = params.response.headers || {};
@@ -122,37 +172,63 @@ class ChromeCrawlBrowserPool {
         await page.sendCommand('Network.setBlockedURLs', { urls: FAST_MEDIA_BLOCK_PATTERNS }).catch(() => {});
       }
       page.debugger.on('message', onCdpMsg);
+      await page.sendCommand('Fetch.enable', {
+        patterns: [{ resourceType: 'Document', requestStage: 'Request' }],
+      });
+      fetchEnabled = true;
 
       const loadTimeout = Math.min(effectiveTimeout, 30_000);
-      await Promise.race([
-        page.loadURL(url, { timeoutMs: loadTimeout }),
-        new Promise((_, reject) => {
-          combinedSignal.addEventListener('abort', () => reject(combinedSignal.reason), { once: true });
-        }),
-      ]);
+      try {
+        await Promise.race([
+          page.loadURL(url, { timeoutMs: loadTimeout }),
+          new Promise((_, reject) => {
+            combinedSignal.addEventListener('abort', () => reject(combinedSignal.reason), { once: true });
+          }),
+        ]);
+      } catch (err) {
+        if (outOfScopeError) throw outOfScopeError;
+        throw err;
+      }
+      if (outOfScopeError) throw outOfScopeError;
       combinedSignal.throwIfAborted();
 
       const visited = page.getURL();
-      const allowed = typeof inScope === 'function' ? inScope(visited)
-        : (!Array.isArray(scope) || !scope.length || withinScope(visited, scope));
-      if (!allowed) {
+      if (!isUrlAllowed(visited)) {
         throw new Error('Crawler browser navigation left the requested scope.');
       }
 
       const entry = { view: { webContents: page }, navigationVersion: 1 };
       const origin = new URL(visited).origin;
-      const sample = await observeVerification(entry, origin, readySelector ? { challengeSelector: ':not(*)', readySelector } : undefined).catch(() => null);
-      if (sample?.challenge && onVerification) {
+      const watch = readySelector ? { challengeSelector: ':not(*)', readySelector } : undefined;
+      const sample = await observeVerification(entry, origin, watch).catch(() => null);
+      if (sample?.challenge) {
+        const interactiveAvailable = ctx.host.launchMode !== 'headless' || Boolean(this.presentVerification);
+        if (!interactiveAvailable || !onVerification) {
+          throw browserCrawlError(
+            'verification_unavailable',
+            '无头浏览器采集遇到人工验证，无法在后台窗口交互完成；请改用可见 Profile 或前台标签完成验证。',
+            { url: visited },
+          );
+        }
+        await page.bringToFront().catch(() => {});
+        await this.presentVerification?.({ jobId, page, url: visited });
         const settled = Promise.withResolvers();
         let observer;
-        const confirm = () => settled.resolve();
+        const confirmEntry = {
+          verify: async () => {
+            if (page.isDestroyed()) return false;
+            const current = await observeVerification(entry, origin, watch).catch(() => null);
+            return Boolean(current && !current.challenge && current.ready !== false);
+          },
+          resolve: () => settled.resolve(),
+        };
         onVerification({ url: visited, state: 'waiting' });
         observer = startVerificationWatch({
-          probe: () => observeVerification(entry, origin).catch(() => undefined),
+          probe: () => observeVerification(entry, origin, watch).catch(() => undefined),
           maxWaitMs: this.verificationWaitMs,
           onReady: () => settled.resolve(),
           onExpired: () => {
-            this.pendingConfirmations.set(jobId, confirm);
+            this.pendingConfirmations.set(jobId, confirmEntry);
             onVerification({ url: visited, state: 'expired' });
           },
         });
@@ -166,7 +242,7 @@ class ChromeCrawlBrowserPool {
           onVerification({ url: visited, state: 'cleared' });
         } finally {
           observer?.stop();
-          if (this.pendingConfirmations.get(jobId) === confirm) this.pendingConfirmations.delete(jobId);
+          if (this.pendingConfirmations.get(jobId) === confirmEntry) this.pendingConfirmations.delete(jobId);
         }
       }
 
@@ -190,6 +266,7 @@ class ChromeCrawlBrowserPool {
       localAbort.abort();
       ctx.controllers.delete(localAbort);
       page.debugger.off('message', onCdpMsg);
+      if (fetchEnabled) await page.sendCommand('Fetch.disable').catch(() => {});
       await page.releaseNetworkDomain().catch(() => {});
       await ctx.host.conn.send('Target.closeTarget', { targetId: page.targetId }).catch(() => {});
     }
@@ -205,6 +282,9 @@ class ChromeCrawlBrowserPool {
     ctx.controllers.clear();
     if (ctx.host?.conn.isOpen()) {
       void ctx.host.conn.send('Target.disposeBrowserContext', { browserContextId: ctx.browserContextId }).catch(() => {});
+    }
+    if (ctx.leaseKey) {
+      void this.chromeProvider.releaseEphemeralHostLease?.(ctx.leaseKey);
     }
   }
 

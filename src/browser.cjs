@@ -8,6 +8,7 @@ const { tmpdir } = require('node:os');
 const path = require('node:path');
 const { isAbsolute } = path;
 const { setTimeout: delay } = require('node:timers/promises');
+const { Parser: HtmlParser } = require('htmlparser2');
 const { PageSignals } = require('./page-signals.cjs');
 const { FrameSessions, flattenFrames } = require('./frame-sessions.cjs');
 const { loadWithinDeadline } = require('./navigation-admission.cjs');
@@ -578,21 +579,28 @@ function downloadObserver(contents, expected, notify) {
     if (record.state === 'completed' || record.state === 'canceled') {
       target.state = record.state === 'completed' ? 'completed' : 'cancelled';
       if (record.state === 'completed') {
-        const dir = contents.downloadDir;
-        if (dir && isAbsolute(dir)) {
-          const guidFile = path.join(dir, record.guid);
-          const directFile = path.join(dir, target.name);
-          let finalPath = null;
-          if (existsSync(guidFile)) {
-            const dest = uniqueDownloadTarget(dir, target.name);
-            try { renameSync(guidFile, dest); finalPath = dest; }
-            catch { finalPath = guidFile; }
-          } else if (existsSync(directFile)) {
-            finalPath = directFile;
-          }
-          if (finalPath) {
-            target.path = finalPath;
-            try { target.bytes = statSync(finalPath).size; } catch {}
+        if (typeof record.savedPath === 'string' && isAbsolute(record.savedPath)) {
+          target.path = record.savedPath;
+          if (typeof record.savedName === 'string' && record.savedName) target.name = record.savedName.slice(0, 256);
+          if (Number.isSafeInteger(record.bytes) && record.bytes >= 0) target.bytes = record.bytes;
+          else { try { target.bytes = statSync(record.savedPath).size; } catch {} }
+        } else {
+          const dir = contents.downloadDir;
+          if (dir && isAbsolute(dir)) {
+            const guidFile = path.join(dir, record.guid);
+            const directFile = path.join(dir, target.name);
+            let finalPath = null;
+            if (existsSync(guidFile)) {
+              const dest = uniqueDownloadTarget(dir, target.name);
+              try { renameSync(guidFile, dest); finalPath = dest; }
+              catch { finalPath = guidFile; }
+            } else if (existsSync(directFile)) {
+              finalPath = directFile;
+            }
+            if (finalPath) {
+              target.path = finalPath;
+              try { target.bytes = statSync(finalPath).size; } catch {}
+            }
           }
         }
         if (target.bytes === undefined && Number.isSafeInteger(record.receivedBytes) && record.receivedBytes >= 0) {
@@ -631,13 +639,94 @@ function downloadObserver(contents, expected, notify) {
   };
 }
 
+const SAFE_HTML_TAGS = new Set([
+  'p', 'br', 'div', 'span', 'b', 'strong', 'i', 'em', 'u', 's', 'del',
+  'ul', 'ol', 'li', 'blockquote', 'pre', 'code', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6',
+  'a', 'table', 'thead', 'tbody', 'tr', 'th', 'td', 'hr',
+]);
+const VOID_HTML_TAGS = new Set(['br', 'hr']);
+const DROP_SUBTREE_HTML_TAGS = new Set([
+  'script', 'style', 'iframe', 'object', 'embed', 'svg', 'math', 'template', 'noscript', 'textarea', 'title',
+]);
+
+function escapeHtmlText(text) {
+  return String(text || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+}
+
+function escapeHtmlAttr(value) {
+  return escapeHtmlText(value).replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+}
+
+function safePasteHref(raw) {
+  if (typeof raw !== 'string') return '';
+  const cleaned = raw.replace(/[\x00-\x1f\x7f]+/g, '').trim();
+  if (!cleaned || cleaned.length > 2048) return '';
+  if (/^mailto:[^\s@/?#]+@[^\s@/?#]+/i.test(cleaned)) return cleaned;
+  if (/^tel:[+\d().\s-]{3,56}$/i.test(cleaned)) return cleaned;
+  try {
+    const parsed = new URL(cleaned);
+    if (parsed.protocol === 'https:' || parsed.protocol === 'http:') return parsed.href;
+  } catch {}
+  return '';
+}
+
 function sanitizeHtmlFragment(html) {
-  let clean = String(html || '').slice(0, 100_000);
-  clean = clean.replace(/<(script|style|iframe|object|embed|link|meta|base)\b[^>]*>[\s\S]*?<\/\1>/gi, '');
-  clean = clean.replace(/<(script|style|iframe|object|embed|link|meta|base)\b[^>]*\/?>/gi, '');
-  clean = clean.replace(/\s+on[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '');
-  clean = clean.replace(/(href|src)\s*=\s*(["']?)\s*(?:javascript|vbscript|data:text\/html):/gi, '$1=$2#blocked:');
-  return clean;
+  const source = String(html || '').slice(0, 100_000);
+  const out = [];
+  const openStack = [];
+  let dropDepth = 0;
+
+  const parser = new HtmlParser({
+    onopentag(rawName, attribs = {}) {
+      const name = String(rawName || '').toLowerCase();
+      if (DROP_SUBTREE_HTML_TAGS.has(name)) {
+        dropDepth++;
+        return;
+      }
+      if (dropDepth > 0 || !SAFE_HTML_TAGS.has(name)) return;
+
+      let attrStr = '';
+      if (name === 'a' && typeof attribs.href === 'string') {
+        const safeHref = safePasteHref(attribs.href);
+        if (safeHref) attrStr += ` href="${escapeHtmlAttr(safeHref)}"`;
+      } else if (name === 'td' || name === 'th') {
+        for (const key of ['colspan', 'rowspan']) {
+          const v = typeof attribs[key] === 'string' ? attribs[key].trim() : '';
+          if (/^[1-9]\d?$/.test(v)) attrStr += ` ${key}="${v}"`;
+        }
+      }
+
+      out.push(`<${name}${attrStr}>`);
+      if (!VOID_HTML_TAGS.has(name)) openStack.push(name);
+    },
+    ontext(text) {
+      if (dropDepth > 0) return;
+      out.push(escapeHtmlText(text));
+    },
+    onclosetag(rawName) {
+      const name = String(rawName || '').toLowerCase();
+      if (DROP_SUBTREE_HTML_TAGS.has(name)) {
+        if (dropDepth > 0) dropDepth--;
+        return;
+      }
+      if (dropDepth > 0 || VOID_HTML_TAGS.has(name) || !SAFE_HTML_TAGS.has(name)) return;
+      const idx = openStack.lastIndexOf(name);
+      if (idx === -1) return;
+      while (openStack.length > idx) {
+        out.push(`</${openStack.pop()}>`);
+      }
+    },
+  }, { decodeEntities: true, lowerCaseTags: true, lowerCaseAttributeNames: true });
+
+  parser.write(source);
+  parser.end();
+  while (openStack.length) {
+    out.push(`</${openStack.pop()}>`);
+  }
+  return out.join('');
 }
 
 function tsvToHtmlTable(tsv) {
@@ -1500,9 +1589,11 @@ class BrowserEngine {
     if (!condition.explicit || condition.targetText || condition.openedWindow) throw contextError('invalid_condition', 'Give a page observation condition.');
     const started = performance.now();
     const deadline = started + boundedNumber(timeoutMs ?? condition.timeoutMs, watch ? 180000 : 5000, 50, watch ? WATCH_MAX_MS : 180000);
-    if (condition.response && !condition.text && !condition.url && !condition.selector && !condition.download) {
-      let matchedResp = null;
-      const listener = params => {
+    let matchedResp = null;
+    let respListener = null;
+    let respAcquired = false;
+    if (condition.response) {
+      respListener = params => {
         if (matchedResp) return;
         const r = params.response || {};
         if (condition.response.urlIncludes && !String(r.url || '').includes(condition.response.urlIncludes)) return;
@@ -1511,12 +1602,16 @@ class BrowserEngine {
         matchedResp = { url: r.url, status: r.status, method: params.method || undefined };
         this.signals.changed();
       };
-      const acquired = typeof this.contents.acquireNetworkDomain === 'function';
-      if (acquired) await this.contents.acquireNetworkDomain();
+      respAcquired = typeof this.contents.acquireNetworkDomain === 'function';
+      if (respAcquired) await this.contents.acquireNetworkDomain();
       else await this.command('Network.enable').catch(() => {});
-      this.mutationListeners.add(listener);
-      try {
-        await this.signals.start();
+      this.mutationListeners.add(respListener);
+    }
+    const downloads = downloadObserver(this.contents, condition.download, () => this.signals.changed());
+    downloads.attach();
+    try {
+      await this.signals.start();
+      if (condition.response && !condition.text && !condition.url && !condition.selector && !condition.download) {
         while (!matchedResp && performance.now() < deadline) {
           signal?.throwIfAborted();
           const version = this.signals.version;
@@ -1529,16 +1624,8 @@ class BrowserEngine {
           snapshot: await this.observe({ limit, scope, since, frameId }),
           elapsedMs: Math.round(performance.now() - started),
         };
-      } finally {
-        this.mutationListeners.delete(listener);
-        if (acquired) await this.contents.releaseNetworkDomain().catch(() => {});
       }
-    }
-    const downloads = downloadObserver(this.contents, condition.download, () => this.signals.changed());
-    downloads.attach();
-    try {
-      await this.signals.start();
-      if (condition.selector && !condition.text && !condition.url && !condition.download) {
+      if (condition.selector && !condition.text && !condition.url && !condition.download && !condition.response) {
         let matched = false;
         do {
           signal?.throwIfAborted();
@@ -1563,6 +1650,7 @@ class BrowserEngine {
         signal?.throwIfAborted();
         const version = this.signals.version;
         matched = await this.enqueue(async () => {
+          if (condition.response && !matchedResp) return false;
           const page = await this.readCurrent(false, true, condition.frameId);
           const route = condition.frameId ? page.framesById.get(condition.frameId) : null;
           const text = condition.frameId ? page.textByFrame.get(condition.frameId) || '' : page.text;
@@ -1573,9 +1661,19 @@ class BrowserEngine {
         if (matched || performance.now() >= deadline) break;
         await this.pauseObservation(version, deadline, watch, signal);
       } while (performance.now() <= deadline);
-      return { ok: true, verified: matched, ...(downloads.current ? { download: downloads.current } : {}),
-        snapshot: await this.observe({ limit, scope, since, frameId }), elapsedMs: Math.round(performance.now() - started) };
-    } finally { downloads.close(); }
+      return {
+        ok: true,
+        verified: matched,
+        ...(matchedResp ? { response: matchedResp } : {}),
+        ...(downloads.current ? { download: downloads.current } : {}),
+        snapshot: await this.observe({ limit, scope, since, frameId }),
+        elapsedMs: Math.round(performance.now() - started),
+      };
+    } finally {
+      downloads.close();
+      if (respListener) this.mutationListeners.delete(respListener);
+      if (respAcquired) await this.contents.releaseNetworkDomain().catch(() => {});
+    }
   }
 
   async resolveCaptureRegion(options) {
@@ -2294,6 +2392,7 @@ class BrowserEngine {
         options.amount, options.frameId, options.waitFor, options.scope, options.limit, options.since, options.fullAfter,
         options.receiptOnly === true, options.match, options.checked, options.key, options.option, options.files,
         options.captureId, options.point, options.to, options.deltaX, options.deltaY, options.focusId, options.imagePath,
+        options.content, options.format, options.modifiers,
         owner?.sessionId, owner?.taskId]);
       const existing = this.actionReceipts.get(operationId);
       if (existing) {
@@ -3061,4 +3160,4 @@ class BrowserEngine {
   }
 }
 
-module.exports = { BrowserEngine };
+module.exports = { BrowserEngine, sanitizeHtmlFragment };

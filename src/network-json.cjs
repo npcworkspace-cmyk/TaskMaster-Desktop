@@ -103,6 +103,16 @@ function projectFields(data, pick) {
   return out;
 }
 
+const RAW_SECRET_KV = /\b(pass(?:word|wd|code)?|secret|credentials?|authorization|cookie|set[-_]?cookie|(?:access|refresh|id|auth|csrf|xsrf)[_-]?token|token|api[_-]?key|client[_-]?secret)\s*([:=])\s*(?:Bearer\s+)?("[^"]*"|'[^']*'|[^\s,&;}\]]+)/gi;
+const BEARER_TOKEN = /\bBearer\s+[A-Za-z0-9._~+/=-]{8,}\b/gi;
+
+function redactStreamText(raw) {
+  return String(raw || '')
+    .slice(0, 4096)
+    .replace(RAW_SECRET_KV, (_m, k, sep) => `${k}${sep}[已隐藏]`)
+    .replace(BEARER_TOKEN, 'Bearer [已隐藏]');
+}
+
 function compactData(body, bodyLimit = MAX_BODY, pick = null) {
   if (!body || body.base64Encoded !== false || typeof body.body !== 'string'
       || Buffer.byteLength(body.body) > bodyLimit) return null;
@@ -188,7 +198,7 @@ class NetworkJsonTap {
 
     const state = {
       prefix, origin: page.origin, allowedOrigin, allowSubdomains, pick, graphqlOperation, includeStreams,
-      bodyLimit, bufferLimit, page: page.href, pending: new Map(), reqOps: new Map(), wsUrls: new Map(),
+      bodyLimit, bufferLimit, page: page.href, pending: new Map(), reqOps: new Map(), wsUrls: new Map(), sseUrls: new Map(),
       records: [], hashes: new Set(), cursor: this.sequence, inFlight: 0, bytes: 0, enabled: false,
     };
     this.current = state;
@@ -244,6 +254,7 @@ class NetworkJsonTap {
     state.pending.clear();
     state.reqOps.clear();
     state.wsUrls.clear();
+    state.sseUrls.clear();
     state.records.length = 0;
     state.hashes.clear();
     if (disable && state.enabled && this.target.isAttached?.()) {
@@ -291,11 +302,22 @@ class NetworkJsonTap {
     }
     if (!state.enabled) return;
 
-    if (method === 'Network.requestWillBeSent' && params.requestId && state.graphqlOperation) {
-      const op = parseGraphqlOp(params.request);
-      if (op) {
-        state.reqOps.set(params.requestId, op);
-        if (state.reqOps.size > MAX_PENDING * 2) state.reqOps.delete(state.reqOps.keys().next().value);
+    if (method === 'Network.requestWillBeSent' && params.requestId) {
+      if (state.graphqlOperation) {
+        const op = parseGraphqlOp(params.request);
+        if (op) {
+          state.reqOps.set(params.requestId, op);
+          if (state.reqOps.size > MAX_PENDING * 2) state.reqOps.delete(state.reqOps.keys().next().value);
+        }
+      }
+      if (state.includeStreams && params.type === 'EventSource') {
+        if (params.frameId === state.frameId && params.loaderId === state.loaderId) {
+          const matched = matchingUrl(params.request?.url, state);
+          if (matched) state.sseUrls.set(params.requestId, matched);
+          else state.sseUrls.delete(params.requestId);
+        } else {
+          state.sseUrls.delete(params.requestId);
+        }
       }
       return;
     }
@@ -319,20 +341,22 @@ class NetworkJsonTap {
           this.pushRecord(state, {
             url: state.wsUrls.get(params.requestId),
             stream: 'ws',
-            data: parsed ?? raw.slice(0, 4096),
+            data: parsed ?? redactStreamText(raw),
           });
         }
         return;
       }
       if (method === 'Network.eventSourceMessageReceived' && typeof params.data === 'string') {
+        const matchedUrl = params.requestId && state.sseUrls.get(params.requestId);
+        if (!matchedUrl) return;
         const raw = params.data;
         if (raw.length && Buffer.byteLength(raw) <= state.bodyLimit) {
           const parsed = compactData({ body: raw, base64Encoded: false }, state.bodyLimit, state.pick);
           this.pushRecord(state, {
-            url: state.origin + state.prefix,
+            url: matchedUrl,
             stream: 'sse',
             ...(params.eventName && { eventName: params.eventName.slice(0, 64) }),
-            data: parsed ?? raw.slice(0, 4096),
+            data: parsed ?? redactStreamText(raw),
           });
         }
         return;
@@ -341,6 +365,15 @@ class NetworkJsonTap {
 
     if (method === 'Network.responseReceived') {
       const { requestId, frameId, loaderId, type, response } = params;
+      if (state.includeStreams && typeof requestId === 'string' && requestId
+          && (type === 'EventSource' || /^text\/event-stream(?:\s*;|$)/i.test(response?.mimeType || ''))) {
+        const okScope = frameId === state.frameId && loaderId === state.loaderId
+          && response && Number.isInteger(response.status) && response.status >= 200 && response.status < 300;
+        const matched = okScope ? matchingUrl(response.url, state) : null;
+        if (matched) state.sseUrls.set(requestId, matched);
+        else state.sseUrls.delete(requestId);
+        return;
+      }
       if (typeof requestId !== 'string' || !requestId || !CANDIDATES.has(type)
           || frameId !== state.frameId || loaderId !== state.loaderId
           || !response || !jsonType.test(response.mimeType || '')
@@ -363,9 +396,11 @@ class NetworkJsonTap {
     if (method === 'Network.loadingFailed') {
       state.pending.delete(params.requestId);
       state.reqOps.delete(params.requestId);
+      state.sseUrls.delete(params.requestId);
       return;
     }
     if (method !== 'Network.loadingFinished') return;
+    state.sseUrls.delete(params.requestId);
     const candidate = state.pending.get(params.requestId);
     state.pending.delete(params.requestId);
     if (!candidate || !Number.isFinite(params.encodedDataLength) || params.encodedDataLength < 0

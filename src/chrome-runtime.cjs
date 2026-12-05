@@ -1,11 +1,15 @@
 'use strict';
 
-const { spawn } = require('node:child_process');
+const { execFile, spawn } = require('node:child_process');
 const { EventEmitter } = require('node:events');
+const { existsSync, renameSync, statSync } = require('node:fs');
 const { mkdir, readFile, rm, unlink, writeFile } = require('node:fs/promises');
 const { tmpdir } = require('node:os');
 const path = require('node:path');
 const { setTimeout: delay } = require('node:timers/promises');
+const { promisify } = require('node:util');
+
+const execFileAsync = promisify(execFile);
 
 const { CdpPageAdapter } = require('./cdp-page-adapter.cjs');
 const { locateChrome } = require('./chrome-locator.cjs');
@@ -31,6 +35,50 @@ function isProcessAlive(pid) {
   } catch {
     return false;
   }
+}
+
+async function readProcessCommandLine(pid, { platform = process.platform } = {}) {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return '';
+  try {
+    if (platform === 'win32') {
+      const { stdout } = await execFileAsync(
+        'powershell.exe',
+        ['-NoProfile', '-NonInteractive', '-Command', `(Get-CimInstance Win32_Process -Filter "ProcessId=${pid}").CommandLine`],
+        { timeout: 2500, windowsHide: true },
+      );
+      return String(stdout || '').trim();
+    }
+    const { stdout } = await execFileAsync('ps', ['-p', String(pid), '-o', 'args='], { timeout: 2000 });
+    return String(stdout || '').trim();
+  } catch {
+    return '';
+  }
+}
+
+function commandLineOwnsProfileDir(cmdLine, userDataDir, { platform = process.platform } = {}) {
+  if (typeof cmdLine !== 'string' || !cmdLine.trim() || !userDataDir) return false;
+  const resolved = path.resolve(userDataDir);
+  if (platform === 'win32') {
+    const normCmd = cmdLine.replace(/\//g, '\\').toLowerCase();
+    const normDir = resolved.replace(/\//g, '\\').toLowerCase();
+    return normCmd.includes(normDir);
+  }
+  return cmdLine.includes(resolved);
+}
+
+function sanitizeDownloadFilename(raw) {
+  const base = path.basename(String(raw || 'download').replace(/[\x00-\x1f\x7f<>:"/\\|?*]+/g, '_')).trim();
+  const safe = base && base !== '.' && base !== '..' ? base : 'download';
+  return safe.slice(0, 180);
+}
+
+function uniqueDownloadPath(directory, filename) {
+  const parsed = path.parse(filename);
+  let candidate = path.join(directory, filename);
+  for (let i = 1; i <= 500 && existsSync(candidate); i++) {
+    candidate = path.join(directory, `${parsed.name} (${i})${parsed.ext}`);
+  }
+  return candidate;
 }
 
 async function openWebSocketWithRetry(wsUrl, { retriesMs = WS_CONNECT_RETRIES_MS, timeoutMs = 6000 } = {}) {
@@ -177,6 +225,15 @@ class CdpBrowserConnection extends EventEmitter {
       if (page) this.dropPage(page, 'target_destroyed');
       this.emit('target-destroyed', params.targetId);
     } else if (method === 'Browser.downloadWillBegin') {
+      const pages = [...this.pages.values()].filter(p => !p.isDestroyed());
+      let ownerPage = params.frameId
+        ? pages.find(p => p._mainFrameId === params.frameId || p._frameIds?.has(params.frameId))
+        : null;
+      if (!ownerPage && pages.length === 1) ownerPage = pages[0];
+      const downloadDir = ownerPage?.downloadDir
+        || this.downloadDirs.get(ownerPage?.browserContextId || 'default')
+        || this.downloadDirs.get('default')
+        || null;
       const record = {
         guid: params.guid,
         frameId: params.frameId,
@@ -185,22 +242,52 @@ class CdpBrowserConnection extends EventEmitter {
         state: 'inProgress',
         totalBytes: 0,
         receivedBytes: 0,
+        ownerPage: ownerPage || null,
+        downloadDir,
+        savedPath: null,
+        savedName: null,
+        bytes: null,
+        resolvedPath: false,
       };
       this.downloads.set(params.guid, record);
       this.emit('download-will-begin', record);
-      for (const page of this.pages.values()) {
-        if (!params.frameId || page._mainFrameId === params.frameId) {
-          page.emit('download-will-begin', record);
-        }
+      if (ownerPage && !ownerPage.isDestroyed()) {
+        ownerPage.emit('download-will-begin', record);
       }
     } else if (method === 'Browser.downloadProgress') {
-      const record = this.downloads.get(params.guid) || { guid: params.guid };
+      const record = this.downloads.get(params.guid);
+      if (!record) return;
       record.state = params.state;
       record.totalBytes = params.totalBytes ?? record.totalBytes ?? 0;
       record.receivedBytes = params.receivedBytes ?? record.receivedBytes ?? 0;
+      if (params.state === 'completed' && !record.resolvedPath) {
+        record.resolvedPath = true;
+        const dir = record.downloadDir;
+        const safeName = sanitizeDownloadFilename(record.suggestedFilename || 'download');
+        if (dir && path.isAbsolute(dir)) {
+          const guidFile = path.join(dir, params.guid);
+          const directFile = path.join(dir, safeName);
+          let finalPath = null;
+          if (existsSync(guidFile)) {
+            const dest = uniqueDownloadPath(dir, safeName);
+            try { renameSync(guidFile, dest); finalPath = dest; }
+            catch { finalPath = guidFile; }
+          } else if (existsSync(directFile)) {
+            finalPath = directFile;
+          }
+          if (finalPath) {
+            record.savedPath = finalPath;
+            record.savedName = path.basename(finalPath);
+            try { record.bytes = statSync(finalPath).size; } catch { record.bytes = record.receivedBytes; }
+          }
+        }
+        if (record.bytes === null && Number.isSafeInteger(record.receivedBytes) && record.receivedBytes >= 0) {
+          record.bytes = record.receivedBytes;
+        }
+      }
       this.emit('download-progress', record);
-      for (const page of this.pages.values()) {
-        page.emit('download-progress', record);
+      if (record.ownerPage && !record.ownerPage.isDestroyed()) {
+        record.ownerPage.emit('download-progress', record);
       }
       if (params.state === 'completed' || params.state === 'canceled') {
         this.downloads.delete(params.guid);
@@ -343,7 +430,18 @@ class CdpBrowserConnection extends EventEmitter {
 
     const { sessionId } = await this.send('Target.attachToTarget', { targetId: target.targetId, flatten: true });
     try {
-      return await work(sessionId);
+      const retryDelays = [150, 300, 500];
+      for (let attempt = 0; ; attempt++) {
+        try {
+          return await work(sessionId);
+        } catch (error) {
+          if (attempt < retryDelays.length && /Extension not found/i.test(error?.message || '')) {
+            await delay(retryDelays[attempt]);
+            continue;
+          }
+          throw error;
+        }
+      }
     } finally {
       await this.send('Target.detachFromTarget', { sessionId }).catch(() => {});
       if (tempTargetId) {
@@ -406,7 +504,7 @@ class CdpBrowserConnection extends EventEmitter {
   }
 }
 
-async function waitForDevToolsWs(proc, userDataDir, timeoutMs = STARTUP_WAIT_MS) {
+async function waitForDevToolsWs(proc, userDataDir, timeoutMs = STARTUP_WAIT_MS, getSpawnError = null) {
   let wsUrl = '';
   let stderr = '';
   const onStderr = chunk => {
@@ -419,12 +517,19 @@ async function waitForDevToolsWs(proc, userDataDir, timeoutMs = STARTUP_WAIT_MS)
 
   let exited = false;
   let exitCode = null;
+  let spawnErr = getSpawnError?.() || null;
   const onExit = code => { exited = true; exitCode = code; };
+  const onError = err => { spawnErr = err; };
   proc.once('exit', onExit);
+  proc.once('error', onError);
 
   const deadline = Date.now() + timeoutMs;
   try {
     while (Date.now() < deadline) {
+      if (spawnErr || getSpawnError?.()) {
+        const err = spawnErr || getSpawnError();
+        throw Object.assign(new Error(`Chrome 进程启动失败：${err.message || err}`), { code: err.code || 'chrome_spawn_failed', cause: err });
+      }
       if (wsUrl) return wsUrl;
       if (exited) {
         throw new Error(`Chrome exited prematurely (code ${exitCode}): ${stderr.slice(-400)}`);
@@ -442,18 +547,24 @@ async function waitForDevToolsWs(proc, userDataDir, timeoutMs = STARTUP_WAIT_MS)
   } finally {
     proc.stderr?.off('data', onStderr);
     proc.off('exit', onExit);
+    proc.off('error', onError);
   }
 }
 
 // Removes stale SingletonLock files left behind by an abruptly killed managed Chrome process.
-async function healStaleProfileLocks(userDataDir, pidFile) {
+// Strictly verifies live PID command-line ownership of userDataDir before sending any signal (prevents PID reuse kills).
+async function healStaleProfileLocks(userDataDir, pidFile, { inspectCmdline = readProcessCommandLine, killProcess = (pid, sig) => process.kill(pid, sig), checkAlive = isProcessAlive, platform = process.platform } = {}) {
+  let killed = false;
   try {
     const raw = JSON.parse(await readFile(pidFile, 'utf8'));
-    if (raw?.pid && isProcessAlive(raw.pid)) {
-      try { process.kill(raw.pid, 'SIGTERM'); } catch {}
-      await delay(300);
-      if (isProcessAlive(raw.pid)) {
-        try { process.kill(raw.pid, 'SIGKILL'); } catch {}
+    if (raw?.pid && checkAlive(raw.pid)) {
+      const cmdLine = await inspectCmdline(raw.pid, { platform });
+      if (commandLineOwnsProfileDir(cmdLine, userDataDir, { platform })) {
+        try { killProcess(raw.pid, 'SIGTERM'); killed = true; } catch {}
+        await delay(300);
+        if (checkAlive(raw.pid)) {
+          try { killProcess(raw.pid, 'SIGKILL'); } catch {}
+        }
       }
     }
   } catch {}
@@ -461,6 +572,7 @@ async function healStaleProfileLocks(userDataDir, pidFile) {
     await unlink(path.join(userDataDir, lockName)).catch(() => {});
   }
   await unlink(pidFile).catch(() => {});
+  return { killed };
 }
 
 // NativeChromeProvider: manages persistent real-Chrome profiles + ephemeral incognito browser contexts.
@@ -485,8 +597,10 @@ class NativeChromeProvider extends EventEmitter {
 
     this.instances = new Map();       // profileId -> managed Chrome instance
     this.launching = new Map();       // profileId -> Promise
-    this.ephemeralHost = null;        // shared incognito host for ephemeral tasks
+    this.ephemeralHost = null;        // shared incognito host for ephemeral tasks & crawls
     this.ephemeralContexts = new Map(); // taskKey -> { browserContextId, downloadDir }
+    this.ephemeralContextsPending = new Map(); // taskKey -> Promise
+    this.ephemeralExternalUsers = new Set(); // external lease keys (e.g. crawl:<jobId>)
     this.ephemeralStarting = null;
     this.windowIndex = 0;
   }
@@ -603,10 +717,17 @@ class NativeChromeProvider extends EventEmitter {
       windowsHide: launchMode === 'headless',
       detached: false,
     });
+    let spawnError = null;
+    proc.on('error', err => { spawnError = err; });
 
     try {
-      await writeFile(pidFile, JSON.stringify({ pid: proc.pid, startedAt: Date.now(), profileId }), 'utf8').catch(() => {});
-      const wsUrl = await waitForDevToolsWs(proc, userDataDir);
+      if (spawnError) {
+        throw Object.assign(new Error(`Chrome 进程启动失败：${spawnError.message || spawnError}`), { code: spawnError.code || 'chrome_spawn_failed', cause: spawnError });
+      }
+      if (proc.pid) {
+        await writeFile(pidFile, JSON.stringify({ pid: proc.pid, startedAt: Date.now(), profileId, userDataDir }), 'utf8').catch(() => {});
+      }
+      const wsUrl = await waitForDevToolsWs(proc, userDataDir, STARTUP_WAIT_MS, () => spawnError);
       const conn = await CdpBrowserConnection.connect(wsUrl);
       await conn.configureDownloads(downloadDir);
 
@@ -748,6 +869,7 @@ class NativeChromeProvider extends EventEmitter {
       inst.conn.once('close', () => {
         if (this.ephemeralHost === inst) this.ephemeralHost = null;
         this.ephemeralContexts.clear();
+        this.ephemeralContextsPending.clear();
         void rm(tempRoot, { recursive: true, force: true }).catch(() => {});
       });
       return inst;
@@ -757,15 +879,44 @@ class NativeChromeProvider extends EventEmitter {
     return this.ephemeralStarting;
   }
 
+  acquireEphemeralHostLease(leaseKey) {
+    if (leaseKey) this.ephemeralExternalUsers.add(leaseKey);
+  }
+
+  async releaseEphemeralHostLease(leaseKey) {
+    if (leaseKey) this.ephemeralExternalUsers.delete(leaseKey);
+    await this.maybeShutdownEphemeralHost();
+  }
+
+  async maybeShutdownEphemeralHost() {
+    if (!this.ephemeralHost) return;
+    if (this.ephemeralContexts.size || this.ephemeralContextsPending.size || this.ephemeralExternalUsers.size) return;
+    const host = this.ephemeralHost;
+    this.ephemeralHost = null;
+    await host.conn.closeBrowserGracefully().catch(() => {});
+    try { host.proc.kill(); } catch {}
+    if (host.tempRoot) await rm(host.tempRoot, { recursive: true, force: true }).catch(() => {});
+  }
+
   async openEphemeralTab(taskKey, { url = 'about:blank', headless = true } = {}) {
     const host = await this.ensureEphemeralHost({ headless });
     let ctx = this.ephemeralContexts.get(taskKey);
     if (!ctx) {
-      const { browserContextId } = await host.conn.send('Target.createBrowserContext', { disposeOnDetach: true });
-      const downloadDir = path.join(this.downloadsRoot, `ephemeral-${taskKey.replace(/[^a-z0-9_-]/gi, '_')}`);
-      await host.conn.configureDownloads(downloadDir, browserContextId);
-      ctx = { browserContextId, downloadDir };
-      this.ephemeralContexts.set(taskKey, ctx);
+      let pending = this.ephemeralContextsPending.get(taskKey);
+      if (!pending) {
+        pending = (async () => {
+          const { browserContextId } = await host.conn.send('Target.createBrowserContext', { disposeOnDetach: true });
+          const downloadDir = path.join(this.downloadsRoot, `ephemeral-${taskKey.replace(/[^a-z0-9_-]/gi, '_')}`);
+          await host.conn.configureDownloads(downloadDir, browserContextId);
+          const created = { browserContextId, downloadDir };
+          this.ephemeralContexts.set(taskKey, created);
+          return created;
+        })().finally(() => {
+          this.ephemeralContextsPending.delete(taskKey);
+        });
+        this.ephemeralContextsPending.set(taskKey, pending);
+      }
+      ctx = await pending;
     }
     const page = await host.conn.createPage({ url: 'about:blank', browserContextId: ctx.browserContextId, background: true });
     if (url && url !== 'about:blank') await page.loadURL(url);
@@ -773,19 +924,15 @@ class NativeChromeProvider extends EventEmitter {
   }
 
   async releaseEphemeralContext(taskKey) {
+    const pending = this.ephemeralContextsPending.get(taskKey);
+    if (pending) await pending.catch(() => {});
     const ctx = this.ephemeralContexts.get(taskKey);
     if (!ctx) return false;
     this.ephemeralContexts.delete(taskKey);
     if (this.ephemeralHost?.conn.isOpen()) {
       await this.ephemeralHost.conn.send('Target.disposeBrowserContext', { browserContextId: ctx.browserContextId }).catch(() => {});
     }
-    if (!this.ephemeralContexts.size && this.ephemeralHost) {
-      const host = this.ephemeralHost;
-      this.ephemeralHost = null;
-      await host.conn.closeBrowserGracefully().catch(() => {});
-      try { host.proc.kill(); } catch {}
-      if (host.tempRoot) await rm(host.tempRoot, { recursive: true, force: true }).catch(() => {});
-    }
+    await this.maybeShutdownEphemeralHost();
     return true;
   }
 
@@ -855,6 +1002,8 @@ class NativeChromeProvider extends EventEmitter {
       const host = this.ephemeralHost;
       this.ephemeralHost = null;
       this.ephemeralContexts.clear();
+      this.ephemeralContextsPending.clear();
+      this.ephemeralExternalUsers.clear();
       await host.conn.closeBrowserGracefully().catch(() => {});
       try { host.proc.kill(); } catch {}
       if (host.tempRoot) await rm(host.tempRoot, { recursive: true, force: true }).catch(() => {});
@@ -865,6 +1014,7 @@ class NativeChromeProvider extends EventEmitter {
 module.exports = {
   CdpBrowserConnection,
   NativeChromeProvider,
+  commandLineOwnsProfileDir,
   healStaleProfileLocks,
   openWebSocketWithRetry,
 };

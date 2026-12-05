@@ -56,10 +56,13 @@ async function runAuthenticatedFanout({
       try {
         workerTab = await openWorkerTab(url, { timeoutMs: perTabTimeout });
         if (readySelector) {
-          await workerTab.engine.wait({
+          const waited = await workerTab.engine.wait({
             condition: { selector: readySelector, state: 'visible' },
             timeoutMs: Math.min(perTabTimeout, 10_000),
           });
+          if (!waited?.verified) {
+            throw Object.assign(new Error(`等待就绪选择器超时：${readySelector}`), { code: 'readiness_timeout' });
+          }
         }
         const extracted = mode === 'rows'
           ? await workerTab.engine.extract({ selector, fields })

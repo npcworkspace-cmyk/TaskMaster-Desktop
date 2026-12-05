@@ -16,9 +16,11 @@ function normalizeWorkArea(workArea) {
   if (!workArea || ![workArea.width, workArea.height].every(Number.isFinite) || workArea.width <= 0 || workArea.height <= 0) {
     return { x: 0, y: 0, width: 1440, height: 900 };
   }
+  const rawX = Number.isFinite(workArea.x) ? workArea.x : workArea.left;
+  const rawY = Number.isFinite(workArea.y) ? workArea.y : workArea.top;
   return {
-    x: Number.isFinite(workArea.x) ? Math.round(workArea.x) : 0,
-    y: Number.isFinite(workArea.y) ? Math.round(workArea.y) : 0,
+    x: Number.isFinite(rawX) ? Math.round(rawX) : 0,
+    y: Number.isFinite(rawY) ? Math.round(rawY) : 0,
     width: Math.round(workArea.width),
     height: Math.round(workArea.height),
   };

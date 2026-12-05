@@ -96,7 +96,16 @@ test('NetworkJsonTap supports same-site subdomains, 512KB + pick projection, Gra
     requestId: 'ws-1',
     response: { payloadData: JSON.stringify({ data: { campaigns: [{ name: 'WS Live Update' }] } }) },
   });
+  target.emit('message', {}, 'Network.requestWillBeSent', {
+    requestId: 'sse-1', frameId: 'f1', loaderId: 'l1', type: 'EventSource',
+    request: { url: 'https://api.example.com/graphql/sse' },
+  });
+  target.emit('message', {}, 'Network.responseReceived', {
+    requestId: 'sse-1', frameId: 'f1', loaderId: 'l1', type: 'EventSource',
+    response: { url: 'https://api.example.com/graphql/sse', mimeType: 'text/event-stream', status: 200 },
+  });
   target.emit('message', {}, 'Network.eventSourceMessageReceived', {
+    requestId: 'sse-1',
     eventName: 'delta',
     data: JSON.stringify({ data: { campaigns: [{ name: 'SSE Live Update' }] } }),
   });

@@ -154,7 +154,13 @@ async function captureRegion({ engine, options = {} }) {
   const annotate = options.annotate === true && !fullPage;
 
   if (annotate) {
-    const injectExpr = `(() => {
+    const cropSpec = JSON.stringify({
+      left: rect.x,
+      top: rect.y,
+      right: rect.x + rect.width,
+      bottom: rect.y + rect.height,
+    });
+    const injectExpr = `((crop) => {
       document.getElementById('__tm_som_overlay__')?.remove();
       const sel = 'button,a[href],input:not([type="hidden"]),select,textarea,[role="button"],[role="link"],[role="textbox"],[role="checkbox"],[role="tab"],[role="menuitem"],[role="combobox"]';
       const nodes = Array.from(document.querySelectorAll(sel));
@@ -163,25 +169,36 @@ async function captureRegion({ engine, options = {} }) {
       host.style.cssText = 'position:fixed;inset:0;pointer-events:none;z-index:2147483647;overflow:hidden;';
       const marks = [];
       const vw = window.innerWidth, vh = window.innerHeight;
+      const cLeft = Math.max(0, crop.left), cTop = Math.max(0, crop.top);
+      const cRight = Math.min(vw, crop.right), cBottom = Math.min(vh, crop.bottom);
       for (const el of nodes) {
         if (marks.length >= 40) break;
         const r = el.getBoundingClientRect();
-        if (r.width < 4 || r.height < 4 || r.right <= 0 || r.bottom <= 0 || r.left >= vw || r.top >= vh) continue;
+        if (r.width < 4 || r.height < 4) continue;
+        const ix1 = Math.max(r.left, cLeft);
+        const iy1 = Math.max(r.top, cTop);
+        const ix2 = Math.min(r.right, cRight);
+        const iy2 = Math.min(r.bottom, cBottom);
+        if (ix2 - ix1 < 2 || iy2 - iy1 < 2) continue;
         const st = getComputedStyle(el);
         if (st.visibility === 'hidden' || st.display === 'none' || Number(st.opacity) === 0) continue;
         const mark = marks.length + 1;
         const badge = document.createElement('div');
         badge.textContent = String(mark);
-        badge.style.cssText = 'position:fixed;left:' + Math.max(0, Math.round(r.left)) + 'px;top:' + Math.max(0, Math.round(r.top)) +
+        badge.style.cssText = 'position:fixed;left:' + Math.max(0, Math.round(ix1)) + 'px;top:' + Math.max(0, Math.round(iy1)) +
           'px;background:#dc2626;color:#fff;font:700 11px/1 monospace;padding:2px 4px;border-radius:3px;box-shadow:0 1px 2px rgba(0,0,0,.45);';
         host.appendChild(badge);
         const name = (el.getAttribute('aria-label') || el.innerText || el.getAttribute('placeholder') || el.getAttribute('name') || '').replace(/\\s+/g, ' ').trim().slice(0, 60);
         const role = el.getAttribute('role') || el.tagName.toLowerCase();
-        marks.push({ mark, role, name, rect: { x: Math.round(r.left), y: Math.round(r.top), width: Math.round(r.width), height: Math.round(r.height) } });
+        marks.push({
+          mark, role, name,
+          rect: { x: Math.round(r.left), y: Math.round(r.top), width: Math.round(r.width), height: Math.round(r.height) },
+          visibleRect: { x: ix1, y: iy1, width: ix2 - ix1, height: iy2 - iy1 },
+        });
       }
       document.documentElement.appendChild(host);
       return marks;
-    })()`;
+    })(${cropSpec})`;
     try {
       const res = await send('Runtime.evaluate', { expression: injectExpr, returnByValue: true });
       if (Array.isArray(res?.result?.value)) somMarks = res.result.value;
@@ -228,13 +245,23 @@ async function captureRegion({ engine, options = {} }) {
         const captureId = fullPage ? undefined : engine.rememberVisualCapture?.({ revision, rect, width, height, verify });
         const sx = width / Math.max(1, rect.width);
         const sy = height / Math.max(1, rect.height);
-        const marks = somMarks?.map(m => ({
-          ...m,
-          point: {
-            x: Math.max(0, Math.min(width - 1, Math.round((m.rect.x - rect.x + m.rect.width / 2) * sx))),
-            y: Math.max(0, Math.min(height - 1, Math.round((m.rect.y - rect.y + m.rect.height / 2) * sy))),
-          },
-        }));
+        const marks = somMarks?.reduce((acc, m) => {
+          const ix1 = Math.max(m.rect.x, rect.x);
+          const iy1 = Math.max(m.rect.y, rect.y);
+          const ix2 = Math.min(m.rect.x + m.rect.width, rect.x + rect.width);
+          const iy2 = Math.min(m.rect.y + m.rect.height, rect.y + rect.height);
+          if (ix2 <= ix1 || iy2 <= iy1) return acc;
+          const vis = m.visibleRect || { x: ix1, y: iy1, width: ix2 - ix1, height: iy2 - iy1 };
+          const { visibleRect: _v, ...rest } = m;
+          acc.push({
+            ...rest,
+            point: {
+              x: Math.max(0, Math.min(width - 1, Math.round((vis.x - rect.x + vis.width / 2) * sx))),
+              y: Math.max(0, Math.min(height - 1, Math.round((vis.y - rect.y + vis.height / 2) * sy))),
+            },
+          });
+          return acc;
+        }, []);
         return {
           type: 'image', mimeType: 'image/jpeg', data, width, height, bytes, revision, rect,
           ...(captureId && { captureId }),

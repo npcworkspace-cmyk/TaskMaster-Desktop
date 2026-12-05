@@ -3,6 +3,7 @@
 const { randomUUID } = require('node:crypto');
 const { setTimeout: delay } = require('node:timers/promises');
 const { openProfileData } = require('./profile-data.cjs');
+const { keyInput } = require('./realtime-input.cjs');
 
 const MAX_MACROS = 100;
 const MAX_STEPS = 200;
@@ -200,9 +201,7 @@ const REPLAY_STEP_FN = function replayStep(step) {
   }
   if (step.type === 'press') {
     el.focus?.();
-    el.dispatchEvent(new KeyboardEvent('keydown', { key: step.key, bubbles: true, cancelable: true }));
-    el.dispatchEvent(new KeyboardEvent('keyup', { key: step.key, bubbles: true, cancelable: true }));
-    return { ok: true };
+    return { ok: true, focused: true };
   }
   return { ok: false, error: '未知宏步骤类型。' };
 };
@@ -232,6 +231,7 @@ class MacroRecorderManager {
 
     const steps = [];
     const startUrl = page.getURL() || 'about:blank';
+    let lastRecordedUrl = startUrl;
     const releaseLock = setLock?.(true);
 
     const onBinding = (_ev, method, params) => {
@@ -255,10 +255,13 @@ class MacroRecorderManager {
       steps.push({ ...parsed, at: Date.now() });
     };
 
-    const onNavigate = (_ev, url) => {
+    const onNavigate = () => {
       if (!this.active || this.active.page !== page) return;
-      if (typeof url === 'string' && /^https?:\/\//i.test(url) && steps.length < MAX_STEPS) {
-        steps.push({ type: 'navigate', url, at: Date.now() });
+      const committedUrl = page.getURL();
+      if (typeof committedUrl === 'string' && /^https?:\/\//i.test(committedUrl)
+          && committedUrl !== lastRecordedUrl && steps.length < MAX_STEPS) {
+        lastRecordedUrl = committedUrl;
+        steps.push({ type: 'navigate', url: committedUrl, at: Date.now() });
       }
       // Reinstall recorder hook cleanly on the newly loaded document while recording is active
       void page.sendCommand('Runtime.evaluate', { expression: RECORDER_INSTALL_SCRIPT }).catch(() => {});
@@ -334,18 +337,41 @@ class MacroRecorderManager {
     return { removed };
   }
 
-  async replay({ id, page, setLock, stepDelayMs = 120 } = {}) {
+  async replay({ id, page, setLock, stepDelayMs = 120, navigateToStart = false } = {}) {
     if (this.active) throw new Error('正在录制宏期间无法回放，请先停止录制。');
     const macro = this.store.get().macros.find(m => m.id === id);
     if (!macro) throw new Error('找不到指定的宏。');
     if (!page || page.isDestroyed()) throw new Error('目标窗口未就绪。');
+
+    // Verify target page matches the recorded starting page origin/document before dispatching any step.
+    if (macro.startUrl && /^https?:\/\//i.test(macro.startUrl) && macro.steps[0]?.type !== 'navigate') {
+      const expected = URL.parse(macro.startUrl);
+      let current = URL.parse(page.getURL() || '');
+      if (expected && (!current || current.origin !== expected.origin || current.pathname !== expected.pathname)) {
+        if (navigateToStart === true) {
+          await page.loadURL(macro.startUrl, { timeoutMs: 25_000 });
+          current = URL.parse(page.getURL() || '');
+        }
+        if (!current || current.origin !== expected.origin || current.pathname !== expected.pathname) {
+          return {
+            ok: false,
+            completed: 0,
+            total: macro.steps.length,
+            code: 'macro_origin_mismatch',
+            error: `当前页面与宏录制起始页不一致（预期 ${expected.origin}${expected.pathname}），已中止回放以防误操作。`,
+          };
+        }
+      }
+    }
 
     const releaseLock = setLock?.(true);
     let completed = 0;
     try {
       for (const step of macro.steps) {
         if (step.type === 'navigate') {
-          await page.loadURL(step.url, { timeoutMs: 25_000 });
+          if (page.getURL() !== step.url) {
+            await page.loadURL(step.url, { timeoutMs: 25_000 });
+          }
           completed++;
           continue;
         }
@@ -354,6 +380,23 @@ class MacroRecorderManager {
         const out = evalRes?.result?.value;
         if (!out?.ok) {
           return { ok: false, completed, total: macro.steps.length, error: out?.error || '步骤回放失败' };
+        }
+        if (step.type === 'press') {
+          const spec = keyInput(step.key);
+          if (!spec) {
+            return { ok: false, completed, total: macro.steps.length, error: `不支持的按键：${step.key}` };
+          }
+          const { commands, ...input } = spec;
+          await page.sendCommand('Input.dispatchKeyEvent', {
+            ...input,
+            type: 'keyDown',
+            ...(step.key === 'Enter' ? { text: '\r' } : {}),
+            ...(commands ? { commands } : {}),
+          });
+          await page.sendCommand('Input.dispatchKeyEvent', {
+            ...input,
+            type: 'keyUp',
+          });
         }
         completed++;
         if (stepDelayMs > 0) await delay(stepDelayMs);

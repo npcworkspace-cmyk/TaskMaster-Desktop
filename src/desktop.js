@@ -324,9 +324,10 @@
       $('proxySourceInput').value = st.source || '';
       $('proxyUserInput').value = st.username || '';
       $('proxyPassInput').value = '';
+      const restartNote = st.restartRequired ? ' · 需重启 Profile 生效' : '';
       $('proxyStatusOut').textContent = st.egress?.ip
-        ? `当前已验证出口 IP：${st.egress.ip} ${st.egress.country || ''}`
-        : `当前模式：${st.mode} (${st.egressStatus || '未检测'})`;
+        ? `当前已验证出口 IP：${st.egress.ip} ${st.egress.country || ''}${restartNote}`
+        : `当前模式：${st.mode} (${st.egressStatus || '未检测'})${restartNote}`;
     } catch {}
   }
 
@@ -714,7 +715,7 @@
   $('proxyProfileSelect').addEventListener('change', () => void loadSelectedProxy());
   $('saveProxyBtn').addEventListener('click', async () => {
     const id = $('proxyProfileSelect').value;
-    await req('profileProxySave', {
+    const saved = await req('profileProxySave', {
       id,
       mode: $('proxyModeSelect').value,
       protocol: $('proxyProtoSelect').value,
@@ -722,7 +723,7 @@
       username: $('proxyUserInput').value.trim(),
       password: $('proxyPassInput').value,
     });
-    showToast('代理配置已保存');
+    showToast(saved?.restartRequired ? '代理模式已切换，请重启该 Profile 使其生效' : '代理配置已保存');
     void loadSelectedProxy();
   });
   $('rotateProxyBtn').addEventListener('click', async () => {
@@ -734,8 +735,12 @@
     showToast('动态 IP 热换完成');
   });
   $('parseBulkProxyBtn').addEventListener('click', async () => {
-    const rows = await req('proxyParseLines', { text: $('bulkProxyText').value });
-    state.bulkProxyRows = rows.map(r => ({ ...r, targetProfileId: '' }));
+    const parsed = await req('proxyParseLines', { text: $('bulkProxyText').value });
+    const items = Array.isArray(parsed) ? parsed : [
+      ...(parsed?.items || []).map(item => ({ ...item, valid: true })),
+      ...(parsed?.errors || []).map(err => ({ ...err, valid: false })),
+    ];
+    state.bulkProxyRows = items.map(r => ({ ...r, targetProfileId: '' }));
     renderBulkProxyTable();
   });
   $('autoMapBulkProxyBtn').addEventListener('click', () => {
@@ -757,7 +762,11 @@
       .map(r => ({ profileId: r.targetProfileId, protocol: r.protocol, source: r.source, username: r.username, password: r.password }));
     if (!entries.length) return showToast('请先解析并为至少一行选择目标 Profile', true);
     const r = await req('proxyBatchSave', { entries });
-    showToast(`批量保存成功：${r.length} 个 Profile 代理已更新`);
+    const count = Number.isInteger(r?.count) ? r.count : entries.length;
+    const restartCount = Array.isArray(r?.restartRequiredIds) ? r.restartRequiredIds.length : 0;
+    showToast(restartCount
+      ? `批量保存成功：${count} 个 Profile 代理已更新（其中 ${restartCount} 个运行中 Profile 需重启生效）`
+      : `批量保存成功：${count} 个 Profile 代理已更新`);
   });
 
   // BitBrowser handlers

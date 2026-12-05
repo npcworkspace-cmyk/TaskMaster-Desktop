@@ -254,10 +254,13 @@ const tools = [
         formStep('fill', 'text'),
         formStep('selectOption', 'option'),
         formStep('setChecked', 'checked'),
+        { type: 'object', required: ['type', 'ref'], properties: {
+          type: { enum: ['fill', 'selectOption', 'setChecked'] },
+          ref: string, revision: string, text: formValues.text, option: formValues.option, checked: boolean,
+        }, additionalProperties: false },
         { type: 'object', required: ['type'], properties: {
-          type: { enum: ['click', 'press', 'waitFor', 'fill', 'selectOption', 'setChecked'] },
-          ref: string, revision: string, key: { enum: pressKeys }, text: formValues.text,
-          option: formValues.option, checked: boolean, condition: waitCondition, timeoutMs: number,
+          type: { enum: ['click', 'press', 'waitFor'] },
+          ref: string, revision: string, key: { enum: pressKeys }, condition: waitCondition, timeoutMs: number,
           match: { type: 'object', required: ['name', 'role'], properties: { name: string, role: string, context: groupName, frameId } },
         }, additionalProperties: false },
       ] } },

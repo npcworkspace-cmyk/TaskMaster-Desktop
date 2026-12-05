@@ -19,6 +19,23 @@ const BITBROWSER_BUILTIN_PATTERNS = [
   /bitbrowser|browserleaks|ip-api|whoer|ipcheck/i,
 ];
 
+function assertLoopbackUrl(raw, allowedProtocols, label = '地址') {
+  const text = typeof raw === 'string' ? raw.trim() : '';
+  if (!text) throw Object.assign(new Error(`比特浏览器未返回有效的${label}。`), { code: 'bitbrowser_invalid_endpoint' });
+  const withScheme = /^[a-z][a-z0-9+.-]*:\/\//i.test(text) ? text : `http://${text}`;
+  let parsed;
+  try { parsed = new URL(withScheme); }
+  catch { throw Object.assign(new Error(`比特浏览器返回的${label}格式无效。`), { code: 'bitbrowser_invalid_endpoint' }); }
+  if (!allowedProtocols.includes(parsed.protocol)) {
+    throw Object.assign(new Error(`比特浏览器返回的${label}协议不受允许。`), { code: 'bitbrowser_invalid_endpoint' });
+  }
+  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  if (!['127.0.0.1', 'localhost', '::1'].includes(host)) {
+    throw Object.assign(new Error(`出于安全考虑，拒绝连接非本机回环的比特浏览器${label}。`), { code: 'bitbrowser_non_loopback_endpoint' });
+  }
+  return parsed.href;
+}
+
 function normalizeBaseUrl(raw) {
   const input = typeof raw === 'string' && raw.trim() ? raw.trim() : DEFAULT_BASE_URL;
   let parsed;
@@ -118,14 +135,24 @@ class BitBrowserProvider extends EventEmitter {
             method: 'POST',
             headers,
             body: JSON.stringify(body),
+            redirect: 'error',
             signal: AbortSignal.timeout(timeoutMs),
           });
         } catch (error) {
           const isTimeout = error?.name === 'TimeoutError' || error?.name === 'AbortError';
+          const detail = String(error?.cause?.message || error?.message || '');
+          const isRedirect = /redirect/i.test(detail);
           throw Object.assign(
-            new Error(isTimeout ? `比特浏览器接口响应超时 (${endpoint})。` : '无法连接比特浏览器，请确认比特客户端已启动并开启 Local API。'),
-            { code: isTimeout ? 'bitbrowser_timeout' : 'bitbrowser_offline' },
+            new Error(
+              isRedirect ? '出于安全考虑，已拒绝比特浏览器 API 重定向响应。'
+                : isTimeout ? `比特浏览器接口响应超时 (${endpoint})。`
+                : '无法连接比特浏览器，请确认比特客户端已启动并开启 Local API。',
+            ),
+            { code: isRedirect ? 'bitbrowser_redirect_rejected' : isTimeout ? 'bitbrowser_timeout' : 'bitbrowser_offline' },
           );
+        }
+        if (response.status >= 300 && response.status < 400) {
+          throw Object.assign(new Error('出于安全考虑，已拒绝比特浏览器 API 重定向响应。'), { code: 'bitbrowser_redirect_rejected' });
         }
 
         if (response.status === 429 && attempt < maxRetries) {
@@ -278,10 +305,11 @@ class BitBrowserProvider extends EventEmitter {
     if (typeof loadExtensions === 'boolean') openBody.loadExtensions = loadExtensions;
 
     const opened = await this.apiRequest('/browser/open', openBody, { timeoutMs: this.openTimeoutMs });
-    const wsUrl = opened?.ws || (opened?.http ? await this.resolveWsFromHttp(opened.http) : '');
-    if (!wsUrl || !wsUrl.startsWith('ws://')) {
+    const rawWs = opened?.ws || (opened?.http ? await this.resolveWsFromHttp(opened.http) : '');
+    if (!rawWs) {
       throw Object.assign(new Error('比特浏览器未返回有效的 CDP WebSocket 地址。'), { code: 'bitbrowser_no_ws' });
     }
+    const wsUrl = assertLoopbackUrl(rawWs, ['ws:', 'wss:'], 'CDP WebSocket 地址');
 
     // Connect with 3x short backoff retry to avoid ECONNREFUSED right after launch (#28).
     const conn = await this.connectCdp(wsUrl);
@@ -313,10 +341,14 @@ class BitBrowserProvider extends EventEmitter {
   }
 
   async resolveWsFromHttp(httpAddr) {
-    const endpoint = httpAddr.startsWith('http') ? `${httpAddr}/json/version` : `http://${httpAddr}/json/version`;
-    const res = await this.fetchImpl(endpoint, { signal: AbortSignal.timeout(4000) });
+    const base = assertLoopbackUrl(httpAddr, ['http:', 'https:'], 'CDP HTTP 调试地址').replace(/\/+$/, '');
+    const endpoint = `${base}/json/version`;
+    const res = await this.fetchImpl(endpoint, { redirect: 'error', signal: AbortSignal.timeout(4000) });
+    if (res.status >= 300 && res.status < 400) {
+      throw Object.assign(new Error('出于安全考虑，已拒绝比特浏览器 CDP 调试地址重定向。'), { code: 'bitbrowser_redirect_rejected' });
+    }
     const info = await res.json();
-    return info?.webSocketDebuggerUrl || '';
+    return info?.webSocketDebuggerUrl ? assertLoopbackUrl(info.webSocketDebuggerUrl, ['ws:', 'wss:'], 'CDP WebSocket 地址') : '';
   }
 
   // Always opens a clean dedicated task tab instead of hijacking BitBrowser's startup IP-check page (#1).
@@ -400,6 +432,7 @@ class BitBrowserProvider extends EventEmitter {
 module.exports = {
   BitBrowserProvider,
   DEFAULT_BASE_URL,
+  assertLoopbackUrl,
   isBitBuiltinUrl,
   normalizeBaseUrl,
   parseCoreMajor,

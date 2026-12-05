@@ -42,6 +42,8 @@ class CdpPageAdapter extends EventEmitter {
     this._zoomFactor = 1;
     this._muted = false;
     this._mainFrameId = undefined;
+    this._frameIds = new Set();
+    this._mainDocStatusByLoader = new Map();
     this._historyIndex = 0;
     this._historyEntries = [];
     this._childSessions = new Set();
@@ -88,13 +90,15 @@ class CdpPageAdapter extends EventEmitter {
       this.sendCommand('Page.enable'),
       this.sendCommand('Runtime.enable'),
       this.sendCommand('Page.setLifecycleEventsEnabled', { enabled: true }),
+      // Zero-buffer Network domain so main-document HTTP status (e.g. 429/4xx/5xx) is observed without buffering bodies.
+      this.sendCommand('Network.enable', { maxTotalBufferSize: 0, maxResourceBufferSize: 0 }),
     ]);
     await this.refreshFrameAndHistory();
   }
 
   async acquireNetworkDomain(options = {}) {
     this._networkUsers++;
-    if (this._networkUsers === 1) {
+    if (this._networkUsers === 1 || Object.keys(options).length > 0) {
       await this.sendCommand('Network.enable', options);
     }
   }
@@ -102,7 +106,7 @@ class CdpPageAdapter extends EventEmitter {
   async releaseNetworkDomain() {
     this._networkUsers = Math.max(0, this._networkUsers - 1);
     if (this._networkUsers === 0 && this.debugger.isAttached()) {
-      await this.sendCommand('Network.disable').catch(() => {});
+      await this.sendCommand('Network.enable', { maxTotalBufferSize: 0, maxResourceBufferSize: 0 }).catch(() => {});
     }
   }
 
@@ -112,6 +116,12 @@ class CdpPageAdapter extends EventEmitter {
       const { frameTree } = await this.sendCommand('Page.getFrameTree');
       if (frameTree?.frame) {
         this._mainFrameId = frameTree.frame.id;
+        this._frameIds.clear();
+        const collect = node => {
+          if (node?.frame?.id) this._frameIds.add(node.frame.id);
+          for (const child of node?.childFrames || []) collect(child);
+        };
+        collect(frameTree);
         if (frameTree.frame.url) this._url = frameTree.frame.url;
       }
     } catch {}
@@ -174,6 +184,26 @@ class CdpPageAdapter extends EventEmitter {
   }
 
   handleMainSessionLifecycle(method, params) {
+    if (method === 'Network.responseReceived') {
+      const isMain = !this._mainFrameId || params.frameId === this._mainFrameId;
+      if (isMain && params.type === 'Document' && Number.isInteger(params.response?.status)) {
+        if (params.loaderId) {
+          this._mainDocStatusByLoader.set(params.loaderId, params.response.status);
+          while (this._mainDocStatusByLoader.size > 16) {
+            this._mainDocStatusByLoader.delete(this._mainDocStatusByLoader.keys().next().value);
+          }
+        }
+      }
+      return;
+    }
+    if (method === 'Page.frameAttached' && params.frameId) {
+      this._frameIds.add(params.frameId);
+      return;
+    }
+    if (method === 'Page.frameDetached' && params.frameId) {
+      this._frameIds.delete(params.frameId);
+      return;
+    }
     if (method === 'Page.frameStartedNavigating' || method === 'Page.frameRequestedNavigation') {
       const isMain = !this._mainFrameId || params.frameId === this._mainFrameId;
       if (isMain) {
@@ -183,10 +213,15 @@ class CdpPageAdapter extends EventEmitter {
       }
     } else if (method === 'Page.frameNavigated') {
       const frame = params.frame;
+      if (frame?.id) this._frameIds.add(frame.id);
       if (frame && !frame.parentId) {
         this._mainFrameId = frame.id;
         this._url = frame.url || this._url;
-        this.emit('did-navigate', {}, this._url, 200);
+        const observedStatus = frame.loaderId && this._mainDocStatusByLoader.has(frame.loaderId)
+          ? this._mainDocStatusByLoader.get(frame.loaderId)
+          : (frame.unreachableUrl ? 0 : 200);
+        if (frame.loaderId) this._mainDocStatusByLoader.delete(frame.loaderId);
+        this.emit('did-navigate', {}, this._url, observedStatus);
         void this.refreshHistory();
       }
     } else if (method === 'Page.navigatedWithinDocument') {
@@ -291,6 +326,12 @@ class CdpPageAdapter extends EventEmitter {
     void this.sendCommand('Page.reload', {}).catch(() => { this._loadingMainFrame = false; });
   }
 
+  stop() {
+    if (this._destroyed) return;
+    this._loadingMainFrame = false;
+    void this.sendCommand('Page.stopLoading').catch(() => {});
+  }
+
   async executeJavaScriptInIsolatedWorld(worldId, scripts) {
     if (this._destroyed) throw Object.assign(new Error('The tab is closed.'), { code: 'target_closed' });
     if (!this._mainFrameId) await this.refreshFrameAndHistory();
@@ -317,9 +358,28 @@ class CdpPageAdapter extends EventEmitter {
     await this.sendCommand('Page.bringToFront').catch(() => {});
   }
 
-  // Closes the tab while detecting beforeunload dialogs (#15) without discarding unsaved user edits.
-  async close({ timeoutMs = 4000 } = {}) {
+  // Closes the tab while detecting beforeunload dialogs (#15) without discarding unsaved user edits,
+  // unless waitForBeforeUnload is explicitly false (e.g. temporary tab discard).
+  async close({ timeoutMs = 4000, waitForBeforeUnload = true } = {}) {
     if (this._destroyed) return { closed: true };
+    if (!waitForBeforeUnload) {
+      const waitDestroyed = new Promise(resolve => {
+        const timer = setTimeout(() => {
+          this.off('destroyed', onDestroyed);
+          resolve({ closed: this._destroyed, ...(this._destroyed ? {} : { reason: 'close_timeout' }) });
+        }, timeoutMs);
+        timer.unref();
+        const onDestroyed = () => { clearTimeout(timer); resolve({ closed: true }); };
+        this.once('destroyed', onDestroyed);
+      });
+      if (this.onCloseTarget) {
+        await this.onCloseTarget(this.targetId).catch(() => {});
+      } else {
+        await this.sendCommand('Page.close').catch(() => {});
+      }
+      return waitDestroyed;
+    }
+
     let beforeunload = false;
     const waitResult = new Promise(resolve => {
       const timer = setTimeout(() => {
@@ -333,6 +393,7 @@ class CdpPageAdapter extends EventEmitter {
         cleanup();
         // Cancel beforeunload dismissal so the page stays open with user's unsaved form intact.
         void this.sendCommand('Page.handleJavaScriptDialog', { accept: false }).catch(() => {});
+        this.emit('will-prevent-unload');
         resolve({ closed: false, reason: 'beforeunload' });
       };
       const cleanup = () => {

@@ -28,7 +28,7 @@ const { locateChrome } = require('./chrome-locator.cjs');
 const { NativeChromeProvider } = require('./chrome-runtime.cjs');
 const { BitBrowserProvider, isBitBuiltinUrl } = require('./bitbrowser-provider.cjs');
 const { scanInstalledBitKernels, buildKernelDiagnosisReport, runTenPointCdpProbe } = require('./cdp-compat-probe.cjs');
-const { PasswordCsvImportManager } = require('./password-csv-import.cjs');
+const { PasswordCsvImportManager, wipeAndUnlink } = require('./password-csv-import.cjs');
 const { checkProfileSessions, clearSingleSiteData } = require('./session-watchdog.cjs');
 const { MacroRecorderManager } = require('./macro-recorder.cjs');
 const { createTemporaryProfiles } = require('./temporary-profiles.cjs');
@@ -148,9 +148,9 @@ function getWorkAreaForHost() {
       ? screen.getDisplayMatching(host.getBounds())
       : screen.getPrimaryDisplay();
     const wa = display.workArea;
-    return { left: wa.x, top: wa.y, width: wa.width, height: wa.height, scaleFactor: display.scaleFactor || 1 };
+    return { x: wa.x, y: wa.y, left: wa.x, top: wa.y, width: wa.width, height: wa.height, scaleFactor: display.scaleFactor || 1 };
   } catch {
-    return { left: 0, top: 0, width: 1440, height: 900, scaleFactor: 1 };
+    return { x: 0, y: 0, left: 0, top: 0, width: 1440, height: 900, scaleFactor: 1 };
   }
 }
 
@@ -569,14 +569,15 @@ function attachPageEntry({
     if (rec?.state !== 'completed' && rec?.state !== 'canceled') return;
     entry.downloads = Math.max(0, entry.downloads - 1);
     if (rec.state === 'completed') {
-      const finalPath = page.downloadDir && rec.suggestedFilename
-        ? path.join(page.downloadDir, rec.suggestedFilename)
-        : rec.suggestedFilename;
-      report(entry, { download: { name: rec.suggestedFilename || 'download', path: finalPath, bytes: rec.receivedBytes || 0 } });
+      const finalPath = rec.savedPath
+        || (page.downloadDir && rec.suggestedFilename ? path.join(page.downloadDir, rec.suggestedFilename) : rec.suggestedFilename);
+      const finalName = rec.savedName || rec.suggestedFilename || 'download';
+      const finalBytes = Number.isSafeInteger(rec.bytes) ? rec.bytes : (rec.receivedBytes || 0);
+      report(entry, { download: { name: finalName, path: finalPath, bytes: finalBytes } });
     } else {
       report(entry, { task: '下载未完成' });
     }
-    logWindowEvent(entry, 'download', rec.state, { detail: 'bytes=' + (rec.receivedBytes || 0) });
+    logWindowEvent(entry, 'download', rec.state, { detail: 'bytes=' + (rec.bytes ?? rec.receivedBytes ?? 0) });
     if (!entry.downloads && entry.reclaimAfterDownload && !quitting && windows.get(id) === entry) {
       entry.reclaimAfterDownload = false;
       void closeWindow(id).catch(() => {});
@@ -618,6 +619,9 @@ function attachPageEntry({
 }
 
 async function loadBrowserPage(entry, url) {
+  if (!entry.temporaryProfile && !isBitProfileId(entry.profileId) && chromeProvider?.getInstance(entry.profileId)?.proxyRestartRequired) {
+    throw Object.assign(Error('该 Profile 的代理模式已切换，请先重启 Profile 使新路由生效。'), { code: 'profile_proxy_restart_required' });
+  }
   try {
     const page = entry.view.webContents;
     if (entry.external) await loadWithinDeadline(page, url);
@@ -674,6 +678,10 @@ async function createWindow({ url = 'about:blank', profileId, restore = false, w
       staleTabsWarning = opened.staleTabsWarning || 0;
       wireInstancePopups(opened.instance.conn, profile.id, 'bitbrowser');
     } else {
+      const existingInst = chromeProvider.getInstance(profile.id);
+      if (existingInst?.proxyRestartRequired) {
+        throw Object.assign(Error('该 Profile 的代理模式已切换，请先重启 Profile 使新路由生效。'), { code: 'profile_proxy_restart_required' });
+      }
       const { proxyUpstream, requireProxy } = await resolveProxyOptionsForLocalProfile(profile.id);
       const effectiveMode = launchMode || (isSmoke ? 'headless' : (profile.launchMode || appSettings.defaultLaunchMode || 'behind'));
       const extensionDirs = library?.extensionDirsForProfile(profile.id) || [];
@@ -694,6 +702,7 @@ async function createWindow({ url = 'about:blank', profileId, restore = false, w
       wireInstancePopups(opened.instance.conn, profile.id, 'chrome');
       void profiles.touch(profile.id).catch(() => {});
       if (requireProxy && opened.instance.bridge) {
+        profileProxies.attachBridge?.(profile.id, proxyUpstream);
         void probeBridgeExit(opened.instance.bridge.port, { allowLoopback: isSmoke })
           .then(egress => {
             if (egress?.ok) profileProxies.recordBridgeEgress?.(profile.id, egress);
@@ -777,7 +786,10 @@ async function closeWindow(id, keepTabs = false, discardTemporary = false) {
           savedTab = true;
         }
         await new Promise((resolve, reject) => {
+          let settled = false;
           const finish = error => {
+            if (settled) return;
+            settled = true;
             clearTimeout(timer);
             page.off('destroyed', destroyed);
             page.off('will-prevent-unload', blocked);
@@ -789,8 +801,14 @@ async function closeWindow(id, keepTabs = false, discardTemporary = false) {
           const timer = setTimeout(() => finish(tabCloseError('close_timeout')), remaining);
           page.once('destroyed', destroyed);
           page.once('will-prevent-unload', blocked);
-          try { page.close({ waitForBeforeUnload: !discard }); }
-          catch (error) { finish(error); }
+          try {
+            Promise.resolve(page.close({ waitForBeforeUnload: !discard, timeoutMs: remaining })).then(res => {
+              if (!res) return;
+              if (res.closed === true) finish();
+              else if (res.reason === 'beforeunload') finish(tabCloseError('beforeunload'));
+              else if (res.closed === false) finish(tabCloseError('close_timeout'));
+            }, err => finish(err));
+          } catch (error) { finish(error); }
         });
         return { id, closed: true };
       } catch (error) {
@@ -860,7 +878,9 @@ async function finishTask(sessionId, taskId, disconnect) {
   for (const entry of windows.values()) {
     if (!temporary.includes(entry.temporaryProfile) && !(disconnect && belongs(entry.taskScope))) continue;
     const page = entry.view.webContents;
-    if (page && !page.isDestroyed() && page.isLoadingMainFrame()) page.stop();
+    if (page && !page.isDestroyed() && page.isLoadingMainFrame()) {
+      try { page.stop?.(); } catch {}
+    }
   }
   await Promise.allSettled([...temporary.flatMap(lease => [...lease.pending]), ...persistent.flatMap(lease => lease.pending)]);
   const producing = [...windows.values()].flatMap(entry => [...(entry.pendingInputs ?? [])]
@@ -1570,8 +1590,13 @@ async function dispatchWindowAction(action, args, source, client, sessionId, ent
       timeoutMs: args.timeoutMs,
       async openWorkerTab(url, { timeoutMs }) {
         const page = await conn.createPage({ url: 'about:blank', background: true });
-        await page.loadURL(url, { timeoutMs });
-        return { page, engine: new BrowserEngine({ view: { webContents: page }, id: 'fanout-' + randomUUID().slice(0, 8) }) };
+        try {
+          await page.loadURL(url, { timeoutMs });
+          return { page, engine: new BrowserEngine({ view: { webContents: page }, id: 'fanout-' + randomUUID().slice(0, 8) }) };
+        } catch (error) {
+          await conn.send('Target.closeTarget', { targetId: page.targetId }).catch(() => {});
+          throw error;
+        }
       },
       async closeWorkerTab({ page }) {
         await conn.send('Target.closeTarget', { targetId: page.targetId }).catch(() => {});
@@ -1635,7 +1660,13 @@ async function dispatchWindowAction(action, args, source, client, sessionId, ent
     const group = action === 'batch' ? args.steps : [args];
     if (!Array.isArray(group) || !group.length) throw Error('请发送一个实时动作，或一个连续填表动作组。');
     const act = { ...group[0] };
-    if (act.type === 'navigate') act.url = webUrl(act.url);
+    if (act.type === 'navigate') {
+      act.url = webUrl(act.url);
+    }
+    if (['navigate', 'reload', 'back'].includes(act.type) && !entry.temporaryProfile && !isBitProfileId(entry.profileId) &&
+        chromeProvider?.getInstance(entry.profileId)?.proxyRestartRequired) {
+      throw Object.assign(Error('该 Profile 的代理模式已切换，请先重启 Profile 使新路由生效。'), { code: 'profile_proxy_restart_required' });
+    }
     let result;
     entry.externalInput = source !== 'human';
     entry.actionTaskScope = scope;
@@ -1923,12 +1954,27 @@ async function handleShellRequest(action, args) {
       if (!args.id || !profiles.get(args.id)) throw Error('请选择有效的本机 Profile。');
       const saved = await profileProxies.save({ ...args, profileId: args.id });
       const inst = chromeProvider.getInstance(args.id);
-      if (inst?.bridge) {
-        const upstream = saved.mode === 'system' ? null : await profileProxies.resolveUpstream(args.id).catch(() => null);
-        chromeProvider.updateProfileProxy(args.id, upstream);
+      let restartRequired = Boolean(saved.restartRequired);
+      if (inst) {
+        const wantsProxy = saved.mode !== 'system';
+        const hasBridge = Boolean(inst.bridge);
+        if (hasBridge && wantsProxy) {
+          // Proxy-to-proxy hot-swap on the existing local bridge without restarting Chrome.
+          const upstream = await profileProxies.resolveUpstream(args.id).catch(() => null);
+          chromeProvider.updateProfileProxy(args.id, upstream);
+          inst.proxyRestartRequired = false;
+          profileProxies.attachBridge?.(args.id, upstream);
+          restartRequired = false;
+        } else if (hasBridge !== wantsProxy) {
+          // Switching between system route and bridged proxy requires restarting Chrome; fail-closed on old bridge if any.
+          if (hasBridge) chromeProvider.updateProfileProxy(args.id, null);
+          inst.proxyRestartRequired = true;
+          profileProxies.markBridgeRestartRequired?.(args.id, true);
+          restartRequired = true;
+        }
       }
       emit('profiles', publicProfiles());
-      return saved;
+      return { ...saved, restartRequired };
     }
     case 'profileProxyRotate': {
       if (!args.id || !profiles.get(args.id)) throw Error('请选择有效的本机 Profile。');
@@ -1937,7 +1983,11 @@ async function handleShellRequest(action, args) {
       return rotated;
     }
     case 'proxyParseLines': return parseStaticProxyLines(args.text || '');
-    case 'proxyBatchSave': return profileProxies.saveBatchStatic(args.entries || [], chromeProvider);
+    case 'proxyBatchSave': {
+      const savedBatch = await profileProxies.saveBatchStatic(args.entries || [], chromeProvider);
+      emit('profiles', publicProfiles());
+      return savedBatch;
+    }
     case 'profileMode': return setProfileMode(args.id, args.mode);
     case 'profileOpen': return changeProfile(args.id, () => openProfile(args.id, args));
     case 'profileClose': return changeProfile(args.id, () => closeProfile(args.id));
@@ -2035,15 +2085,39 @@ async function handleShellRequest(action, args) {
       return passwordCsvImporter.loadFromFile(choice.filePaths[0]);
     }
     case 'passwordCsvExportToProfile': {
-      if (!args.profileId || !profiles.get(args.profileId)) throw Error('请选择目标本机 Chrome Profile。');
+      const targetProfile = args.profileId && profiles.get(args.profileId);
+      if (!targetProfile) throw Error('请选择目标本机 Chrome Profile。');
       const written = await passwordCsvImporter.writeSubsetCsv(args.sessionId, {
         domains: args.domains,
         recordIds: args.recordIds,
       });
-      // Open target Profile directly to Chrome's native Password Manager settings page
-      await openProfile(args.profileId, { url: 'chrome://password-manager/settings', launchMode: 'foreground' });
-      shell.showItemInFolder(written.filePath);
-      return written;
+      try {
+        const { proxyUpstream, requireProxy } = await resolveProxyOptionsForLocalProfile(targetProfile.id);
+        const extensionDirs = library?.extensionDirsForProfile(targetProfile.id) || [];
+        // Trusted desktop-only internal Chrome navigation (bypasses external HTTP(S)-only webUrl validator).
+        const opened = await chromeProvider.openTab(targetProfile.id, {
+          url: 'chrome://password-manager/settings',
+          background: false,
+          launchMode: 'foreground',
+          proxyUpstream,
+          requireProxy,
+          extensionDirs,
+          enableExtensionDebugging: true,
+          windowBounds: targetProfile.windowBounds || null,
+          lang: targetProfile.lang || '',
+          timezone: targetProfile.timezone || '',
+          muted: targetProfile.muted === true,
+        });
+        wireInstancePopups(opened.instance.conn, targetProfile.id, 'chrome');
+        attachPageEntry({ page: opened.page, profileId: targetProfile.id, provider: 'chrome', offscreen: false });
+        await chromeProvider.bringProfileToFront(targetProfile.id).catch(() => {});
+        shell.showItemInFolder(written.filePath);
+        emit('state', publicState());
+        return written;
+      } catch (error) {
+        await wipeAndUnlink(written.filePath).catch(() => {});
+        throw error;
+      }
     }
     case 'passwordCsvDispose': return passwordCsvImporter.disposeSession(args.sessionId);
 
@@ -2316,7 +2390,8 @@ async function start() {
     getWorkArea: getWorkAreaForHost,
     allowLoopbackProxy: isSmoke,
   });
-  chromeProvider.on('profile-closed', () => {
+  chromeProvider.on('profile-closed', ({ profileId } = {}) => {
+    if (profileId) void profileProxies?.release(profileId).catch(() => {});
     if (!quitting) emit('state', publicState());
   });
 

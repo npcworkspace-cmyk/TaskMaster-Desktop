@@ -68,7 +68,9 @@ async function loadWithinDeadline(page, destination) {
   const deadline = new Promise((_, reject) => {
     timer = setTimeout(() => {
       reject(Object.assign(Error('页面加载超时。'), { code: 'navigation_timeout' }));
-      if (!page.isDestroyed()) page.stop();
+      try {
+        if (!page.isDestroyed?.()) page.stop?.();
+      } catch {}
     }, 24_000);
   });
   try { return await Promise.race([page.loadURL(destination), deadline]); }
