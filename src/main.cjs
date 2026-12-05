@@ -30,6 +30,7 @@ const { BitBrowserProvider, isBitBuiltinUrl } = require('./bitbrowser-provider.c
 const { scanInstalledBitKernels, buildKernelDiagnosisReport, runTenPointCdpProbe } = require('./cdp-compat-probe.cjs');
 const { PasswordCsvImportManager } = require('./password-csv-import.cjs');
 const { checkProfileSessions, clearSingleSiteData } = require('./session-watchdog.cjs');
+const { MacroRecorderManager } = require('./macro-recorder.cjs');
 const { createTemporaryProfiles } = require('./temporary-profiles.cjs');
 const { createAgentProfileLeases, PROFILE_LEASE_ACTIONS } = require('./agent-profile-leases.cjs');
 const { validFormBatch } = require('./form-batch.cjs');
@@ -79,7 +80,7 @@ const navigationAdmission = createNavigationAdmission();
 
 let host, jobs, crawls, crawlBrowser, gateway, demo, demoBase, tray;
 let profiles, profileProxies, library, extensionCatalog, chromeStore, activityLog;
-let chromeProvider, bitBrowser;
+let chromeProvider, bitBrowser, macroRecorder;
 let bitProfiles = [];
 let bitConfig = { enabled: false, baseUrl: 'http://127.0.0.1:54345', hasToken: false, maxConcurrentWindows: 8, keepOpenIds: [], keepOpenGroups: [] };
 let appSettings = { customChromePath: '', defaultLaunchMode: 'behind', copilotOverlay: false };
@@ -2062,6 +2063,45 @@ async function handleShellRequest(action, args) {
       return clearSingleSiteData(conn, args.origin, args.storageTypes);
     }
 
+    // --- Manual Per-Window Macro Recorder (Desktop-only, OFF by default, #23) ---
+    case 'macroList': return macroRecorder.list();
+    case 'macroStart': {
+      const entry = entryFor(args.windowId);
+      if (backgroundOwns(entry.id)) throw Error('后台任务运行期间无法录制宏。');
+      const prevLock = entry.humanLock;
+      return macroRecorder.startRecording({
+        windowId: entry.id,
+        page: entry.page,
+        setLock: () => {
+          entry.humanLock = true;
+          report(entry);
+          return () => {
+            entry.humanLock = prevLock;
+            report(entry);
+          };
+        },
+      });
+    }
+    case 'macroStop': return macroRecorder.stopAndSave({ name: args.name });
+    case 'macroDelete': return macroRecorder.deleteMacro(args.id);
+    case 'macroReplay': {
+      const entry = entryFor(args.windowId);
+      if (backgroundOwns(entry.id)) throw Error('后台任务运行期间无法回放宏。');
+      const prevLock = entry.humanLock;
+      return macroRecorder.replay({
+        id: args.id,
+        page: entry.page,
+        setLock: () => {
+          entry.humanLock = true;
+          report(entry);
+          return () => {
+            entry.humanLock = prevLock;
+            report(entry);
+          };
+        },
+      });
+    }
+
     // --- Non-sensitive Config Export / Import ---
     case 'exportConfig': {
       const choice = await dialog.showSaveDialog(host, {
@@ -2307,6 +2347,7 @@ async function start() {
     chromeProvider,
     isProfileOpen: id => Boolean(chromeProvider.getInstance(id)),
   });
+  macroRecorder = await MacroRecorderManager.open(dataPath('macros.json'));
   extensionCatalog = createExtensionCatalog(library);
   chromeStore = createChromeStore(library);
 
@@ -2419,6 +2460,7 @@ app.on('before-quit', event => {
   bitBrowser?.detachAll();
 
   Promise.allSettled([
+    macroRecorder?.abortRecording(),
     passwordCsvImporter.disposeAll(),
     jobs?.close(),
     crawls?.close(),
