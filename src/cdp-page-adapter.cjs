@@ -12,6 +12,7 @@ class CdpPageAdapter extends EventEmitter {
     sessionId,
     browserContextId,
     openerId,
+    downloadDir = null,
     url = 'about:blank',
     title = '',
     transport,
@@ -26,10 +27,12 @@ class CdpPageAdapter extends EventEmitter {
     this.sessionId = sessionId;
     this.browserContextId = browserContextId;
     this.openerId = openerId || undefined;
+    this.downloadDir = downloadDir;
     this.transport = transport;
     this.onCloseTarget = onCloseTarget;
     this.onChildSessionAttach = onChildSessionAttach;
     this.onChildSessionDetach = onChildSessionDetach;
+    this._networkUsers = 0;
 
     this._url = url;
     this._title = title;
@@ -87,6 +90,20 @@ class CdpPageAdapter extends EventEmitter {
       this.sendCommand('Page.setLifecycleEventsEnabled', { enabled: true }),
     ]);
     await this.refreshFrameAndHistory();
+  }
+
+  async acquireNetworkDomain(options = {}) {
+    this._networkUsers++;
+    if (this._networkUsers === 1) {
+      await this.sendCommand('Network.enable', options);
+    }
+  }
+
+  async releaseNetworkDomain() {
+    this._networkUsers = Math.max(0, this._networkUsers - 1);
+    if (this._networkUsers === 0 && this.debugger.isAttached()) {
+      await this.sendCommand('Network.disable').catch(() => {});
+    }
   }
 
   async refreshFrameAndHistory() {

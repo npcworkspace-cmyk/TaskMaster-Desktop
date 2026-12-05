@@ -173,7 +173,7 @@ const tools = [
     focused: { type: 'boolean', description: 'Read geometry only for matched button/link controls when preparing a click. Use observe for a whole-page revision.' },
   }, ['id', 'query'], true),
   tool('browser_wait', 'wait', 'Wait for text, a URL, selector state, a download, or a scene change since an observe or find cacheKey.', {
-    id, condition: waitCondition, frameId, timeoutMs: integer(1, 30000), since: string, scope: string, limit: integer(1, 120), geometry, receiptOnly,
+    id, condition: waitCondition, frameId, timeoutMs: integer(1, 180000), since: string, scope: string, limit: integer(1, 120), geometry, receiptOnly,
   }, ['id', 'condition'], true),
   tool('browser_capture', 'capture', 'Capture a viewport JPEG and reuse captureId with image-pixel coordinates. Use ref or a top-viewport CSS rect to crop. Use fullPage alone for a bounded document JPEG without a coordinate action ID.', {
     id, ref: string, rect: crop, revision: string, quality: integer(35, 85), maxWidth: integer(16, MAX_IMAGE_SIDE),
@@ -228,7 +228,7 @@ const tools = [
     checked: { type: 'boolean', description: 'Required desired checkbox state for setChecked. Use with match and omit ref and waitFor.' },
     files: { type: 'array', minItems: 1, maxItems: MAX_UPLOAD_FILES,
       items: { type: 'string', minLength: 1, maxLength: MAX_UPLOAD_PATH },
-      description: 'For upload or uploadChooser. Explicit absolute paths to regular local files, up to 100 MiB total. Selects files for a separate submission.' },
+      description: 'For upload or uploadChooser. Explicit absolute paths to regular local files, up to 1 GiB total. Selects files for a separate submission.' },
   }, ['id', 'type']),
   tool('browser_batch', 'batch', 'Apply up to five known form edits in one window. For multiple steps choose exact names and roles for fill, selectOption or setChecked. The batch stops at the first unsafe or unverified result and reports progress. Use browser_act for navigation or submission.', {
     id, geometry, taskId,

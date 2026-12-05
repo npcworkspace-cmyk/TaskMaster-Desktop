@@ -135,9 +135,24 @@ class PageSignals {
       await this.command('Runtime.enable', {}, sessionId);
       await this.command('Page.enable', {}, sessionId);
       await this.command('Runtime.addBinding', { name: binding, executionContextName: world }, sessionId);
-      await this.command('Page.addScriptToEvaluateOnNewDocument', {
-        source: `(${installSignals.toString()})()`, worldName: world, runImmediately: true,
-      }, sessionId);
+      const source = `(${installSignals.toString()})()`;
+      try {
+        await this.command('Page.addScriptToEvaluateOnNewDocument', {
+          source, worldName: world, runImmediately: true,
+        }, sessionId);
+      } catch {
+        // Legacy Chromium (<120) compatibility fallback (#35).
+        await this.command('Page.addScriptToEvaluateOnNewDocument', { source, worldName: world }, sessionId);
+        const { frameTree } = await this.command('Page.getFrameTree', {}, sessionId).catch(() => ({}));
+        if (frameTree?.frame?.id) {
+          const { executionContextId } = await this.command('Page.createIsolatedWorld', {
+            frameId: frameTree.frame.id, worldName: world,
+          }, sessionId).catch(() => ({}));
+          if (executionContextId) {
+            await this.command('Runtime.evaluate', { contextId: executionContextId, expression: source }, sessionId).catch(() => {});
+          }
+        }
+      }
       if (!sessionId) this.ready = true;
       return true;
     })().catch(() => false);

@@ -3,7 +3,9 @@
 const { FORM_TARGET_ROLES } = require('./form-batch.cjs');
 
 const { createHash, randomUUID } = require('node:crypto');
-const { isAbsolute } = require('node:path');
+const { existsSync, renameSync, statSync } = require('node:fs');
+const path = require('node:path');
+const { isAbsolute } = path;
 const { setTimeout: delay } = require('node:timers/promises');
 const { PageSignals } = require('./page-signals.cjs');
 const { FrameSessions, flattenFrames } = require('./frame-sessions.cjs');
@@ -495,11 +497,29 @@ function dialogMetadata(current) {
   return dialogs.length ? { dialogs } : {};
 }
 
+function sanitizeDownloadName(raw) {
+  const base = path.basename(String(raw || 'download').replace(/[\x00-\x1f\x7f<>:"/\\|?*]+/g, '_')).trim();
+  const safe = base && base !== '.' && base !== '..' ? base : 'download';
+  return safe.slice(0, 180);
+}
+
+function uniqueDownloadTarget(directory, filename) {
+  const parsed = path.parse(filename);
+  let candidate = path.join(directory, filename);
+  for (let i = 1; i <= 500 && existsSync(candidate); i++) {
+    candidate = path.join(directory, `${parsed.name} (${i})${parsed.ext}`);
+  }
+  return candidate;
+}
+
 function downloadObserver(contents, expected, notify) {
   const expectedName = typeof expected === 'string' ? expected.trim() : '';
   const watching = expected === true || Boolean(expectedName);
   let result, observed;
+  let activeGuid = null;
   const completed = Promise.withResolvers();
+
+  // Electron session will-download path (kept for legacy unit-test mocks).
   const listener = (_event, item, source) => {
     if (source !== contents || result) return;
     const name = item.getFilename();
@@ -520,6 +540,53 @@ function downloadObserver(contents, expected, notify) {
       if (matches) completed.resolve();
     });
   };
+
+  // Real Chrome / BitBrowser CDP download path (Browser.downloadWillBegin / downloadProgress).
+  const onCdpBegin = record => {
+    if (!record?.guid || result) return;
+    const name = sanitizeDownloadName(record.suggestedFilename || 'download');
+    const download = { name: name.slice(0, 256), state: 'started' };
+    const matches = !expectedName || name === expectedName || record.suggestedFilename === expectedName;
+    if (matches) {
+      result = download;
+      activeGuid = record.guid;
+    } else if (!observed) {
+      observed = download;
+    }
+  };
+  const onCdpProgress = record => {
+    if (!record?.guid) return;
+    const target = record.guid === activeGuid ? result : (!activeGuid ? observed : null);
+    if (!target) return;
+    if (record.state === 'completed' || record.state === 'canceled') {
+      target.state = record.state === 'completed' ? 'completed' : 'cancelled';
+      if (record.state === 'completed') {
+        const dir = contents.downloadDir;
+        if (dir && isAbsolute(dir)) {
+          const guidFile = path.join(dir, record.guid);
+          const directFile = path.join(dir, target.name);
+          let finalPath = null;
+          if (existsSync(guidFile)) {
+            const dest = uniqueDownloadTarget(dir, target.name);
+            try { renameSync(guidFile, dest); finalPath = dest; }
+            catch { finalPath = guidFile; }
+          } else if (existsSync(directFile)) {
+            finalPath = directFile;
+          }
+          if (finalPath) {
+            target.path = finalPath;
+            try { target.bytes = statSync(finalPath).size; } catch {}
+          }
+        }
+        if (target.bytes === undefined && Number.isSafeInteger(record.receivedBytes) && record.receivedBytes >= 0) {
+          target.bytes = record.receivedBytes;
+        }
+      }
+      notify();
+      if (record.guid === activeGuid) completed.resolve();
+    }
+  };
+
   return {
     get current() { return result || observed; },
     get matched() { return !watching || result?.state === 'completed'; },
@@ -532,8 +599,18 @@ function downloadObserver(contents, expected, notify) {
         await Promise.race([completed.promise, delay(Math.max(0, ms), undefined, { signal: waitSignal })]);
       } finally { endTimer.abort(); }
     },
-    attach: () => { if (watching) contents.session?.on('will-download', listener); },
-    close: () => { if (watching) contents.session?.off('will-download', listener); }
+    attach: () => {
+      if (!watching) return;
+      contents.session?.on('will-download', listener);
+      contents.on?.('download-will-begin', onCdpBegin);
+      contents.on?.('download-progress', onCdpProgress);
+    },
+    close: () => {
+      if (!watching) return;
+      contents.session?.off('will-download', listener);
+      contents.off?.('download-will-begin', onCdpBegin);
+      contents.off?.('download-progress', onCdpProgress);
+    },
   };
 }
 
@@ -766,6 +843,14 @@ class BrowserEngine {
     this.actionReceipts = new Map();
     this.visualCaptures = new Map();
     this.revisionFrames = new Map();
+    this.actionCounter = 0;
+  }
+
+  // Periodic CDP object handle hygiene for 100+ step long operations (#14).
+  maybePruneHandles() {
+    this.actionCounter++;
+    if (this.actionCounter % 40 !== 0) return;
+    void this.command('Runtime.releaseObjectGroup', { objectGroup: 'console' }).catch(() => {});
   }
 
   enqueue(run) {
@@ -1226,7 +1311,7 @@ class BrowserEngine {
     condition.frameId ||= frameId;
     if (!condition.explicit || condition.targetText || condition.openedWindow) throw contextError('invalid_condition', 'Give a page observation condition.');
     const started = performance.now();
-    const deadline = started + boundedNumber(timeoutMs ?? condition.timeoutMs, watch ? 180000 : 5000, 50, watch ? WATCH_MAX_MS : 25000);
+    const deadline = started + boundedNumber(timeoutMs ?? condition.timeoutMs, watch ? 180000 : 5000, 50, watch ? WATCH_MAX_MS : 180000);
     const downloads = downloadObserver(this.contents, condition.download, () => this.signals.changed());
     downloads.attach();
     try {
@@ -2493,6 +2578,16 @@ class BrowserEngine {
           ...(dialogClosed ? { dialogClosed } : {}),
           snapshot: this.snapshot(after, { ...snapshotOptions, since: options.fullAfter ? undefined : options.since || baseline.cacheKey }) });
       } catch (error) {
+        if ((error?.code === 'target_closed' || this.contents.isDestroyed?.()) && this.openerWindowId) {
+          return finish({
+            ok: true,
+            verified: true,
+            code: 'popup_closed_return_to_opener',
+            state: 'popup_closed',
+            openerWindowId: this.openerWindowId,
+            feedback: 'The popup window closed after the action. Continue from openerWindowId.',
+          });
+        }
         const known = typeof error.code === 'string' && /^[a-z_]+$/u.test(error.code);
         let blocker;
         let snapshot;
@@ -2510,6 +2605,7 @@ class BrowserEngine {
         if (!popupFinalizing && this.popupEvidence === popups) this.popupEvidence = undefined;
         releaseSurface?.();
         downloads?.close();
+        this.maybePruneHandles();
       }
     });
   }

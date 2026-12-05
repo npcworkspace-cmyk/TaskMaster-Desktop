@@ -5,7 +5,7 @@ const fs = require('node:fs/promises');
 const { constants } = require('node:fs');
 
 const MAX_UPLOAD_FILES = 10;
-const MAX_UPLOAD_BYTES = 100 * 1024 * 1024;
+const MAX_UPLOAD_BYTES = 1024 * 1024 * 1024; // 1 GiB (zero-copy local path via CDP DOM.setFileInputFiles, #12)
 const MAX_UPLOAD_PATH = 4096;
 
 function uploadError(code, message) {
@@ -49,7 +49,7 @@ async function uploadFiles(files) {
     if (seen.has(key)) throw uploadError('invalid_upload', 'Supply each local file only once.');
     seen.add(key);
     bytes += details.size;
-    if (bytes > MAX_UPLOAD_BYTES) throw uploadError('upload_limit', 'Selected files must total no more than 100 MiB.');
+    if (bytes > MAX_UPLOAD_BYTES) throw uploadError('upload_limit', 'Selected files must total no more than 1 GiB.');
     selected.push({ path: resolved, name: path.basename(resolved), bytes: details.size });
   }
   return selected;

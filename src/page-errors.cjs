@@ -17,9 +17,76 @@ function webUrl(value) {
   if (url && ['http:', 'https:'].includes(url.protocol) && !url.username && !url.password) return url;
 }
 
-// Electron subscriptions are per session. Multiplex one callback without
-// touching the separate Network CDP domain that the JSON feed owns.
+const cdpResourceMap = {
+  Document: 'mainFrame',
+  SubDocument: 'subFrame',
+  Stylesheet: 'stylesheet',
+  Script: 'script',
+  Image: 'image',
+  Font: 'font',
+  Object: 'object',
+  XHR: 'xhr',
+  Fetch: 'xhr',
+  Ping: 'ping',
+  Media: 'media',
+  Other: 'other',
+};
+
+// Supports both CDP (real Chrome / BitBrowser CdpPageAdapter) and Electron session.webRequest (legacy unit test mocks).
 function subscribeNetwork(contents, listener) {
+  if (!contents.session?.webRequest && contents.debugger?.on) {
+    const requests = new Map();
+    const onMessage = (_event, method, params = {}, sessionId) => {
+      if (sessionId) return;
+      if (method === 'Network.requestWillBeSent') {
+        const req = params.request;
+        if (params.requestId && req?.url) {
+          requests.set(params.requestId, {
+            method: req.method,
+            initiatorOrigin: webUrl(params.documentURL)?.origin || webUrl(params.initiator?.url)?.origin || null,
+          });
+          if (requests.size > 256) requests.delete(requests.keys().next().value);
+        }
+        if (params.redirectResponse && params.request?.url) {
+          const prev = params.redirectResponse;
+          const mapped = cdpResourceMap[params.type] || 'other';
+          listener({
+            statusCode: prev.status,
+            resourceType: mapped,
+            url: prev.url,
+            method: params.request.method,
+            initiatorOrigin: webUrl(params.documentURL)?.origin || webUrl(prev.url)?.origin,
+          });
+        }
+      } else if (method === 'Network.responseReceived') {
+        const meta = requests.get(params.requestId);
+        requests.delete(params.requestId);
+        const res = params.response;
+        if (!res) return;
+        const mapped = cdpResourceMap[params.type] || 'other';
+        listener({
+          statusCode: res.status,
+          resourceType: mapped,
+          url: res.url,
+          method: meta?.method || 'GET',
+          initiatorOrigin: meta?.initiatorOrigin || webUrl(contents.getURL())?.origin,
+        });
+      }
+    };
+    contents.debugger.on('message', onMessage);
+    if (typeof contents.acquireNetworkDomain === 'function') {
+      void contents.acquireNetworkDomain({ maxTotalBufferSize: 131072, maxResourceBufferSize: 32768 }).catch(() => {});
+    } else if (contents.debugger.isAttached?.()) {
+      void contents.debugger.sendCommand('Network.enable', { maxTotalBufferSize: 131072, maxResourceBufferSize: 32768 }).catch(() => {});
+    }
+    return () => {
+      contents.debugger.off('message', onMessage);
+      requests.clear();
+      if (typeof contents.releaseNetworkDomain === 'function') {
+        void contents.releaseNetworkDomain().catch(() => {});
+      }
+    };
+  }
   const network = contents.session.webRequest;
   let listeners = completedListeners.get(network);
   if (!listeners) {
@@ -152,8 +219,21 @@ class PageErrorTap {
   }
 
   onNetwork(state, details) {
-    if (this.current !== state || state.refreshing || !Number.isSafeInteger(details.statusCode) ||
-        details.statusCode < 300 || details.statusCode > 599 || !resourceTypes.has(details.resourceType)) return;
+    if (this.current !== state || !Number.isSafeInteger(details.statusCode)) return;
+    if (details.resourceType === 'mainFrame') {
+      if (details.statusCode >= 400 && details.statusCode <= 599) {
+        const url = webUrl(details.url);
+        if (url && this.sameDocument(state, url.href)) {
+          state.refreshing = false;
+          this.push(state, { kind: 'http', status: details.statusCode, resourceType: 'mainFrame', routeId: opaqueRoute(state, url.pathname) });
+        }
+      } else if (state.refreshing) {
+        const url = webUrl(details.url);
+        if (url && this.sameDocument(state, url.href)) state.refreshing = false;
+      }
+      return;
+    }
+    if (state.refreshing || details.statusCode < 300 || details.statusCode > 599 || !resourceTypes.has(details.resourceType)) return;
     const url = webUrl(details.url);
     if (url?.origin !== state.origin || details.initiatorOrigin !== state.origin) return;
     this.push(state, { kind: 'http', status: details.statusCode, resourceType: details.resourceType,

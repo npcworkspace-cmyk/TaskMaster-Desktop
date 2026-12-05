@@ -117,7 +117,11 @@ class NetworkJsonTap {
       state.frameId = frame.id;
       state.loaderId = frame.loaderId;
       state.enabled = true;
-      await this.engine.command('Network.enable', { maxTotalBufferSize: MAX_BUFFER, maxResourceBufferSize: MAX_BODY });
+      if (typeof this.contents.acquireNetworkDomain === 'function') {
+        await this.contents.acquireNetworkDomain({ maxTotalBufferSize: MAX_BUFFER, maxResourceBufferSize: MAX_BODY });
+      } else {
+        await this.engine.command('Network.enable', { maxTotalBufferSize: MAX_BUFFER, maxResourceBufferSize: MAX_BODY });
+      }
       if (!this.isCurrent(state)) throw new Error('页面已变化，请在当前页面重新启动 JSON 数据流。');
       return this.status();
     } catch (error) {
@@ -153,7 +157,11 @@ class NetworkJsonTap {
     state.hashes.clear();
     if (disable && state.enabled && this.target.isAttached?.()) {
       this.cleanup = this.cleanup.then(async () => {
-        if (this.target.isAttached?.()) await this.target.sendCommand('Network.disable');
+        if (typeof this.contents.releaseNetworkDomain === 'function') {
+          await this.contents.releaseNetworkDomain();
+        } else if (this.target.isAttached?.()) {
+          await this.target.sendCommand('Network.disable');
+        }
       }).catch(() => {});
     }
   }

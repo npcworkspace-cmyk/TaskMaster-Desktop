@@ -50,7 +50,16 @@ function readRows({ selector, fields, offset, limit }) {
       try {
         const value = el.getAttribute('href');
         if (!value) return null;
-        const url = new URL(value, document.baseURI);
+        const trimmed = value.trim();
+        if (/^mailto:/i.test(trimmed)) {
+          const clean = trimmed.replace(/[\x00-\x1f\x7f]/g, '').slice(0, 320);
+          return /^mailto:[^\s@/?#]+@[^\s@/?#]+/i.test(clean) ? clean : null;
+        }
+        if (/^tel:/i.test(trimmed)) {
+          const clean = trimmed.replace(/[\x00-\x1f\x7f]/g, '').slice(0, 64);
+          return /^tel:[+\d().\s-]{3,56}$/i.test(clean) ? clean : null;
+        }
+        const url = new URL(trimmed, document.baseURI);
         return /^https?:$/.test(url.protocol) && !url.username && !url.password ? url.href.slice(0, 2048) : null;
       } catch { return null; }
     }

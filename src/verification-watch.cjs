@@ -18,10 +18,21 @@ function validVerificationWatch(value) {
 }
 
 function readSignals({ origin, known, custom }) {
+  function isVisible(element) {
+    const rect = element.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return false;
+    if (typeof element.checkVisibility === 'function') {
+      try {
+        if (!element.checkVisibility({ opacityProperty: true, visibilityProperty: true })) return false;
+      } catch {
+        // Legacy Chromium (<122) fallback (#35).
+      }
+    }
+    const style = getComputedStyle(element);
+    return style.display !== 'none' && style.visibility !== 'hidden' && style.visibility !== 'collapse' && Number.parseFloat(style.opacity || '1') > 0;
+  }
   function hasVisible(selector) {
-    return Array.from(document.querySelectorAll(selector)).slice(0, 40).some(element =>
-      element.checkVisibility({ opacityProperty: true, visibilityProperty: true }) &&
-      element.getBoundingClientRect().width > 0 && element.getBoundingClientRect().height > 0);
+    return Array.from(document.querySelectorAll(selector)).slice(0, 40).some(isVisible);
   }
   if (location.origin !== origin || !document.body) return { challenge: false, ready: false };
   const challenge = hasVisible(known) || Boolean(custom && hasVisible(custom.challengeSelector));

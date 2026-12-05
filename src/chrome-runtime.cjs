@@ -75,6 +75,7 @@ class CdpBrowserConnection extends EventEmitter {
     this.pages = new Map();          // targetId -> CdpPageAdapter
     this.sessionToPage = new Map();  // sessionId (main or child iframe) -> CdpPageAdapter
     this.downloads = new Map();      // guid -> { page, suggestedFilename, url, state, totalBytes, receivedBytes }
+    this.downloadDirs = new Map();   // browserContextId || 'default' -> downloadPath
     this.versionInfo = null;
 
     this.ws.addEventListener('message', event => this.onRawMessage(event.data));
@@ -231,6 +232,7 @@ class CdpBrowserConnection extends EventEmitter {
       sessionId,
       browserContextId: targetInfo.browserContextId,
       openerId: targetInfo.openerId,
+      downloadDir: this.downloadDirs.get(targetInfo.browserContextId || 'default') || this.downloadDirs.get('default') || null,
       url: targetInfo.url || 'about:blank',
       title: targetInfo.title || '',
       transport: this,
@@ -266,6 +268,12 @@ class CdpBrowserConnection extends EventEmitter {
   async configureDownloads(downloadPath, browserContextId) {
     if (!downloadPath) return;
     await mkdir(downloadPath, { recursive: true });
+    this.downloadDirs.set(browserContextId || 'default', downloadPath);
+    for (const page of this.pages.values()) {
+      if ((page.browserContextId || 'default') === (browserContextId || 'default')) {
+        page.downloadDir = downloadPath;
+      }
+    }
     try {
       await this.send('Browser.setDownloadBehavior', {
         behavior: 'allowAndName',
