@@ -125,4 +125,61 @@ function readLiveRow() {
     statusFields: [...new Set(statusFields)], table: clean(table?.getAttribute('aria-label') || table?.caption?.textContent), hasDialog };
 }
 
-module.exports = { normalized, includesIdentity, recordIds, recordFields, rowId, rowIdentity, rowTextEvidence, stateField, exactRowState, readLiveRow };
+function buildSemanticDiff(before, after, mutations = []) {
+  if (!before || !after) return undefined;
+  const diff = {};
+  if (after.url !== before.url) diff.urlChanged = after.url;
+  if (after.title !== before.title && after.title) diff.titleChanged = after.title.slice(0, 120);
+
+  const beforeMap = new Map(before.elements.map(e => [e.data.ref, e.data]));
+  const afterMap = new Map(after.elements.map(e => [e.data.ref, e.data]));
+
+  const addedDialogs = [];
+  const closedDialogs = [];
+  const toasts = [];
+  const changedValues = [];
+  let addedCount = 0;
+  let removedCount = 0;
+
+  for (const [ref, d] of afterMap) {
+    const prev = beforeMap.get(ref);
+    if (!prev) {
+      addedCount++;
+      if (['dialog', 'alertdialog'].includes(d.role) && d.inView !== false && addedDialogs.length < 3) {
+        addedDialogs.push({ ref, name: (d.name || '').slice(0, 80) });
+      }
+      if (['status', 'alert'].includes(d.role) && d.name && d.inView !== false && toasts.length < 3) {
+        toasts.push(d.name.slice(0, 140));
+      }
+    } else if (prev.value !== d.value && d.value !== undefined && changedValues.length < 4) {
+      changedValues.push({ ref, name: (d.name || '').slice(0, 60), value: String(d.value).slice(0, 80) });
+    } else if (['status', 'alert'].includes(d.role) && d.name && prev.name !== d.name && d.inView !== false && toasts.length < 3) {
+      toasts.push(d.name.slice(0, 140));
+    }
+  }
+  for (const [ref, prev] of beforeMap) {
+    if (!afterMap.has(ref)) {
+      removedCount++;
+      if (['dialog', 'alertdialog'].includes(prev.role) && prev.inView !== false && closedDialogs.length < 3) {
+        closedDialogs.push({ ref, name: (prev.name || '').slice(0, 80) });
+      }
+    }
+  }
+
+  if (addedDialogs.length) diff.addedDialogs = addedDialogs;
+  if (closedDialogs.length) diff.closedDialogs = closedDialogs;
+  if (toasts.length) diff.toasts = toasts;
+  if (changedValues.length) diff.changedValues = changedValues;
+  if (addedCount) diff.addedCount = addedCount;
+  if (removedCount) diff.removedCount = removedCount;
+  if (Array.isArray(mutations) && mutations.length) {
+    diff.mutations = mutations.slice(-5).map(m => ({
+      method: m.method,
+      status: m.status,
+      path: m.path,
+    }));
+  }
+  return Object.keys(diff).length ? diff : undefined;
+}
+
+module.exports = { normalized, includesIdentity, recordIds, recordFields, rowId, rowIdentity, rowTextEvidence, stateField, exactRowState, readLiveRow, buildSemanticDiff };

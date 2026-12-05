@@ -164,6 +164,7 @@ const tools = [
   tool('browser_observe', 'observe', 'Read page semantics and visible dialogs. Supply the last revision to get changes.', {
     id, since: string, scope: string, frameId, limit: integer(1, 200), geometry,
     focus: { type: 'boolean', description: 'Also check the active editor and return focus.focusId for type or pasteImage.' },
+    includeExtensions: { type: 'boolean', description: 'Include chrome-extension:// sidebars (isolated by default).' },
   }, ['id'], true),
   tool('browser_find', 'find', 'Find controls or text by name and context.', {
     id, query: string, role: string, scope: string, frameId, limit: integer(1, 120), geometry,
@@ -207,7 +208,7 @@ const tools = [
   tool('browser_act', 'act', 'Execute one action on a window. Use captureId and image-pixel points for clickAt, hoverAt and drag. dblclick and rightClick accept a ref or visual points. setChecked requires match with role checkbox and checked. Omit ref and waitFor. upload selects files on a native input. uploadChooser explicitly activates a chooser control. Include waitFor.download for the saved path and bytes.', {
     id, ...actionProperties, geometry, receiptOnly, diagnostics,
     taskId: { ...taskId, description: 'Task for any new tab opened by this action. Include it when using a tab that the user already opened. The original tab stays in its current task or remains unassigned.' },
-    type: { enum: [...actionProperties.type.enum, ...coordinateTypes, ...currentFocusActions, 'setChecked', 'upload', 'uploadChooser'] },
+    type: { enum: [...actionProperties.type.enum, ...coordinateTypes, ...currentFocusActions, 'setChecked', 'upload', 'uploadChooser', 'dropFiles'] },
     captureId: { type: 'string', description: 'ID from browser_capture for this same window and current viewport.' },
     point: { ...imagePoint, description: 'Start point in the returned JPEG in pixels, measured from its top-left.' },
     to: { ...imagePoint, description: 'Required for drag. Destination point in the same JPEG.' },

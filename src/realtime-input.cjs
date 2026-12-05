@@ -1,5 +1,7 @@
 'use strict';
 
+const { setTimeout: delay } = require('node:timers/promises');
+
 const coordinateTypes = ['clickAt', 'hoverAt', 'drag', 'wheelAt'];
 const alternatePointerTypes = ['dblclick', 'rightClick'];
 const keys = {
@@ -67,11 +69,18 @@ async function sendPointer(command, type, start, { to, onDispatch, beforeRepeat 
     await mouse('mouseMoved', start);
     let release = start;
     await mouse('mousePressed', start, { button, buttons, clickCount: 1 });
+    await delay(18);
     try {
-      for (const fraction of [0.2, 0.5, 0.8, 1]) {
-        release = { x: start.x + (to.x - start.x) * fraction, y: start.y + (to.y - start.y) * fraction };
+      const steps = 10;
+      for (let i = 1; i <= steps; i++) {
+        // Ease-in-out cubic curve for smooth human-like drag that never drops HTML5 DnD / sliders (#12).
+        const t = i / steps;
+        const ease = t < 0.5 ? 4 * t * t * t : 1 - ((-2 * t + 2) ** 3) / 2;
+        release = { x: start.x + (to.x - start.x) * ease, y: start.y + (to.y - start.y) * ease };
         await mouse('mouseMoved', release, { button, buttons });
+        await delay(10);
       }
+      await delay(18);
     } finally {
       await mouse('mouseReleased', release, { button, buttons: 0, clickCount: 1 });
     }

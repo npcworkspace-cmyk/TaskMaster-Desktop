@@ -19,7 +19,7 @@ const { alternatePointerTypes, keyInput, scrollChain, sendPointer, usesCoordinat
 const { activeNode, currentFocusActions, editorState, imageFile, selectedImage, validFocusInput } = require('./focus-input.cjs');
 const { validViewportOptions } = require('./visual.cjs');
 const { normalized, includesIdentity, recordIds, recordFields, rowId, rowIdentity, rowTextEvidence,
-  stateField, exactRowState, readLiveRow } = require('./action-evidence.cjs');
+  stateField, exactRowState, readLiveRow, buildSemanticDiff } = require('./action-evidence.cjs');
 
 const ACTIONABLE = new Set([
   'button', 'link', 'textbox', 'searchbox', 'combobox', 'checkbox', 'radio', 'switch',
@@ -455,9 +455,25 @@ function ranked(entries, query, role, frames, criteria = {}, taskQuery = false) 
   }).filter(Boolean).sort((left, right) => right.score - left.score || left.index - right.index);
 }
 
+const PORTAL_ROLES = new Set(['dialog', 'alertdialog', 'listbox', 'menu']);
+
 function forScope(current, region, frameId) {
   const entries = frameId ? current.elements.filter(entry => entry.frameId === frameId) : current.elements;
-  if (region === 'visible') return entries.filter(entry => entry.data.inView !== false);
+  if (region === 'visible') {
+    const visible = entries.filter(entry => entry.data.inView !== false);
+    // Portal priority (#8): float controls inside active visible dialog/listbox/menu portals to the front.
+    const portalIds = new Set(visible.filter(entry => PORTAL_ROLES.has(entry.data.role)).map(entry => `${entry.document}:${entry.backendId}`));
+    if (!portalIds.size) return visible;
+    const inPortal = [];
+    const rest = [];
+    for (const entry of visible) {
+      const key = `${entry.document}:${entry.backendId}`;
+      const inside = portalIds.has(key) || (entry.ancestors || []).some(a => portalIds.has(`${entry.document}:${a}`));
+      if (inside) inPortal.push(entry);
+      else rest.push(entry);
+    }
+    return [...inPortal, ...rest];
+  }
   if (region === 'all') return entries;
   const scopeEntry = entries.find(entry => entry.data.ref === region);
   if (!scopeEntry) return [];
@@ -655,7 +671,16 @@ function inspectClickTarget(activate = false, nativeHit) {
   const bottom = Math.min(this.ownerDocument.defaultView.innerHeight, rect.bottom);
   if (right <= left || bottom <= top) return false;
   const center = { x: Math.floor((left + right) / 2), y: Math.floor((top + bottom) / 2) };
-  const hits = ({ x, y }) => containsHit(root.elementFromPoint(x, y));
+  const hits = ({ x, y }) => {
+    const direct = root.elementFromPoint(x, y);
+    if (containsHit(direct)) return true;
+    // Closed Shadow DOM pierce: if document.elementFromPoint hits our closed shadow host, CDP dispatches directly into it.
+    if (root.nodeType === 11 && root.host) {
+      const topHit = this.ownerDocument.elementFromPoint(x, y);
+      if (topHit === root.host || root.host.contains(topHit)) return true;
+    }
+    return false;
+  };
   let point = center;
   if (!hits(center)) {
     point = Array.from(this.getClientRects()).slice(0, 8).map(fragment => ({
@@ -769,7 +794,30 @@ function checkCodeEditor(expected) {
 
 function fieldEquals(expected) {
   if (!this.isConnected) return false;
-  if (typeof this.value === 'string') return this.value === expected;
+  if (typeof this.value === 'string') {
+    if (this.value === expected) return true;
+    // Smart formatted numeric equivalence (#9): e.g. typing "50" into a Google/Meta Ads budget field formatted as "$50.00" or "50,000".
+    const stripNum = raw => {
+      const cleaned = String(raw || '').trim().replace(/^[$€£¥₹+\s]+|[%\s]+$/g, '').replace(/,/g, '');
+      return /^-?\d+(?:\.\d+)?$/.test(cleaned) ? Number(cleaned) : NaN;
+    };
+    const expNum = stripNum(expected);
+    const actNum = stripNum(this.value);
+    if (Number.isFinite(expNum) && Number.isFinite(actNum) && Math.abs(expNum - actNum) < 1e-9) return true;
+    // Smart Gmail / recipient chip verification (#9): field cleared after converting typed email/tag into a chip in the same group.
+    if (expected && this.value.trim() === '') {
+      const container = this.closest('[role="combobox"],[role="region"],form,.aH9,.vR,td,div');
+      if (container) {
+        const needle = expected.trim().toLowerCase();
+        const chips = container.querySelectorAll('[data-hovercard-id],[data-email],[role="option"],[role="listitem"],.vN,.chip,.tag');
+        for (const chip of chips) {
+          const text = (chip.getAttribute('data-hovercard-id') || chip.getAttribute('data-email') || chip.textContent || '').trim().toLowerCase();
+          if (text && text.includes(needle)) return true;
+        }
+      }
+    }
+    return false;
+  }
   if (!this.isContentEditable) return false;
 
   // Chromium and managed editors may retain a caret placeholder after clearing.
@@ -844,6 +892,33 @@ class BrowserEngine {
     this.visualCaptures = new Map();
     this.revisionFrames = new Map();
     this.actionCounter = 0;
+    this.mutationPending = new Map();
+    this.recentMutations = [];
+    this.mutationListeners = new Set();
+    if (typeof this.contents.debugger?.on === 'function') {
+      this.contents.debugger.on('message', (_ev, method, params) => {
+        if (method === 'Network.requestWillBeSent' && params?.requestId && params?.request?.method) {
+          const m = String(params.request.method).toUpperCase();
+          if (['POST', 'PUT', 'PATCH', 'DELETE'].includes(m)) {
+            let pathname = '';
+            try { pathname = new URL(params.request.url).pathname.slice(0, 100); } catch {}
+            this.mutationPending.set(params.requestId, { method: m, url: params.request.url, path: pathname, at: Date.now() });
+            if (this.mutationPending.size > 128) this.mutationPending.delete(this.mutationPending.keys().next().value);
+          }
+        } else if (method === 'Network.responseReceived' && params?.requestId && params?.response) {
+          const pending = this.mutationPending.get(params.requestId);
+          if (pending) {
+            this.mutationPending.delete(params.requestId);
+            const rec = { ...pending, status: params.response.status, ok: params.response.status >= 200 && params.response.status < 400 };
+            this.recentMutations.push(rec);
+            if (this.recentMutations.length > 32) this.recentMutations.shift();
+          }
+          for (const listener of this.mutationListeners) {
+            try { listener(params); } catch {}
+          }
+        }
+      });
+    }
   }
 
   // Periodic CDP object handle hygiene for 100+ step long operations (#14).
@@ -878,8 +953,8 @@ class BrowserEngine {
     this.signals.changed();
   }
 
-  async capture(measure = false, semanticsOnly = false, frameId) {
-    const topology = await this.frameSessions.read();
+  async capture(measure = false, semanticsOnly = false, frameId, includeExtensions = false) {
+    const topology = await this.frameSessions.read({ includeExtensions });
     const selected = frameScope(topology.frames, frameId);
     const frames = selected.slice(0, 24);
     const main = frames[0];
@@ -899,7 +974,7 @@ class BrowserEngine {
         this.command('DOMSnapshot.captureSnapshot', { computedStyles: [] }, sessionId).catch(() => null))),
       Promise.all(routes.map(sessionId => this.command('Page.getLayoutMetrics', {}, sessionId).catch(() => null))),
     ]);
-    const check = await this.frameSessions.read();
+    const check = await this.frameSessions.read({ includeExtensions });
     const activeFrames = new Set(frameScope(check.frames, frameId).map(documentKey));
     if (activeFrames.size !== selected.length || selected.some(frame => !activeFrames.has(documentKey(frame)))) {
       throw contextError('page_changed', 'The browser frame topology changed while reading the page.');
@@ -1054,18 +1129,24 @@ class BrowserEngine {
     return { key, frameId: main.id, revision, effect, url, title, elements, records, text, textByFrame, framesById, viewports, viewport: viewports.get(undefined),
       source: 'chromium-standard',
       scopedFrameId: frameId,
+      ...(topology.hiddenExtensionFrames ? { hiddenExtensionFrames: topology.hiddenExtensionFrames } : {}),
       truncated: (!frameId && (topology.incomplete || check.incomplete)) || selected.length > frames.length || trees.some(tree => tree.incomplete),
       metrics: measure ? { axReadMs, geometryMs, geometryNodes: geometry.size,
         rawAxBytes: trees.reduce((sum, tree) => sum + (tree.rawBytes || 0), 0),
         axNodes: trees.reduce((sum, tree) => sum + (tree.nodes?.length || 0), 0) } : undefined };
   }
 
-  async readCurrent(measure, semanticsOnly, frameId) {
-    try {
-      return await this.capture(measure, semanticsOnly, frameId);
-    } catch (error) {
-      if (error.code !== 'page_changed') throw error;
-      return this.capture(measure, semanticsOnly, frameId);
+  // Translation-jitter debounce (#32): retry up to 2 short cycles when dynamic translation overlays mutate DOM mid-capture.
+  async readCurrent(measure, semanticsOnly, frameId, includeExtensions = false) {
+    let attempts = 0;
+    while (true) {
+      try {
+        return await this.capture(measure, semanticsOnly, frameId, includeExtensions);
+      } catch (error) {
+        if (error.code !== 'page_changed' || attempts >= 2) throw error;
+        attempts++;
+        if (attempts > 1) await delay(80);
+      }
     }
   }
 
@@ -1112,8 +1193,12 @@ class BrowserEngine {
     void this.signals.start();
     const start = performance.now();
     return this.enqueue(async () => {
-      const current = await this.readCurrent(options.metrics === true, false, options.frameId);
-      const snapshot = { ...this.snapshot(current, options), elapsedMs: Math.round(performance.now() - start) };
+      const current = await this.readCurrent(options.metrics === true, false, options.frameId, options.includeExtensions === true);
+      const snapshot = {
+        ...this.snapshot(current, options),
+        ...(current.hiddenExtensionFrames ? { hiddenExtensionFrames: current.hiddenExtensionFrames } : {}),
+        elapsedMs: Math.round(performance.now() - start),
+      };
       if (options.focus === true) {
         snapshot.focus = await this.rememberFocus().catch(() => undefined);
       }
@@ -1264,6 +1349,31 @@ class BrowserEngine {
         : (await this.command('Page.getFrameTree')).frameTree.frame;
       if (!before) throw contextError('frame_unavailable', 'The requested frame is no longer available.');
       if (current && !options.frameId && current.key !== documentKey(before)) throw contextError('page_changed', 'The page changed while extracting.');
+
+      // Built-in PDF viewer text extraction: detect .pdf URL or Chrome's embedded PDF viewer (#M6)
+      const isPdfUrl = typeof before.url === 'string' && /\.pdf(?:$|[?#])/i.test(before.url);
+      if (isPdfUrl && !options.rows) {
+        const ax = await this.readFrameAX(before, false).catch(() => ({ nodes: [] }));
+        const lines = [];
+        for (const n of ax.nodes || []) {
+          if (n.ignored) continue;
+          const v = compact(n.name?.value, 1000);
+          if (v && (n.role?.value === 'StaticText' || n.role?.value === 'InlineTextBox')) {
+            if (lines.length < 4000) lines.push(v);
+          }
+        }
+        const pdfText = [...new Set(lines)].join('\n').slice(0, 65536);
+        if (pdfText) {
+          return {
+            url: before.url,
+            isPdf: true,
+            title: this.contents.getTitle() || path.basename(new URL(before.url).pathname),
+            text: pdfText,
+            elapsedMs: Math.round(performance.now() - started),
+          };
+        }
+      }
+
       const result = await this.pageEval(before.id, readRows, [spec], before.sessionId);
       await this.checkTargetDocument({ document: documentKey(before), sessionId: before.sessionId });
       return { url: before.url, ...(options.frameId ? { frameId: before.id } : {}), ...(current ? { revision: current.revision } : {}), ...result,
@@ -1891,11 +2001,39 @@ class BrowserEngine {
     }
     const frame = current?.framesById.get(frameId);
     const resource = classifyPageResource({ tag, role, name, attributes, adFrameStatus: frame?.parentId ? frame.adFrameStatus : undefined });
+    let actions = entry ? dialogActions(current, entry) : [];
+    // Blocker close-button auto-hint (#8): for non-dialog overlays (cookie banners, modals without role=dialog), surface visible dismiss controls.
+    if (!actions.length && current?.elements?.length) {
+      actions = current.elements
+        .filter(item => item.frameId === frameId && item.data.inView !== false &&
+          ACTIONABLE.has(item.data.role) && item.data.state?.disabled !== true &&
+          DISMISS_LABEL.test(item.data.name || ''))
+        .slice(0, 4)
+        .map(({ data: { ref, role: r, name: n } }) => ({ ref, role: r, name: n }));
+    }
     return { kind: isDialog ? 'dialog' : 'element', frameId,
       ...(role ? { role } : {}), ...(name ? { name } : {}), ...(tag ? { tag } : {}),
       ...(resource ? { resource } : {}),
       ...(entry ? { ref: entry.data.ref, revision: current.revision } : {}),
-      actions: entry ? dialogActions(current, entry) : [] };
+      actions };
+  }
+
+  async dropFiles(target, files, onDispatch) {
+    const selection = files.map(({ name, bytes }) => ({ name, bytes }));
+    await this.checkTargetDocument(target);
+    const point = await this.withNode(target, async call => {
+      await this.command('DOM.scrollIntoViewIfNeeded', { backendNodeId: target.backendId }, target.sessionId).catch(() => {});
+      return call(inspectClickTarget);
+    });
+    if (!point || point.covered) throw contextError('not_actionable', 'The drop zone is disabled, obscured, or outside the viewport.');
+    const routed = await this.routedPoint(target, point);
+    const paths = files.map(f => f.path);
+    const dragData = { items: [], files: paths, dragOperationsMask: 1 };
+    onDispatch();
+    await this.command('Input.dispatchDragEvent', { type: 'dragEnter', x: routed.x, y: routed.y, data: dragData }, target.sessionId);
+    await this.command('Input.dispatchDragEvent', { type: 'dragOver', x: routed.x, y: routed.y, data: dragData }, target.sessionId);
+    await this.command('Input.dispatchDragEvent', { type: 'drop', x: routed.x, y: routed.y, data: dragData }, target.sessionId);
+    return { count: selection.length, files: selection, dropped: true };
   }
 
   async upload(target, files, onDispatch, allowHidden = false) {
@@ -2070,7 +2208,9 @@ class BrowserEngine {
       const { type, ref, text, url, revision, waitFor, direction, amount, match, checked, operationId, key, option } = options;
       const settingCheckbox = type === 'setChecked';
       const usingChooser = type === 'uploadChooser';
-      const selectingFiles = type === 'upload' || usingChooser;
+      const droppingFiles = type === 'dropFiles';
+      const selectingFiles = type === 'upload' || usingChooser || droppingFiles;
+      const actionStartedAt = Date.now();
       const visualPointer = usesCoordinates(options);
       const editsFocus = currentFocusActions.includes(type);
       const alternatePointer = alternatePointerTypes.includes(type);
@@ -2276,9 +2416,19 @@ class BrowserEngine {
                 throw contextError('input_surface_unavailable', 'The trusted input surface is unavailable.');
               }
             }
-            const upload = usingChooser ? await this.uploadChooser(target, selectedFiles, onDispatch, signal)
-              : await this.upload(target, selectedFiles, onDispatch);
-            const receipt = { ok: true, verified: true, upload, feedback: 'The file selection was verified on the original input.' };
+            const upload = droppingFiles
+              ? await this.dropFiles(target, selectedFiles, onDispatch)
+              : usingChooser
+                ? await this.uploadChooser(target, selectedFiles, onDispatch, signal)
+                : await this.upload(target, selectedFiles, onDispatch);
+            const receipt = {
+              ok: true,
+              verified: true,
+              upload,
+              feedback: droppingFiles
+                ? 'The files were dropped onto the target drop zone.'
+                : 'The file selection was verified on the original input.',
+            };
             if (options.receiptOnly) return finish({ ...receipt,
               page: { title: this.contents.getTitle(), url: this.contents.getURL(), source: before.source } });
             const after = await this.readCurrent(false, false, before.scopedFrameId);
@@ -2570,12 +2720,15 @@ class BrowserEngine {
         const inputFocus = dispatched && !blocker && ['clickAt', 'dblclick'].includes(type)
           ? await this.rememberFocus().catch(() => undefined) : undefined;
         const focused = inputFocus && !explicit && !verified;
+        const actionMutations = this.recentMutations.filter(m => m.at >= actionStartedAt);
+        const diff = buildSemanticDiff(before, after, actionMutations);
         return finish({ ok: true, verified: Boolean(verified || focused), ...(inputFocus && { focus: inputFocus }),
           ...(state || focused ? { state: state || 'focus_acquired' } : {}),
           feedback: focused ? 'The browser identified the current editing focus.' : feedback, ...(download ? { download } : {}), ...(blocker ? { blocker } : {}),
           ...(settingCheckbox && verified ? { changed: true, checked } : {}),
           ...(resolvedMatch ? { target: resolvedMatch } : {}),
           ...(dialogClosed ? { dialogClosed } : {}),
+          ...(diff ? { diff } : {}),
           snapshot: this.snapshot(after, { ...snapshotOptions, since: options.fullAfter ? undefined : options.since || baseline.cacheKey }) });
       } catch (error) {
         if ((error?.code === 'target_closed' || this.contents.isDestroyed?.()) && this.openerWindowId) {

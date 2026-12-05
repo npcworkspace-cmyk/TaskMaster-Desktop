@@ -51,7 +51,7 @@ class FrameSessions {
     return this.available ? this.started ||= this.enable() : Promise.resolve();
   }
 
-  async read() {
+  async read({ includeExtensions = false } = {}) {
     await this.start();
     const routes = [...this.sessions.values()];
     const [main, ...children] = await Promise.all([
@@ -67,8 +67,24 @@ class FrameSessions {
         }
       }),
     ]);
-    return { frames: [...flattenFrames(main.frameTree), ...children.flat()],
-      incomplete: children.some(frames => !frames.length) };
+    const mainFrames = flattenFrames(main.frameTree);
+    const allFrames = [...mainFrames, ...children.flat()];
+    const mainId = mainFrames[0]?.id;
+    let hiddenExtensionFrames = 0;
+    const frames = includeExtensions
+      ? allFrames
+      : allFrames.filter(frame => {
+          if (frame.id !== mainId && typeof frame.url === 'string' && frame.url.startsWith('chrome-extension://')) {
+            hiddenExtensionFrames++;
+            return false;
+          }
+          return true;
+        });
+    return {
+      frames,
+      hiddenExtensionFrames,
+      incomplete: children.some(f => !f.length),
+    };
   }
 }
 
