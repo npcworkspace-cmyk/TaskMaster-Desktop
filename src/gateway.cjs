@@ -26,7 +26,7 @@ const COLLECTION_REASON_LIMIT = 400;
 const AGENT_NAME_LIMIT = 64;
 const ACTIONS = new Set(['list', 'profiles', 'open', 'close', 'finishTask', 'disconnectTaskSession', 'service', 'requestCollection', 'waitCollection',
   'observe', 'find', 'wait', 'capture', 'setViewport', 'extract', 'feed', 'pageErrors', 'act', 'batch', 'status', 'requestVerification', 'waitHandoff', 'resumeVerification',
-  'crawl', 'crawlRows', 'jobs', 'waitJob', 'jobResult', 'submitJob', 'resumeJob', 'stopJob', 'cancelJob', 'scriptVersions', 'rerunScript', 'diagnostic']);
+  'crawl', 'fanout', 'crawlRows', 'jobs', 'waitJob', 'jobResult', 'submitJob', 'resumeJob', 'stopJob', 'cancelJob', 'scriptVersions', 'rerunScript', 'diagnostic']);
 
 function defaultEndpointFile(env = process.env) {
   if (env.TASKMASTER_ENDPOINT_FILE) return path.resolve(env.TASKMASTER_ENDPOINT_FILE);
@@ -118,9 +118,14 @@ function validateServiceAction(action, args) {
     return 'Provide a tab ID and a bounded width and height or reset: true.';
   }
   if (action === 'capture' && ((args.fullPage !== undefined && typeof args.fullPage !== 'boolean') ||
-      (args.fullPage && (args.ref !== undefined || args.rect !== undefined)) ||
+      (args.annotate !== undefined && typeof args.annotate !== 'boolean') ||
+      (args.fullPage && (args.ref !== undefined || args.rect !== undefined || args.annotate === true)) ||
       (!args.fullPage && typeof args.maxHeight === 'number' && args.maxHeight > MAX_IMAGE_SIDE))) {
-    return 'A full-page capture is exclusive with ref and rect. Heights over 1280 pixels require fullPage.';
+    return 'A full-page capture is exclusive with ref, rect and annotate. Heights over 1280 pixels require fullPage.';
+  }
+  if (action === 'fanout' && (!nonemptyText(args.id) || args.id.length > 128 ||
+      !Array.isArray(args.urls) || !args.urls.length || args.urls.length > 25)) {
+    return 'fanout requires a window ID and 1–25 HTTP(S) URLs.';
   }
   if (args.diagnostics !== undefined && (typeof args.diagnostics !== 'boolean' || !['act', 'submitJob'].includes(action))) {
     return 'Provide diagnostics as a boolean on act or submitJob';
@@ -154,17 +159,17 @@ function validateServiceAction(action, args) {
       !nonemptyText(args.id) || args.id.length > 128 || args.userConfirmed !== true)) {
     return 'Provide the tab ID and userConfirmed:true only after the user confirms they completed this verification.';
   }
-  if (action === 'act' && ['upload', 'uploadChooser'].includes(args.type)) {
+  if (action === 'act' && ['upload', 'uploadChooser', 'dropFiles'].includes(args.type)) {
     const { id, ref, revision, frameId, files, scope, operationId } = args;
     if (Object.keys(args).some(key => !['id', 'type', 'ref', 'revision', 'frameId', 'files', 'scope', 'operationId', 'taskId', 'diagnostics'].includes(key)) ||
         !nonemptyText(id) || id.length > 128 || !nonemptyText(ref) || ref.length > 128 ||
         !nonemptyText(revision) || revision.length > 128 || !optionalText(frameId, 128) ||
         !optionalText(scope, 150) || !optionalText(operationId, 120) ||
         !validUploadPaths(files)) {
-      return `Use upload with a current ref and revision and 1–${MAX_UPLOAD_FILES} absolute local file paths.`;
+      return `Use upload/dropFiles with a current ref and revision and 1–${MAX_UPLOAD_FILES} absolute local file paths.`;
     }
   } else if (Object.hasOwn(args, 'files')) {
-    return 'Use files with a single upload or uploadChooser action.';
+    return 'Use files with a single upload, uploadChooser, or dropFiles action.';
   }
   if (action === 'act' && (usesCoordinates(args) || ['captureId', 'point', 'to'].some(key => Object.hasOwn(args, key))) &&
       (!usesCoordinates(args) || !validGesture(args))) {
@@ -174,7 +179,10 @@ function validateServiceAction(action, args) {
       (!currentFocusActions.includes(args.type) || !validFocusInput(args))) {
     return 'Use a current focusId with text for type or one absolute imagePath for pasteImage.';
   }
-  if (action === 'observe' && args.focus !== undefined && typeof args.focus !== 'boolean') return 'observe expects a boolean focus option.';
+  if (action === 'observe' && ((args.focus !== undefined && typeof args.focus !== 'boolean') ||
+      (args.includeExtensions !== undefined && typeof args.includeExtensions !== 'boolean'))) {
+    return 'observe expects boolean focus and includeExtensions options.';
+  }
 }
 
 function validMatch(match, roles) {
@@ -190,7 +198,7 @@ function validClickMatch(args) {
   if (type !== 'click' || Object.hasOwn(args, 'ref') || !validMatch(match, CLICK_MATCH_ROLES)) return false;
   return nonemptyText(waitFor) || Boolean(waitFor && typeof waitFor === 'object' &&
     (nonemptyText(waitFor.text) || nonemptyText(waitFor.targetText) || nonemptyText(waitFor.url) || nonemptyText(waitFor.selector) ||
-    waitFor.download === true || nonemptyText(waitFor.download) || waitFor.openedWindow === true));
+    waitFor.download === true || nonemptyText(waitFor.download) || waitFor.openedWindow === true || Boolean(waitFor.response)));
 }
 
 async function startGateway({ dispatch, endpointFile = defaultEndpointFile(), onClientActivity, onRejected }) {
@@ -300,8 +308,8 @@ async function startGateway({ dispatch, endpointFile = defaultEndpointFile(), on
           invalid('A multi-step batch only accepts exact named fill, selectOption and setChecked edits.');
           return;
         }
-        if (browserArgs.steps.some(step => step && (Object.hasOwn(step, 'files') || ['upload', 'uploadChooser'].includes(step.type)))) {
-          invalid('Use browser_act for upload or uploadChooser.');
+        if (browserArgs.steps.some(step => step && (Object.hasOwn(step, 'files') || ['upload', 'uploadChooser', 'dropFiles'].includes(step.type)))) {
+          invalid('Use browser_act for upload, uploadChooser, or dropFiles.');
           return;
         }
         if (browserArgs.steps.some(step => step && (coordinateTypes.includes(step.type) || usesCoordinates(step) ||
