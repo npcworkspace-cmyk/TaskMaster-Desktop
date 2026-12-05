@@ -148,53 +148,111 @@ async function captureRegion({ engine, options = {} }) {
   const dpr = Number.isFinite(resolved.dpr) && resolved.dpr >= 1 ? resolved.dpr : 1;
   let scale = Math.min(1, maxWidth / (dpr * rect.width), maxHeight / (dpr * rect.height));
   const deadline = performance.now() + SCREENSHOT_TIMEOUT_MS;
-  let tryParked = !fullPage && !options.preferCDP && engine.presented === false && typeof engine.contents?.capturePage === 'function';
+  let tryParked = !fullPage && !options.annotate && !options.preferCDP && engine.presented === false && typeof engine.contents?.capturePage === 'function';
   let image;
-  for (let attempt = 0; attempt < 3; attempt++) {
-    await verify?.();
-    if (tryParked) {
-      tryParked = false;
-      image = await copyParkedRegion(engine.contents, rect, viewport, deadline).catch(() => null);
-      if (image && !image.isEmpty()) {
-        const { width, height } = image.getSize();
-        scale = Math.min(1, maxWidth / width, maxHeight / height);
-      } else {
-        image = null;
-        await verify?.();
+  let somMarks;
+  const annotate = options.annotate === true && !fullPage;
+
+  if (annotate) {
+    const injectExpr = `(() => {
+      document.getElementById('__tm_som_overlay__')?.remove();
+      const sel = 'button,a[href],input:not([type="hidden"]),select,textarea,[role="button"],[role="link"],[role="textbox"],[role="checkbox"],[role="tab"],[role="menuitem"],[role="combobox"]';
+      const nodes = Array.from(document.querySelectorAll(sel));
+      const host = document.createElement('div');
+      host.id = '__tm_som_overlay__';
+      host.style.cssText = 'position:fixed;inset:0;pointer-events:none;z-index:2147483647;overflow:hidden;';
+      const marks = [];
+      const vw = window.innerWidth, vh = window.innerHeight;
+      for (const el of nodes) {
+        if (marks.length >= 40) break;
+        const r = el.getBoundingClientRect();
+        if (r.width < 4 || r.height < 4 || r.right <= 0 || r.bottom <= 0 || r.left >= vw || r.top >= vh) continue;
+        const st = getComputedStyle(el);
+        if (st.visibility === 'hidden' || st.display === 'none' || Number(st.opacity) === 0) continue;
+        const mark = marks.length + 1;
+        const badge = document.createElement('div');
+        badge.textContent = String(mark);
+        badge.style.cssText = 'position:fixed;left:' + Math.max(0, Math.round(r.left)) + 'px;top:' + Math.max(0, Math.round(r.top)) +
+          'px;background:#dc2626;color:#fff;font:700 11px/1 monospace;padding:2px 4px;border-radius:3px;box-shadow:0 1px 2px rgba(0,0,0,.45);';
+        host.appendChild(badge);
+        const name = (el.getAttribute('aria-label') || el.innerText || el.getAttribute('placeholder') || el.getAttribute('name') || '').replace(/\\s+/g, ' ').trim().slice(0, 60);
+        const role = el.getAttribute('role') || el.tagName.toLowerCase();
+        marks.push({ mark, role, name, rect: { x: Math.round(r.left), y: Math.round(r.top), width: Math.round(r.width), height: Math.round(r.height) } });
       }
-    }
-    let data;
-    if (image) {
-      const { width, height } = image.getSize();
-      const raster = scale < 1 ? image.resize({
-        width: Math.max(1, Math.floor(width * scale)), height: Math.max(1, Math.floor(height * scale)),
-      }) : image;
-      data = raster.toJPEG(quality).toString('base64');
-    } else {
-      ({ data } = await beforeDeadline(() => send('Page.captureScreenshot', {
-        format: 'jpeg', quality, fromSurface: true, captureBeyondViewport: Boolean(fullPage), optimizeForSpeed: true,
-        clip: { x, y, width: rect.width, height: rect.height, scale },
-      }), deadline));
-    }
-    await verify?.();
-    if (typeof data !== 'string' || data.length > 8 * 1024 * 1024) {
-      throw captureError('capture_limit', 'Chromium produced an invalid or excessively large crop');
-    }
-    const buffer = Buffer.from(data, 'base64');
-    const dimensions = jpegDimensions(buffer);
-    if (!dimensions) throw captureError('capture_failed', 'Chromium did not return a JPEG crop');
-    const { width, height } = dimensions;
-    const bytes = buffer.length;
-    if (width <= maxWidth && height <= maxHeight && bytes <= maxBytes) {
-      const captureId = fullPage ? undefined : engine.rememberVisualCapture?.({ revision, rect, width, height, verify });
-      return { type: 'image', mimeType: 'image/jpeg', data, width, height, bytes, revision, rect, ...(captureId && { captureId }),
-        ...(ref && { ref }), ...(fullPage && { fullPage: true }) };
-    }
-    const ratio = Math.min(maxWidth / width, maxHeight / height, Math.sqrt(maxBytes / bytes));
-    scale *= 0.9 * ratio;
-    quality = Math.max(35, quality - 8);
+      document.documentElement.appendChild(host);
+      return marks;
+    })()`;
+    try {
+      const res = await send('Runtime.evaluate', { expression: injectExpr, returnByValue: true });
+      if (Array.isArray(res?.result?.value)) somMarks = res.result.value;
+    } catch {}
   }
-  throw captureError('capture_limit', 'The region could not fit the image limits. Use a smaller crop.');
+
+  try {
+    for (let attempt = 0; attempt < 3; attempt++) {
+      if (!annotate) await verify?.();
+      if (tryParked) {
+        tryParked = false;
+        image = await copyParkedRegion(engine.contents, rect, viewport, deadline).catch(() => null);
+        if (image && !image.isEmpty()) {
+          const { width, height } = image.getSize();
+          scale = Math.min(1, maxWidth / width, maxHeight / height);
+        } else {
+          image = null;
+          await verify?.();
+        }
+      }
+      let data;
+      if (image) {
+        const { width, height } = image.getSize();
+        const raster = scale < 1 ? image.resize({
+          width: Math.max(1, Math.floor(width * scale)), height: Math.max(1, Math.floor(height * scale)),
+        }) : image;
+        data = raster.toJPEG(quality).toString('base64');
+      } else {
+        ({ data } = await beforeDeadline(() => send('Page.captureScreenshot', {
+          format: 'jpeg', quality, fromSurface: true, captureBeyondViewport: Boolean(fullPage), optimizeForSpeed: true,
+          clip: { x, y, width: rect.width, height: rect.height, scale },
+        }), deadline));
+      }
+      if (!annotate) await verify?.();
+      if (typeof data !== 'string' || data.length > 8 * 1024 * 1024) {
+        throw captureError('capture_limit', 'Chromium produced an invalid or excessively large crop');
+      }
+      const buffer = Buffer.from(data, 'base64');
+      const dimensions = jpegDimensions(buffer);
+      if (!dimensions) throw captureError('capture_failed', 'Chromium did not return a JPEG crop');
+      const { width, height } = dimensions;
+      const bytes = buffer.length;
+      if (width <= maxWidth && height <= maxHeight && bytes <= maxBytes) {
+        const captureId = fullPage ? undefined : engine.rememberVisualCapture?.({ revision, rect, width, height, verify });
+        const sx = width / Math.max(1, rect.width);
+        const sy = height / Math.max(1, rect.height);
+        const marks = somMarks?.map(m => ({
+          ...m,
+          point: {
+            x: Math.max(0, Math.min(width - 1, Math.round((m.rect.x - rect.x + m.rect.width / 2) * sx))),
+            y: Math.max(0, Math.min(height - 1, Math.round((m.rect.y - rect.y + m.rect.height / 2) * sy))),
+          },
+        }));
+        return {
+          type: 'image', mimeType: 'image/jpeg', data, width, height, bytes, revision, rect,
+          ...(captureId && { captureId }),
+          ...(ref && { ref }),
+          ...(fullPage && { fullPage: true }),
+          ...(marks && { annotated: true, marks }),
+        };
+      }
+      const ratio = Math.min(maxWidth / width, maxHeight / height, Math.sqrt(maxBytes / bytes));
+      scale *= 0.9 * ratio;
+      quality = Math.max(35, quality - 8);
+    }
+    throw captureError('capture_limit', 'The region could not fit the image limits. Use a smaller crop.');
+  } finally {
+    if (annotate) {
+      await send('Runtime.evaluate', { expression: "document.getElementById('__tm_som_overlay__')?.remove(); void 0;" }).catch(() => {});
+    }
+  }
 }
 
 module.exports = { MAX_IMAGE_BYTES, MAX_IMAGE_SIDE, MAX_LONG_IMAGE_HEIGHT, MIN_VIEWPORT_SIDE, MAX_VIEWPORT_WIDTH,

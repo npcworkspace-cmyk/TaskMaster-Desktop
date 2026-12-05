@@ -15,7 +15,7 @@ const { classifyPageResource, RESOURCE_EVIDENCE_ATTRIBUTES } = require('./page-r
 const { canFocus, measureFocusedCandidates, focusSignature } = require('./focused-find.cjs');
 const { uploadFiles } = require('./file-upload.cjs');
 const { chooserCandidate, chooserControls, ownedUploadInput } = require('./file-chooser.cjs');
-const { alternatePointerTypes, keyInput, scrollChain, sendPointer, usesCoordinates, validGesture } = require('./realtime-input.cjs');
+const { alternatePointerTypes, keyInput, modifierMask, scrollChain, sendPointer, usesCoordinates, validGesture } = require('./realtime-input.cjs');
 const { activeNode, currentFocusActions, editorState, imageFile, selectedImage, validFocusInput } = require('./focus-input.cjs');
 const { validViewportOptions } = require('./visual.cjs');
 const { normalized, includesIdentity, recordIds, recordFields, rowId, rowIdentity, rowTextEvidence,
@@ -630,6 +630,32 @@ function downloadObserver(contents, expected, notify) {
   };
 }
 
+function sanitizeHtmlFragment(html) {
+  let clean = String(html || '').slice(0, 100_000);
+  clean = clean.replace(/<(script|style|iframe|object|embed|link|meta|base)\b[^>]*>[\s\S]*?<\/\1>/gi, '');
+  clean = clean.replace(/<(script|style|iframe|object|embed|link|meta|base)\b[^>]*\/?>/gi, '');
+  clean = clean.replace(/\s+on[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '');
+  clean = clean.replace(/(href|src)\s*=\s*(["']?)\s*(?:javascript|vbscript|data:text\/html):/gi, '$1=$2#blocked:');
+  return clean;
+}
+
+function tsvToHtmlTable(tsv) {
+  const esc = s => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  const rows = String(tsv || '').replace(/\r\n/g, '\n').split('\n').filter(line => line.length > 0);
+  return '<table><tbody>' + rows.map(line =>
+    '<tr>' + line.split('\t').map(cell => `<td>${esc(cell)}</td>`).join('') + '</tr>'
+  ).join('') + '</tbody></table>';
+}
+
+function parseResponseCondition(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const urlIncludes = compact(raw.urlIncludes, 300);
+  const method = typeof raw.method === 'string' && raw.method.trim() ? raw.method.trim().toUpperCase().slice(0, 12) : '';
+  const status = Number.isSafeInteger(raw.status) && raw.status >= 100 && raw.status <= 599 ? raw.status : undefined;
+  if (!urlIncludes && !method && status === undefined) return undefined;
+  return { ...(urlIncludes && { urlIncludes }), ...(method && { method }), ...(status !== undefined && { status }) };
+}
+
 function parseCondition(input) {
   const condition = typeof input === 'string' ? (input.toLowerCase() === 'download' ? { download: true } : { text: input }) : input || {};
   const text = compact(condition.text, 240).toLowerCase();
@@ -642,9 +668,10 @@ function parseCondition(input) {
   }
   const download = condition.download === true ? true : compact(condition.download, 256);
   const openedWindow = condition.openedWindow === true;
+  const response = parseResponseCondition(condition.response);
   return { text, targetText, targetField: compact(condition.targetField, 100), recordId: compact(condition.recordId, 120),
-    url, selector, state, download, openedWindow, frameId: condition.frameId,
-    explicit: Boolean(text || targetText || url || download || selector || openedWindow), timeoutMs: condition.timeoutMs };
+    url, selector, state, download, openedWindow, response, frameId: condition.frameId,
+    explicit: Boolean(text || targetText || url || download || selector || openedWindow || response), timeoutMs: condition.timeoutMs };
 }
 
 // The declarations called on live page nodes are fixed. Command arguments remain inert data.
@@ -896,9 +923,12 @@ class BrowserEngine {
     this.recentMutations = [];
     this.mutationListeners = new Set();
     if (typeof this.contents.debugger?.on === 'function') {
+      this.requestMethods = new Map();
       this.contents.debugger.on('message', (_ev, method, params) => {
         if (method === 'Network.requestWillBeSent' && params?.requestId && params?.request?.method) {
           const m = String(params.request.method).toUpperCase();
+          this.requestMethods.set(params.requestId, m);
+          if (this.requestMethods.size > 512) this.requestMethods.delete(this.requestMethods.keys().next().value);
           if (['POST', 'PUT', 'PATCH', 'DELETE'].includes(m)) {
             let pathname = '';
             try { pathname = new URL(params.request.url).pathname.slice(0, 100); } catch {}
@@ -906,6 +936,8 @@ class BrowserEngine {
             if (this.mutationPending.size > 128) this.mutationPending.delete(this.mutationPending.keys().next().value);
           }
         } else if (method === 'Network.responseReceived' && params?.requestId && params?.response) {
+          const reqMethod = this.requestMethods.get(params.requestId) || '';
+          this.requestMethods.delete(params.requestId);
           const pending = this.mutationPending.get(params.requestId);
           if (pending) {
             this.mutationPending.delete(params.requestId);
@@ -914,7 +946,7 @@ class BrowserEngine {
             if (this.recentMutations.length > 32) this.recentMutations.shift();
           }
           for (const listener of this.mutationListeners) {
-            try { listener(params); } catch {}
+            try { listener({ ...params, method: reqMethod }); } catch {}
           }
         }
       });
@@ -1422,6 +1454,40 @@ class BrowserEngine {
     if (!condition.explicit || condition.targetText || condition.openedWindow) throw contextError('invalid_condition', 'Give a page observation condition.');
     const started = performance.now();
     const deadline = started + boundedNumber(timeoutMs ?? condition.timeoutMs, watch ? 180000 : 5000, 50, watch ? WATCH_MAX_MS : 180000);
+    if (condition.response && !condition.text && !condition.url && !condition.selector && !condition.download) {
+      let matchedResp = null;
+      const listener = params => {
+        if (matchedResp) return;
+        const r = params.response || {};
+        if (condition.response.urlIncludes && !String(r.url || '').includes(condition.response.urlIncludes)) return;
+        if (condition.response.method && params.method !== condition.response.method) return;
+        if (condition.response.status !== undefined && r.status !== condition.response.status) return;
+        matchedResp = { url: r.url, status: r.status, method: params.method || undefined };
+        this.signals.changed();
+      };
+      const acquired = typeof this.contents.acquireNetworkDomain === 'function';
+      if (acquired) await this.contents.acquireNetworkDomain();
+      else await this.command('Network.enable').catch(() => {});
+      this.mutationListeners.add(listener);
+      try {
+        await this.signals.start();
+        while (!matchedResp && performance.now() < deadline) {
+          signal?.throwIfAborted();
+          const version = this.signals.version;
+          await this.pauseObservation(version, deadline, watch, signal);
+        }
+        return {
+          ok: true,
+          verified: Boolean(matchedResp),
+          ...(matchedResp && { response: matchedResp }),
+          snapshot: await this.observe({ limit, scope, since, frameId }),
+          elapsedMs: Math.round(performance.now() - started),
+        };
+      } finally {
+        this.mutationListeners.delete(listener);
+        if (acquired) await this.contents.releaseNetworkDomain().catch(() => {});
+      }
+    }
     const downloads = downloadObserver(this.contents, condition.download, () => this.signals.changed());
     downloads.attach();
     try {
@@ -1759,7 +1825,7 @@ class BrowserEngine {
     }
   }
 
-  async click(target, nativeInput, priorChecked, liveCheck, hover = false, pointerType = 'click', beforeDispatch) {
+  async click(target, nativeInput, priorChecked, liveCheck, hover = false, pointerType = 'click', beforeDispatch, modifiers = 0) {
     return this.withNode(target, async (call, objectId) => {
       const { sessionId } = target;
       await this.command('DOM.scrollIntoViewIfNeeded', { backendNodeId: target.backendId }, sessionId);
@@ -1811,7 +1877,7 @@ class BrowserEngine {
       }
       await beforeDispatch?.();
       await sendPointer((method, params) => this.command(method, params, sessionId), hover ? 'hover' : pointerType, { x, y },
-        { beforeRepeat: () => this.checkTargetDocument(target) });
+        { modifiers, beforeRepeat: () => this.checkTargetDocument(target) });
       return hover;
     });
   }
@@ -2215,7 +2281,11 @@ class BrowserEngine {
       const editsFocus = currentFocusActions.includes(type);
       const alternatePointer = alternatePointerTypes.includes(type);
       const selectsTarget = !visualPointer && (settingCheckbox || selectingFiles || alternatePointer ||
-        ['click', 'fill', 'hover', 'selectOption'].includes(type) || (type === 'press' && Boolean(ref)));
+        ['click', 'fill', 'hover', 'selectOption', 'scrollIntoView'].includes(type) ||
+        (['press', 'scrollContainer', 'pasteContent'].includes(type) && Boolean(ref)));
+      let responseWaitListener;
+      let responseWaitAcquired = false;
+      let matchedResponse = null;
       let attempted = false;
       let dispatched = false;
       let downloads;
@@ -2276,7 +2346,7 @@ class BrowserEngine {
       };
       try {
         signal?.throwIfAborted();
-        if (!selectsTarget && !visualPointer && !editsFocus && !['navigate', 'back', 'reload', 'scroll', 'press'].includes(type)) {
+        if (!selectsTarget && !visualPointer && !editsFocus && !['navigate', 'back', 'reload', 'scroll', 'press', 'scrollContainer', 'pasteContent', 'readSelection'].includes(type)) {
           throw contextError('invalid_action', 'Use a documented browser action type.');
         }
         if (visualPointer && !validGesture(options)) {
@@ -2298,8 +2368,122 @@ class BrowserEngine {
             String(option.value ?? option.label).length > 240)) {
           throw contextError('invalid_target', 'Supply exactly one native option value or label.');
         }
+        // Quick readSelection (never exposes password input selection)
+        if (type === 'readSelection') {
+          const sel = await this.command('Runtime.evaluate', {
+            expression: `(() => {
+              const el = document.activeElement;
+              if (el && el.tagName === 'INPUT' && (el.type || '').toLowerCase() === 'password') {
+                return { text: '', protected: true };
+              }
+              if (el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA') && typeof el.selectionStart === 'number') {
+                const s = el.value.slice(el.selectionStart, el.selectionEnd);
+                if (s) return { text: s.slice(0, 20000), protected: false };
+              }
+              const s = (window.getSelection?.()?.toString() || '').slice(0, 20000);
+              return { text: s, protected: false };
+            })()`,
+            returnByValue: true,
+          });
+          const val = sel?.result?.value || { text: '', protected: false };
+          return finish({
+            ok: true,
+            verified: true,
+            selectionText: val.text,
+            ...(val.protected ? { protected: true } : {}),
+            feedback: val.protected ? 'Selection inside a password input is redacted.' : 'Read current selection.',
+          });
+        }
+
+        // Quick pasteContent without touching OS clipboard (#7, #34)
+        if (type === 'pasteContent' && !ref) {
+          const fmt = ['html', 'tsv'].includes(options.format) ? options.format : 'text';
+          const rawContent = typeof options.content === 'string' ? options.content : (typeof text === 'string' ? text : '');
+          if (!rawContent || rawContent.length > 100_000) throw contextError('invalid_text', 'pasteContent requires content up to 100,000 characters.');
+          const plain = rawContent;
+          const html = fmt === 'html' ? sanitizeHtmlFragment(rawContent) : fmt === 'tsv' ? tsvToHtmlTable(rawContent) : '';
+          attempted = dispatched = true;
+          const pasted = await this.command('Runtime.evaluate', {
+            expression: `((plain, html, fmt) => {
+              const target = document.activeElement || document.body;
+              if (!target) return { ok: false };
+              const dt = new DataTransfer();
+              dt.setData('text/plain', plain);
+              if (html) dt.setData('text/html', html);
+              const ev = new ClipboardEvent('paste', { bubbles: true, cancelable: true, clipboardData: dt });
+              const notCanceled = target.dispatchEvent(ev);
+              let fallbackUsed = false;
+              if (notCanceled) {
+                if (html && target.isContentEditable) {
+                  fallbackUsed = document.execCommand('insertHTML', false, html);
+                } else if (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA') {
+                  const s = target.selectionStart ?? target.value.length;
+                  const e = target.selectionEnd ?? target.value.length;
+                  target.setRangeText(plain, s, e, 'end');
+                  target.dispatchEvent(new Event('input', { bubbles: true }));
+                  fallbackUsed = true;
+                } else if (target.isContentEditable) {
+                  fallbackUsed = document.execCommand('insertText', false, plain);
+                }
+              }
+              return { ok: true, handledByPage: !notCanceled, fallbackUsed, format: fmt };
+            })(${JSON.stringify(plain)}, ${JSON.stringify(html)}, ${JSON.stringify(fmt)})`,
+            returnByValue: true,
+          });
+          const resVal = pasted?.result?.value || { ok: false };
+          return finish({
+            ok: Boolean(resVal.ok),
+            verified: Boolean(resVal.handledByPage || resVal.fallbackUsed),
+            paste: resVal,
+            feedback: 'Dispatched isolated synthetic paste without touching OS clipboard.',
+          });
+        }
+
+        // Quick scrollContainer without ref (scrolls primary page container and returns boundary flags)
+        if (type === 'scrollContainer' && !ref) {
+          const dx = Number.isFinite(options.deltaX) ? options.deltaX : (direction === 'left' ? -(amount || 400) : direction === 'right' ? (amount || 400) : 0);
+          const dy = Number.isFinite(options.deltaY) ? options.deltaY : (direction === 'up' ? -(amount || 500) : direction === 'down' || !dx ? (amount || 500) : 0);
+          attempted = dispatched = true;
+          const sr = await this.command('Runtime.evaluate', {
+            expression: `((dx, dy) => {
+              const el = document.scrollingElement || document.documentElement;
+              const prevX = el.scrollLeft, prevY = el.scrollTop;
+              el.scrollBy(dx, dy);
+              const scrollTop = Math.round(el.scrollTop), scrollLeft = Math.round(el.scrollLeft);
+              const scrollHeight = Math.round(el.scrollHeight), clientHeight = Math.round(el.clientHeight);
+              return {
+                moved: scrollTop !== Math.round(prevY) || scrollLeft !== Math.round(prevX),
+                scrollTop, scrollLeft, scrollHeight, clientHeight,
+                atTop: scrollTop <= 0,
+                atBottom: scrollTop + clientHeight >= scrollHeight - 2,
+              };
+            })(${JSON.stringify(dx)}, ${JSON.stringify(dy)})`,
+            returnByValue: true,
+          });
+          const s = sr?.result?.value || {};
+          return finish({ ok: true, verified: true, scroll: s, feedback: s.atBottom ? 'Reached bottom of container.' : 'Scrolled container.' });
+        }
+
         const condition = parseCondition(waitFor);
         const { explicit } = condition;
+        if (condition.response) {
+          responseWaitListener = params => {
+            if (matchedResponse) return;
+            const r = params.response || {};
+            if (condition.response.urlIncludes && !String(r.url || '').includes(condition.response.urlIncludes)) return;
+            if (condition.response.method && params.method !== condition.response.method) return;
+            if (condition.response.status !== undefined && r.status !== condition.response.status) return;
+            matchedResponse = { url: r.url, status: r.status, method: params.method || undefined };
+            this.signals.changed();
+          };
+          if (typeof this.contents.acquireNetworkDomain === 'function') {
+            await this.contents.acquireNetworkDomain();
+            responseWaitAcquired = true;
+          } else {
+            await this.command('Network.enable').catch(() => {});
+          }
+          this.mutationListeners.add(responseWaitListener);
+        }
         if (type === 'type' && options.receiptOnly === true && waitFor === undefined) {
           releaseSurface = await this.nativeSurface?.();
           if (!releaseSurface && (this.presented === false || this.view.getVisible?.() === false)) {
@@ -2338,6 +2522,7 @@ class BrowserEngine {
         const timeout = boundedNumber(condition.timeoutMs, explicit ? 2500 : 550, 50, 6000);
         downloads = downloadObserver(this.contents, condition.download, () => this.signals.changed());
         const matches = async (page, liveRow) => {
+          if (condition.response && !matchedResponse) return false;
           if (condition.openedWindow && !verifiedTab()) return false;
           const refFrame = condition.frameId || target?.frameId;
           const route = condition.frameId ? page.framesById.get(condition.frameId) : null;
@@ -2405,8 +2590,70 @@ class BrowserEngine {
           if (Array.isArray(options.unconfirmedRefs) && options.unconfirmedRefs.includes(target.data.ref)) {
             throw contextError('previous_outcome_unknown', 'Read the previous result before attempting the same control again.');
           }
-          if (!ACTIONABLE.has(target.data.role) || target.data.state?.disabled === true) {
+          if (!['scrollIntoView', 'scrollContainer'].includes(type) && (!ACTIONABLE.has(target.data.role) || target.data.state?.disabled === true)) {
             throw contextError('not_actionable', 'This element is not an enabled control.');
+          }
+          if (type === 'scrollIntoView') {
+            attempted = dispatched = true;
+            const sv = await this.withNode(target, async call => {
+              await this.command('DOM.scrollIntoViewIfNeeded', { backendNodeId: target.backendId }, target.sessionId).catch(() => {});
+              return call(function scrollTargetIntoCenter() {
+                this.scrollIntoView({ block: 'center', inline: 'nearest' });
+                const r = this.getBoundingClientRect();
+                return {
+                  x: Math.round(r.left), y: Math.round(r.top), width: Math.round(r.width), height: Math.round(r.height),
+                  inView: r.bottom > 0 && r.top < window.innerHeight && r.right > 0 && r.left < window.innerWidth,
+                };
+              });
+            });
+            return finish({ ok: true, verified: Boolean(sv?.inView), rect: sv, feedback: 'Scrolled target into view.' });
+          }
+          if (type === 'scrollContainer') {
+            const dx = Number.isFinite(options.deltaX) ? options.deltaX : (direction === 'left' ? -(amount || 400) : direction === 'right' ? (amount || 400) : 0);
+            const dy = Number.isFinite(options.deltaY) ? options.deltaY : (direction === 'up' ? -(amount || 500) : direction === 'down' || !dx ? (amount || 500) : 0);
+            attempted = dispatched = true;
+            const sc = await this.withNode(target, call => call(function scrollBox(x, y) {
+              const prevX = this.scrollLeft, prevY = this.scrollTop;
+              this.scrollBy(x, y);
+              const scrollTop = Math.round(this.scrollTop), scrollLeft = Math.round(this.scrollLeft);
+              const scrollHeight = Math.round(this.scrollHeight), clientHeight = Math.round(this.clientHeight);
+              return {
+                moved: scrollTop !== Math.round(prevY) || scrollLeft !== Math.round(prevX),
+                scrollTop, scrollLeft, scrollHeight, clientHeight,
+                atTop: scrollTop <= 0,
+                atBottom: scrollTop + clientHeight >= scrollHeight - 2,
+              };
+            }, [dx, dy]));
+            return finish({ ok: true, verified: true, scroll: sc, feedback: sc?.atBottom ? 'Reached bottom of scroll container.' : 'Scrolled target container.' });
+          }
+          if (type === 'pasteContent') {
+            const fmt = ['html', 'tsv'].includes(options.format) ? options.format : 'text';
+            const rawContent = typeof options.content === 'string' ? options.content : (typeof text === 'string' ? text : '');
+            if (!rawContent || rawContent.length > 100_000) throw contextError('invalid_text', 'pasteContent requires content up to 100,000 characters.');
+            const plain = rawContent;
+            const html = fmt === 'html' ? sanitizeHtmlFragment(rawContent) : fmt === 'tsv' ? tsvToHtmlTable(rawContent) : '';
+            attempted = dispatched = true;
+            const pasted = await this.withNode(target, call => call(function syntheticPaste(p, h, f) {
+              this.focus?.({ preventScroll: false });
+              const dt = new DataTransfer();
+              dt.setData('text/plain', p);
+              if (h) dt.setData('text/html', h);
+              const ev = new ClipboardEvent('paste', { bubbles: true, cancelable: true, clipboardData: dt });
+              const notCanceled = this.dispatchEvent(ev);
+              let fallbackUsed = false;
+              if (notCanceled) {
+                if (h && this.isContentEditable) fallbackUsed = document.execCommand('insertHTML', false, h);
+                else if (this.tagName === 'INPUT' || this.tagName === 'TEXTAREA') {
+                  const s = this.selectionStart ?? this.value.length;
+                  const e = this.selectionEnd ?? this.value.length;
+                  this.setRangeText(p, s, e, 'end');
+                  this.dispatchEvent(new Event('input', { bubbles: true }));
+                  fallbackUsed = true;
+                } else if (this.isContentEditable) fallbackUsed = document.execCommand('insertText', false, p);
+              }
+              return { ok: true, handledByPage: !notCanceled, fallbackUsed, format: f };
+            }, [plain, html, fmt]));
+            return finish({ ok: Boolean(pasted?.ok), verified: Boolean(pasted?.handledByPage || pasted?.fallbackUsed), paste: pasted, feedback: 'Dispatched isolated synthetic paste onto target.' });
           }
           if (selectingFiles) {
             const onDispatch = () => { attempted = dispatched = true; };
@@ -2546,7 +2793,8 @@ class BrowserEngine {
             field: boundField, previous: stateField(liveBefore, boundField)?.value };
           verified = type === 'fill' ? await this.fill(target, text, nativeInput)
             : await this.click(target, nativeInput, priorChecked, liveCheck, type === 'hover', type,
-              type === 'click' || alternatePointer ? () => { dispatched = true; markPopupInput(); } : undefined);
+              type === 'click' || alternatePointer ? () => { dispatched = true; markPopupInput(); } : undefined,
+              modifierMask(options.modifiers));
           if (verified?.alreadySatisfied) {
             rowAfter = recordFields(verified.row);
             textEvidence = { record: verified.row.label, source: 'target_row', text: verified.text, ...(boundField ? { field: boundField } : {}) };
@@ -2725,6 +2973,7 @@ class BrowserEngine {
         return finish({ ok: true, verified: Boolean(verified || focused), ...(inputFocus && { focus: inputFocus }),
           ...(state || focused ? { state: state || 'focus_acquired' } : {}),
           feedback: focused ? 'The browser identified the current editing focus.' : feedback, ...(download ? { download } : {}), ...(blocker ? { blocker } : {}),
+          ...(matchedResponse ? { response: matchedResponse } : {}),
           ...(settingCheckbox && verified ? { changed: true, checked } : {}),
           ...(resolvedMatch ? { target: resolvedMatch } : {}),
           ...(dialogClosed ? { dialogClosed } : {}),
@@ -2755,6 +3004,8 @@ class BrowserEngine {
           ...(blocker ? { blocker } : {}), ...(snapshot ? { snapshot } : {}),
           error: known ? error.message : (attempted ? 'The browser could not confirm the outcome. Observe before retrying.' : 'The browser could not complete this operation.') });
       } finally {
+        if (responseWaitListener) this.mutationListeners.delete(responseWaitListener);
+        if (responseWaitAcquired) void this.contents.releaseNetworkDomain?.().catch(() => {});
         if (!popupFinalizing && this.popupEvidence === popups) this.popupEvidence = undefined;
         releaseSurface?.();
         downloads?.close();

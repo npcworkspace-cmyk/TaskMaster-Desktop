@@ -47,7 +47,8 @@ const download = {
 const waitCondition = { anyOf: [
   string,
   { type: 'object', additionalProperties: false, properties: { text: string, url: string, selector: string, frameId,
-    state: { enum: ['visible', 'hidden', 'attached', 'detached'] }, download } },
+    state: { enum: ['visible', 'hidden', 'attached', 'detached'] }, download,
+    response: { type: 'object', additionalProperties: false, properties: { urlIncludes: string, method: string, status: integer(100, 599) } } } },
   { type: 'object', required: ['sceneChanged'], additionalProperties: false, properties: { sceneChanged: { const: true } } },
 ] };
 const crop = { type: 'object', additionalProperties: false, required: ['x', 'y', 'width', 'height'],
@@ -91,7 +92,9 @@ const actionProperties = {
       targetText: { type: 'string', minLength: 1, description: 'Exact resulting field value in the target row.' },
       targetField: { type: 'string', minLength: 1, maxLength: 100, description: 'Exact column name from the row.' },
       recordId: { type: 'string', minLength: 1, maxLength: 120, description: 'Exact record ID for targetText when available.' },
-      download, openedWindow: { const: true }, timeoutMs: number },
+      download, openedWindow: { const: true },
+      response: { type: 'object', additionalProperties: false, properties: { urlIncludes: string, method: string, status: integer(100, 599) } },
+      timeoutMs: number },
       additionalProperties: false },
   ] },
 };
@@ -179,6 +182,7 @@ const tools = [
   tool('browser_capture', 'capture', 'Capture a viewport JPEG and reuse captureId with image-pixel coordinates. Use ref or a top-viewport CSS rect to crop. Use fullPage alone for a bounded document JPEG without a coordinate action ID.', {
     id, ref: string, rect: crop, revision: string, quality: integer(35, 85), maxWidth: integer(16, MAX_IMAGE_SIDE),
     fullPage: { type: 'boolean', description: 'Capture the rendered document without scrolling. Exclusive with ref and rect.' },
+    annotate: { type: 'boolean', description: 'Draw temporary numbered Set-of-Mark badges on visible controls and return marks coordinates (off by default).' },
     maxHeight: { ...integer(16, MAX_LONG_IMAGE_HEIGHT), description: 'Pixel limit. Heights over 1280 require fullPage.' },
     maxBytes: integer(4096, MAX_IMAGE_BYTES),
     frameId: { ...frameId, description: 'Top frame ID only. Use a top-page rect for cross-process frames.' },
@@ -208,7 +212,10 @@ const tools = [
   tool('browser_act', 'act', 'Execute one action on a window. Use captureId and image-pixel points for clickAt, hoverAt and drag. dblclick and rightClick accept a ref or visual points. setChecked requires match with role checkbox and checked. Omit ref and waitFor. upload selects files on a native input. uploadChooser explicitly activates a chooser control. Include waitFor.download for the saved path and bytes.', {
     id, ...actionProperties, geometry, receiptOnly, diagnostics,
     taskId: { ...taskId, description: 'Task for any new tab opened by this action. Include it when using a tab that the user already opened. The original tab stays in its current task or remains unassigned.' },
-    type: { enum: [...actionProperties.type.enum, ...coordinateTypes, ...currentFocusActions, 'setChecked', 'upload', 'uploadChooser', 'dropFiles'] },
+    type: { enum: [...actionProperties.type.enum, ...coordinateTypes, ...currentFocusActions, 'setChecked', 'upload', 'uploadChooser', 'dropFiles', 'scrollIntoView', 'scrollContainer', 'pasteContent', 'readSelection'] },
+    modifiers: { type: 'array', maxItems: 4, items: { enum: ['Alt', 'Control', 'Ctrl', 'Meta', 'Shift'] } },
+    content: { type: 'string', maxLength: 100000, description: 'For pasteContent (plain text, sanitized HTML, or TSV without touching OS clipboard).' },
+    format: { enum: ['text', 'html', 'tsv'] },
     captureId: { type: 'string', description: 'ID from browser_capture for this same window and current viewport.' },
     point: { ...imagePoint, description: 'Start point in the returned JPEG in pixels, measured from its top-left.' },
     to: { ...imagePoint, description: 'Required for drag. Destination point in the same JPEG.' },
@@ -231,7 +238,7 @@ const tools = [
       items: { type: 'string', minLength: 1, maxLength: MAX_UPLOAD_PATH },
       description: 'For upload or uploadChooser. Explicit absolute paths to regular local files, up to 1 GiB total. Selects files for a separate submission.' },
   }, ['id', 'type']),
-  tool('browser_batch', 'batch', 'Apply up to five known form edits in one window. For multiple steps choose exact names and roles for fill, selectOption or setChecked. The batch stops at the first unsafe or unverified result and reports progress. Use browser_act for navigation or submission.', {
+  tool('browser_batch', 'batch', 'Run up to 8 circuit-breaking micro-pipeline steps in one window (fill, selectOption, setChecked, click, press, waitFor). Stops at the first failed, unverified, dialog-blocked or unexpected-navigation step.', {
     id, geometry, taskId,
     steps: { type: 'array', minItems: 1, maxItems: MAX_FORM_STEPS,
       if: { maxItems: 1 },
@@ -240,6 +247,12 @@ const tools = [
         formStep('fill', 'text'),
         formStep('selectOption', 'option'),
         formStep('setChecked', 'checked'),
+        { type: 'object', required: ['type'], properties: {
+          type: { enum: ['click', 'press', 'waitFor', 'fill', 'selectOption', 'setChecked'] },
+          ref: string, revision: string, key: { enum: pressKeys }, text: formValues.text,
+          option: formValues.option, checked: boolean, condition: waitCondition, timeoutMs: number,
+          match: { type: 'object', required: ['name', 'role'], properties: { name: string, role: string, context: groupName, frameId } },
+        }, additionalProperties: false },
       ] } },
     },
   }, ['id', 'steps']),

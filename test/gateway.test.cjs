@@ -573,7 +573,7 @@ test('MCP toolsets advertise and accept only their own tools, with a full defaul
   assert.equal(byName.get('browser_open').taskId.maxLength, 80);
   assert.equal(byName.get('browser_open').ephemeral.type, 'boolean');
   assert.deepEqual(byName.get('browser_finish_task'), { taskId: byName.get('browser_open').taskId });
-  assert.equal(byName.get('browser_batch').steps.maxItems, 5);
+  assert.equal(byName.get('browser_batch').steps.maxItems, 8);
   for (const name of ['browser_observe', 'browser_find', 'browser_wait', 'browser_capture', 'browser_extract']) {
     assert.equal(byName.get(name).frameId.type, 'string');
   }

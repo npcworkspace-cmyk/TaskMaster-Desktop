@@ -935,7 +935,7 @@ function acquireAgentWrite(entry, client, taskId) {
 }
 
 async function runFormBatch(entry, steps) {
-  if (!validFormBatch(steps)) throw Error('连续操作只接受 2 至 5 个名称明确的填表动作。');
+  if (!validFormBatch(steps)) throw Error('连续操作只接受 2 至 8 个合法的微流水线动作。');
   const results = [];
   const navigationVersion = entry.navigationVersion;
   const page = entry.view.webContents;
@@ -946,7 +946,9 @@ async function runFormBatch(entry, steps) {
     if (entry.humanLock) { code = 'human_locked'; break; }
     if (entry.handoff.verification || entry.engine.nativeDialogs?.current) { code = 'dialog'; break; }
     if (entry.navigationVersion !== navigationVersion || page.getURL() !== originalUrl) { code = 'navigation_changed'; break; }
-    const result = await entry.engine.act(step, entry.actionTaskScope, { formBatch: true });
+    const result = step.type === 'waitFor'
+      ? await entry.engine.wait({ condition: step.condition, timeoutMs: step.timeoutMs })
+      : await entry.engine.act(step, entry.actionTaskScope, { formBatch: true });
     results.push(result);
     if (result.ok !== true || result.verified !== true) { code = result.code || 'unverified_step'; break; }
     completed++;

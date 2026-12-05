@@ -5,13 +5,29 @@ const { setTimeout: delay } = require('node:timers/promises');
 const coordinateTypes = ['clickAt', 'hoverAt', 'drag', 'wheelAt'];
 const alternatePointerTypes = ['dblclick', 'rightClick'];
 const keys = {
-  Enter: 13, Escape: 27, Tab: 9, Backspace: 8, Delete: 46, Home: 36, End: 35,
+  Enter: 13, Escape: 27, Tab: 9, Backspace: 8, Delete: 46, Home: 36, End: 35, Space: 32,
   ArrowLeft: 37, ArrowUp: 38, ArrowRight: 39, ArrowDown: 40,
-  PageUp: 33, PageDown: 34,
+  PageUp: 33, PageDown: 34, F2: 113, F5: 116,
 };
-const editingCommands = { A: 'SelectAll', C: 'Copy', V: 'Paste', Z: 'Undo' };
-const shortcuts = ['Ctrl', 'Meta'].flatMap(modifier => Object.keys(editingCommands).map(letter => modifier + '+' + letter));
+const editingCommands = { A: 'SelectAll', C: 'Copy', V: 'Paste', X: 'Cut', Z: 'Undo' };
+const extraComboKeys = { Enter: 13, K: 75, F: 70 };
+const shortcuts = [
+  ...['Ctrl', 'Meta'].flatMap(modifier => Object.keys(editingCommands).map(letter => modifier + '+' + letter)),
+  'Ctrl+Shift+Z', 'Meta+Shift+Z', 'Ctrl+Enter', 'Meta+Enter', 'Ctrl+K', 'Meta+K', 'Ctrl+F', 'Meta+F',
+];
 const pressKeys = [...Object.keys(keys), 'Shift+Tab', ...shortcuts];
+
+function modifierMask(modifiers) {
+  if (!Array.isArray(modifiers)) return 0;
+  let mask = 0;
+  for (const m of modifiers) {
+    if (m === 'Alt') mask |= 1;
+    else if (m === 'Control' || m === 'Ctrl') mask |= 2;
+    else if (m === 'Meta') mask |= 4;
+    else if (m === 'Shift') mask |= 8;
+  }
+  return mask;
+}
 
 function usesCoordinates({ type, captureId, point, to }) {
   return coordinateTypes.includes(type) || (alternatePointerTypes.includes(type) &&
@@ -51,18 +67,35 @@ function scrollChain({ x, y }) {
   return positions;
 }
 function keyInput(key) {
-  if (Object.hasOwn(keys, key)) return { key, code: key, windowsVirtualKeyCode: keys[key] };
+  if (Object.hasOwn(keys, key)) {
+    return key === 'Space'
+      ? { key: ' ', code: 'Space', text: ' ', windowsVirtualKeyCode: 32 }
+      : { key, code: key, windowsVirtualKeyCode: keys[key] };
+  }
   if (key === 'Shift+Tab') return { key: 'Tab', code: 'Tab', windowsVirtualKeyCode: 9, modifiers: 8 };
+  if (key === 'Ctrl+Shift+Z' || key === 'Meta+Shift+Z') {
+    const primary = key.startsWith('Meta') ? 4 : 2;
+    return { key: 'z', code: 'KeyZ', windowsVirtualKeyCode: 90, modifiers: primary | 8, commands: ['Redo'] };
+  }
   const [modifier, letter] = key.split('+');
   if (!shortcuts.includes(key)) return undefined;
-  return { key: letter.toLowerCase(), code: 'Key' + letter, windowsVirtualKeyCode: letter.charCodeAt(0),
-    modifiers: modifier === 'Meta' ? 4 : 2, commands: [editingCommands[letter]] };
+  const modBit = modifier === 'Meta' ? 4 : 2;
+  if (Object.hasOwn(editingCommands, letter)) {
+    return { key: letter.toLowerCase(), code: 'Key' + letter, windowsVirtualKeyCode: letter.charCodeAt(0),
+      modifiers: modBit, commands: [editingCommands[letter]] };
+  }
+  if (Object.hasOwn(extraComboKeys, letter)) {
+    const code = letter === 'Enter' ? 'Enter' : 'Key' + letter;
+    return { key: letter === 'Enter' ? 'Enter' : letter.toLowerCase(), code, windowsVirtualKeyCode: extraComboKeys[letter], modifiers: modBit };
+  }
+  return undefined;
 }
 
-async function sendPointer(command, type, start, { to, onDispatch, beforeRepeat } = {}) {
+async function sendPointer(command, type, start, { to, modifiers = 0, onDispatch, beforeRepeat } = {}) {
   const button = type === 'rightClick' ? 'right' : 'left';
   const buttons = button === 'right' ? 2 : 1;
-  const mouse = (event, point, properties) => command('Input.dispatchMouseEvent', { type: event, ...point, ...properties });
+  const modProp = modifiers ? { modifiers } : {};
+  const mouse = (event, point, properties) => command('Input.dispatchMouseEvent', { type: event, ...point, ...modProp, ...properties });
   onDispatch?.();
   if (type === 'hover' || type === 'hoverAt') return mouse('mouseMoved', start);
   if (type === 'drag') {
@@ -94,4 +127,4 @@ async function sendPointer(command, type, start, { to, onDispatch, beforeRepeat 
   }
 }
 
-module.exports = { alternatePointerTypes, coordinateTypes, keyInput, pressKeys, scrollChain, sendPointer, usesCoordinates, validGesture };
+module.exports = { alternatePointerTypes, coordinateTypes, keyInput, modifierMask, pressKeys, scrollChain, sendPointer, usesCoordinates, validGesture };
