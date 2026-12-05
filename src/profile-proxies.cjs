@@ -2,6 +2,7 @@
 
 const { isIP } = require('node:net');
 const { isProfileId, openProfileData } = require('./profile-data.cjs');
+const { probeBridgeExit } = require('./proxy-bridge.cjs');
 
 const KOOKEEY_DOMAINS = ['kookeey.com', 'kookeey.net', 'kookeey.info', 'kookeey.io'];
 const PROXY_PROTOCOLS = new Set(['http', 'https', 'socks5']);
@@ -129,8 +130,68 @@ function validRecords(records) {
     new Set(records.map(record => record.profileId)).size === records.length;
 }
 
-async function loadProfileProxies(filename, safeStorage, { sessionFor, allowLoopback = false, request = fetch,
-  exitUrl = PROXY_EXIT_URL, requestExit = fetchProxyExit, onStatusChange = () => {} }) {
+// Parses multi-line batch-pasted static proxies:
+// Supports ip:port, ip:port:user:pass, http://user:pass@ip:port, https://..., socks5://user:pass@ip:port.
+function parseStaticProxyLines(rawText, defaultProtocol = 'http') {
+  const fallbackScheme = PROXY_PROTOCOLS.has(defaultProtocol) ? defaultProtocol : 'http';
+  const lines = String(rawText || '').split(/\r?\n/);
+  const items = [];
+  const errors = [];
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i].trim();
+    if (!line || line.startsWith('#')) continue;
+    let scheme = fallbackScheme;
+    let host = '';
+    let port = 0;
+    let username = '';
+    let password = '';
+
+    if (/^(?:https?|socks5):\/\//i.test(line)) {
+      const parsed = URL.parse(line);
+      if (parsed && PROXY_PROTOCOLS.has(parsed.protocol.slice(0, -1).toLowerCase())) {
+        scheme = parsed.protocol.slice(0, -1).toLowerCase();
+        host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+        port = Number(parsed.port);
+        username = decodeURIComponent(parsed.username || '');
+        password = decodeURIComponent(parsed.password || '');
+      }
+    } else {
+      const parts = line.split(':');
+      if (parts.length === 2 || parts.length === 4) {
+        const ep = proxyEndpoint(`${parts[0]}:${parts[1]}`, fallbackScheme);
+        if (ep) {
+          scheme = ep.scheme;
+          host = ep.host;
+          port = ep.port;
+          if (parts.length === 4) {
+            username = parts[2];
+            password = parts[3];
+          }
+        }
+      }
+    }
+
+    if (!host || !Number.isSafeInteger(port) || port < 1 || port > 65535 || Boolean(username) !== Boolean(password)) {
+      errors.push({ line: i + 1, raw: line.slice(0, 120), error: '格式无效，请使用 host:port、host:port:user:pass 或 protocol://user:pass@host:port。' });
+      continue;
+    }
+    items.push({
+      line: i + 1,
+      protocol: scheme,
+      host,
+      port,
+      source: `${host}:${port}`,
+      username,
+      password,
+      hasCredentials: Boolean(username),
+      display: `${scheme}://${host}:${port}${username ? ' (含认证)' : ''}`,
+    });
+  }
+  return { items, errors };
+}
+
+async function loadProfileProxies(filename, safeStorage, { sessionFor, allowLoopback = false, allowAuthenticatedSocks5 = false,
+  request = fetch, exitUrl = PROXY_EXIT_URL, requestExit = fetchProxyExit, onStatusChange = () => {} }) {
   const store = await openProfileData(filename, () => [], validRecords);
   const workspaces = new Map();
   const appliedSessions = new WeakSet();
@@ -207,7 +268,7 @@ async function loadProfileProxies(filename, safeStorage, { sessionFor, allowLoop
     const endpoint = config.mode === 'extract'
       ? link && await extractEndpoint(link, config.protocol, request) : proxyEndpoint(config.source, config.protocol);
     if (!endpoint) throw proxyError('保存的代理地址或提取链接无效，请在 Profile 设置中修改。');
-    if (endpoint.scheme === 'socks5' && config.username) throw proxyError('带账号密码的代理请选择 HTTP 或 HTTPS 协议。');
+    if (!allowAuthenticatedSocks5 && endpoint.scheme === 'socks5' && config.username) throw proxyError('带账号密码的代理请选择 HTTP 或 HTTPS 协议。');
     await browser.setProxy({ mode: 'fixed_servers', proxyRules: `${endpoint.scheme}://${endpoint.host}:${endpoint.port}` });
     appliedSessions.add(browser);
     await browser.closeAllConnections();
@@ -272,7 +333,7 @@ async function loadProfileProxies(filename, safeStorage, { sessionFor, allowLoop
         const user = clearCredentials ? '' : username || old?.username || '';
         const pass = clearCredentials ? '' : password || old?.password || '';
         if (Boolean(user) !== Boolean(pass)) throw proxyError('请同时填写代理账号和密码。');
-        if (user && protocol === 'socks5') throw proxyError('带账号密码的代理请选择 HTTP 或 HTTPS 协议。');
+        if (!allowAuthenticatedSocks5 && user && protocol === 'socks5') throw proxyError('带账号密码的代理请选择 HTTP 或 HTTPS 协议。');
         const config = { profileId, mode, protocol, source: validatedSource, username: user, password: pass };
         if (old && Object.keys(config).every(key => config[key] === old[key])) return;
         await requireEncryption();
@@ -284,6 +345,71 @@ async function loadProfileProxies(filename, safeStorage, { sessionFor, allowLoop
         else records.push(record);
       });
       return status(profileId);
+    },
+    // Decrypts and resolves upstream proxy endpoint for proxy-bridge.cjs (null for system mode, fail-closed on errors).
+    async resolveUpstream(profileId) {
+      const record = find(store.get(), profileId);
+      if (!record) return null;
+      const config = await read(record);
+      if (!config) return null;
+      const link = config.mode === 'extract' && extractionUrl(config.source, allowLoopback);
+      const endpoint = config.mode === 'extract'
+        ? link && await extractEndpoint(link, config.protocol, request)
+        : proxyEndpoint(config.source, config.protocol);
+      if (!endpoint) throw proxyError('保存的代理地址或提取链接无效，请在 Profile 设置中修改。');
+      if (!allowAuthenticatedSocks5 && endpoint.scheme === 'socks5' && config.username) {
+        throw proxyError('带账号密码的代理请选择 HTTP 或 HTTPS 协议。');
+      }
+      return {
+        scheme: endpoint.scheme,
+        host: endpoint.host,
+        port: endpoint.port,
+        username: config.username || '',
+        password: config.password || '',
+      };
+    },
+    // Hot-rotate dynamic (or updated) proxy IP on a live running Chrome profile without restarting Chrome (#20).
+    async rotateDynamicProxy(profileId, chromeProvider, exitProbeOpts = {}) {
+      const upstream = await this.resolveUpstream(profileId);
+      if (!upstream) throw proxyError('该 Profile 当前未配置代理。');
+      const inst = chromeProvider?.getInstance(profileId);
+      if (inst?.bridge) {
+        inst.bridge.updateUpstream(upstream);
+        const exit = await probeBridgeExit(inst.bridge.port, exitProbeOpts);
+        let workspace = workspaces.get(profileId);
+        if (!workspace) {
+          workspace = { endpoint: upstream, secret: find(store.get(), profileId)?.secret ?? null, egressStatus: 'checking' };
+          workspaces.set(profileId, workspace);
+        }
+        workspace.endpoint = upstream;
+        workspace.egress = exit.ok ? { ip: exit.ip, country: exit.country } : null;
+        workspace.egressStatus = exit.ok ? 'ready' : 'unavailable';
+        notify(profileId);
+        return { rotated: true, liveHotSwap: true, exit };
+      }
+      return { rotated: true, liveHotSwap: false, upstream: { scheme: upstream.scheme, host: upstream.host, port: upstream.port } };
+    },
+    // Bulk save static proxies with per-row target profileId + hot-update running bridges.
+    async saveBatchStatic(assignments = [], chromeProvider = null) {
+      const saved = [];
+      for (const row of assignments) {
+        if (!isProfileId(row?.profileId)) continue;
+        await this.save({
+          profileId: row.profileId,
+          mode: 'fixed',
+          protocol: row.protocol || 'http',
+          source: row.source || `${row.host}:${row.port}`,
+          username: row.username || '',
+          password: row.password || '',
+          clearCredentials: !row.username,
+        });
+        if (chromeProvider?.getInstance(row.profileId)?.bridge) {
+          const upstream = await this.resolveUpstream(row.profileId).catch(() => null);
+          if (upstream) chromeProvider.updateProfileProxy(row.profileId, upstream);
+        }
+        saved.push(row.profileId);
+      }
+      return { count: saved.length, profileIds: saved };
     },
     credentialsFor(browserSession, details, authInfo) {
       if (!authInfo?.isProxy || details?.firstAuthAttempt === false || !browserSession) return undefined;
@@ -297,4 +423,4 @@ async function loadProfileProxies(filename, safeStorage, { sessionFor, allowLoop
   };
 }
 
-module.exports = { loadProfileProxies };
+module.exports = { loadProfileProxies, parseStaticProxyLines };

@@ -55,7 +55,7 @@ function mergeSettingsChanges(before = {}, changes = {}) {
 }
 
 function credentialKey(key) {
-  return /^(?:auth|authentication|authorization|identity|login|loggedin|oauth|oauthstate|credentials?|secrets?|password|passwd|passphrase|cookie(?:s|jar|store)?|(?:access|refresh|id|auth|csrf|session|bearer)?tokens?|sessions?(?:id|key|data|state)?|api(?:key|secret)|privatekey|clientsecret)$/i
+  return /^(?:auth|authentication|authorization|identity|login|loggedin|oauth|oauthstate|credentials?|secrets?|password|passwd|passphrase|cookie(?:s|jar|store)?|(?:access|refresh|id|auth|csrf|session|bearer|api)?tokens?|sessions?(?:id|key|data|state)?|api(?:key|secret|token)|privatekey|clientsecret)$/i
     .test(key.replace(/[^a-z\d]/gi, ''));
 }
 
@@ -258,7 +258,7 @@ function parseBookmarks(source) {
   return [...links.values()];
 }
 
-async function openBrowserLibrary({ filename, root, profileSession, isProfileOpen, createSettingsWindow }) {
+async function openBrowserLibrary({ filename, root, profileSession, isProfileOpen, createSettingsWindow, chromeProvider = null }) {
   await files.mkdir(root, { recursive: true });
   const store = await openProfileData(filename, () => ({ extensions: [], collections: [], personal: [] }), state =>
     ['extensions', 'collections', 'personal'].every(key => Array.isArray(state?.[key])) &&
@@ -329,8 +329,17 @@ async function openBrowserLibrary({ filename, root, profileSession, isProfileOpe
     pending = result.catch(() => {});
     return result;
   };
-  const loaded = (item, profileId) => profileSession(profileId).extensions.getAllExtensions()
-    .find(extension => extension.path === extensionPath(item));
+  const loaded = (item, profileId) => {
+    const location = path.resolve(extensionPath(item));
+    if (chromeProvider) {
+      const inst = chromeProvider.getInstance(profileId);
+      const extId = inst?.loadedExtensions?.get(location);
+      if (extId) return { id: extId, url: `chrome-extension://${extId}/`, path: location };
+      return undefined;
+    }
+    return profileSession(profileId).extensions.getAllExtensions()
+      .find(extension => extension.path === extensionPath(item));
+  };
   const loadKey = (item, profileId) => `${profileId}:${item.id}`;
   function observeWorkerFaults(session) {
     const workers = session.serviceWorkers;
@@ -371,9 +380,24 @@ async function openBrowserLibrary({ filename, root, profileSession, isProfileOpe
       if (!extension && activePackage && activePackage.id !== item.id) {
         throw Error('此 Profile 已应用同一个扩展的其他安装包，请先取消应用。');
       }
-      const session = profileSession(profileId);
-      observeWorkerFaults(session);
-      extension ||= await session.extensions.loadExtension(extensionPath(item));
+      if (chromeProvider) {
+        const inst = chromeProvider.getInstance(profileId);
+        const location = path.resolve(extensionPath(item));
+        if (inst) {
+          if (!extension) {
+            const extId = await inst.conn.loadUnpackedExtension(location);
+            inst.loadedExtensions.set(location, extId);
+            extension = { id: extId, url: `chrome-extension://${extId}/`, path: location };
+          }
+        } else {
+          // Profile is currently stopped; persisted assignment will be loaded on next Chrome startup (#21).
+          extension ||= { id: item.extensionId || item.id, path: location, deferred: true };
+        }
+      } else {
+        const session = profileSession(profileId);
+        observeWorkerFaults(session);
+        extension ||= await session.extensions.loadExtension(extensionPath(item));
+      }
     } catch (error) {
       loadFailures.add(key);
       throw error;
@@ -386,15 +410,25 @@ async function openBrowserLibrary({ filename, root, profileSession, isProfileOpe
   }
   function unload(item, profileId) {
     const extension = loaded(item, profileId);
+    let pending;
     if (extension) {
-      const session = profileSession(profileId);
-      workerFaults.get(session)?.delete(extension.id);
-      session.extensions.removeExtension(extension.id);
+      if (chromeProvider) {
+        const inst = chromeProvider.getInstance(profileId);
+        if (inst) {
+          inst.loadedExtensions.delete(path.resolve(extensionPath(item)));
+          pending = inst.conn.uninstallExtension(extension.id).catch(() => {});
+        }
+      } else {
+        const session = profileSession(profileId);
+        workerFaults.get(session)?.delete(extension.id);
+        session.extensions.removeExtension(extension.id);
+      }
     }
     loadFailures.delete(loadKey(item, profileId));
     const knownProfiles = loadedProfiles.get(item.id);
     knownProfiles?.delete(profileId);
     if (knownProfiles?.size === 0) loadedProfiles.delete(item.id);
+    return pending;
   }
   function unloadIfIdle(item, profileId) {
     if (!isProfileOpen(profileId) && configurations.get(item.id)?.sourceProfileId !== profileId) unload(item, profileId);
@@ -409,6 +443,40 @@ async function openBrowserLibrary({ filename, root, profileSession, isProfileOpe
     return settings;
   }
   async function storage(item, profileId, changes) {
+    if (chromeProvider) {
+      const inst = chromeProvider.getInstance(profileId);
+      if (!inst) {
+        return changes === undefined
+          ? { values: {}, excluded: {}, issues: [{ area: 'chromeLocal', reason: 'profile_stopped' }] }
+          : { applied: false, issues: [{ area: 'chromeLocal', reason: 'profile_stopped' }] };
+      }
+      const extension = await load(item, profileId);
+      const areaMap = { chromeLocal: 'local', chromeSync: 'sync' };
+      if (changes === undefined) {
+        const values = {};
+        const issues = [];
+        for (const [key, cdpArea] of Object.entries(areaMap)) {
+          try { values[key] = await inst.conn.getExtensionStorage(extension.id, cdpArea); }
+          catch { issues.push({ area: key, reason: 'unavailable' }); }
+        }
+        return { ...safeSettings(values), issues };
+      }
+      const issues = [];
+      let applied = false;
+      for (const [area, change] of Object.entries(changes)) {
+        const cdpArea = areaMap[area];
+        if (!cdpArea) continue;
+        const setEntries = Object.entries(change.set || {}).filter(([k, v]) => !credentialKey(k) && !containsCredential(v));
+        if (!setEntries.length) continue;
+        try {
+          await inst.conn.setExtensionStorage(extension.id, cdpArea, Object.fromEntries(setEntries));
+          applied = true;
+        } catch {
+          issues.push({ area, reason: 'write_failed' });
+        }
+      }
+      return { applied, issues };
+    }
     const extension = await load(item, profileId);
     const window = createSettingsWindow(profileSession(profileId));
     try {
@@ -608,7 +676,7 @@ async function openBrowserLibrary({ filename, root, profileSession, isProfileOpe
         const previous = [...affectedProfiles].filter(profileId => loaded(item, profileId));
         try {
           closeExtensionWindows(id);
-          for (const profileId of previous) unload(item, profileId);
+          for (const profileId of previous) await unload(item, profileId);
           if (installed) {
             await files.rename(directory, staged);
             stagedExists = true;
@@ -634,7 +702,7 @@ async function openBrowserLibrary({ filename, root, profileSession, isProfileOpe
         const previous = loaded(item, profileId);
         const configuration = closeExtensionWindows(id, profileId);
         try {
-          unload(item, profileId);
+          await unload(item, profileId);
           await store.update(data => {
             const entry = requireItem(data.extensions, id);
             entry.profiles = entry.profiles.filter(profile => profile !== profileId);
@@ -646,6 +714,9 @@ async function openBrowserLibrary({ filename, root, profileSession, isProfileOpe
         if (configuration) configurations.delete(id);
         return { id, profileId, removed: true };
       });
+    },
+    removeFromProfile({ id, profileId }) {
+      return this.detachExtension(id, profileId);
     },
     apply({ id, kind, targets, source }) {
       return serialize(async () => {
@@ -686,7 +757,7 @@ async function openBrowserLibrary({ filename, root, profileSession, isProfileOpe
         for (const target of item.profiles) {
           if (targets.includes(target)) continue;
           if (closeExtensionWindows(id, target)) configurations.delete(id);
-          unload(item, target);
+          await unload(item, target);
         }
         return result;
       });
@@ -711,12 +782,67 @@ async function openBrowserLibrary({ filename, root, profileSession, isProfileOpe
         }
       });
     },
+    extensionDirsForProfile(profileId) {
+      return store.get().extensions
+        .filter(item => item.profiles.includes(profileId))
+        .map(item => path.resolve(extensionPath(item)));
+    },
+    batchAssign({ extensionIds = [], profileIds = [], syncFromProfileId = null } = {}) {
+      return serialize(async () => {
+        const summary = [];
+        for (const extId of extensionIds) {
+          const item = store.get().extensions.find(entry => entry.id === extId);
+          if (!item) continue;
+          const mergedTargets = [...new Set([...item.profiles, ...profileIds])];
+          let snapshot;
+          if (syncFromProfileId && item.profiles.includes(syncFromProfileId)) {
+            const captured = await storage(item, syncFromProfileId).catch(() => null);
+            if (captured?.values) snapshot = settingsChanges({}, captured.values);
+          }
+          const applied = [];
+          const failures = [];
+          for (const pid of mergedTargets) {
+            try {
+              await load(item, pid);
+              if (snapshot && Object.keys(snapshot).length && pid !== syncFromProfileId) {
+                await storage(item, pid, snapshot).catch(() => {});
+              }
+              applied.push(pid);
+            } catch (error) {
+              failures.push({ profileId: pid, error: error.message });
+            }
+          }
+          await store.update(data => {
+            const entry = data.extensions.find(e => e.id === extId);
+            if (entry) entry.profiles = applied;
+          });
+          summary.push({ extensionId: extId, applied, failures });
+        }
+        return summary;
+      });
+    },
     active(profileId) {
       return activeItems(profileId).map(publicExtension);
     },
     extensionStatus(profileId) {
       const items = activeItems(profileId);
       if (!items.length) return [];
+      if (chromeProvider) {
+        const inst = chromeProvider.getInstance(profileId);
+        return items.map(item => {
+          const extId = inst?.loadedExtensions?.get(path.resolve(extensionPath(item)));
+          return {
+            id: item.id,
+            name: item.name,
+            version: item.version,
+            loaded: Boolean(extId),
+            worker: extId ? 'running' : 'idle',
+            ...(loadFailures.has(loadKey(item, profileId)) && !extId && { loadError: true }),
+            hasPopup: Boolean(item.popup),
+            hasOptions: Boolean(item.popup),
+          };
+        });
+      }
       const session = profileSession(profileId);
       const extensions = new Map(session.extensions.getAllExtensions().map(extension => [extension.path, extension]));
       let runningScopes;
