@@ -67,9 +67,6 @@ jobs:
           binary="$bundle/Contents/MacOS/TaskMaster Desktop"
           test "$(lipo -archs "$binary")" = "$(uname -m)"
           codesign --verify --deep --strict "$bundle"
-          protocols="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleURLTypes:0:CFBundleURLSchemes' "$bundle/Contents/Info.plist")"
-          printf '%s\n' "$protocols" | grep -Eq '^[[:space:]]+http[[:space:]]*$'
-          printf '%s\n' "$protocols" | grep -Eq '^[[:space:]]+https[[:space:]]*$'
           cmp LICENSE "$bundle/Contents/Resources/LICENSE.taskmaster-desktop.txt"
           node test/packaged-startup.cjs "$binary" "$bundle/Contents/Resources/app.asar" --regressions
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

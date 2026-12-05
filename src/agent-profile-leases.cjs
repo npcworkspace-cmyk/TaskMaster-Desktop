@@ -64,6 +64,9 @@ function createAgentProfileLeases() {
       }
       return closing;
     },
+    forceRelease(profileId) {
+      return profiles.delete(profileId);
+    },
   };
 }
 

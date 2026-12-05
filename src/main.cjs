@@ -1,35 +1,39 @@
-const { app, BrowserWindow, WebContentsView, Menu, Tray, clipboard, dialog, ipcMain, nativeImage, powerSaveBlocker, safeStorage, session, shell } = require('electron');
+'use strict';
+
+const {
+  app, BrowserWindow, Menu, Tray, clipboard, dialog, ipcMain,
+  nativeImage, powerMonitor, powerSaveBlocker, safeStorage, screen, shell,
+} = require('electron');
 const { randomUUID } = require('node:crypto');
 const { createServer } = require('node:http');
-const { EventEmitter, once } = require('node:events');
-const { readFile, writeFile, mkdir, rename } = require('node:fs/promises');
+const { once } = require('node:events');
+const { readFile, mkdir, rm } = require('node:fs/promises');
 const path = require('node:path');
 const { freemem, totalmem } = require('node:os');
+
 const { BrowserEngine } = require('./browser.cjs');
 const { JobManager } = require('./jobs.cjs');
 const { CrawlManager, crawlSummary } = require('./crawl.cjs');
-const { CrawlBrowserPool } = require('./crawl-browser.cjs');
+const { ChromeCrawlBrowserPool } = require('./crawl-chrome.cjs');
 const { captureRegion } = require('./visual.cjs');
 const { NetworkJsonTap } = require('./network-json.cjs');
 const { PageErrorTap } = require('./page-errors.cjs');
-const { createExtensionDebugger } = require('./extension-debugger.cjs');
-const { discoverChromiumProfiles, importChromiumProfile } = require('./browser-import.cjs');
 const { startGateway } = require('./gateway.cjs');
 const { loadProfiles } = require('./profiles.cjs');
-const { loadProfileProxies } = require('./profile-proxies.cjs');
-const { requestProfileExit } = require('./profile-proxy-transport.cjs');
-const { createUserAgentLab } = require('./user-agent-lab.cjs');
-const { historyUrl, loadBrowserHistory } = require('./browser-history.cjs');
+const { writeJson } = require('./profile-data.cjs');
+const { loadProfileProxies, parseStaticProxyLines } = require('./profile-proxies.cjs');
+const { probeBridgeExit } = require('./proxy-bridge.cjs');
+const { locateChrome } = require('./chrome-locator.cjs');
+const { NativeChromeProvider } = require('./chrome-runtime.cjs');
+const { BitBrowserProvider, isBitBuiltinUrl } = require('./bitbrowser-provider.cjs');
+const { scanInstalledBitKernels, buildKernelDiagnosisReport, runTenPointCdpProbe } = require('./cdp-compat-probe.cjs');
 const { createTemporaryProfiles } = require('./temporary-profiles.cjs');
 const { createAgentProfileLeases, PROFILE_LEASE_ACTIONS } = require('./agent-profile-leases.cjs');
 const { validFormBatch } = require('./form-batch.cjs');
 const { createNavigationAdmission, loadWithinDeadline } = require('./navigation-admission.cjs');
-const { loadPasswordVault } = require('./password-vault.cjs');
-const { fillSavedLogin } = require('./login-fill.cjs');
-const { forwardSurfaceInput } = require('./surface-input.cjs');
 const { Handoff } = require('./handoff.cjs');
 const { MAX_VERIFICATION_WATCH_MS, validVerificationWatch, observeVerification, startVerificationWatch } = require('./verification-watch.cjs');
-const { addressUrl, navigationFailure, systemWebLink, webUrl } = require('./navigation.cjs');
+const { addressUrl, navigationFailure, webUrl } = require('./navigation.cjs');
 const { openBrowserLibrary } = require('./browser-library.cjs');
 const { createExtensionCatalog } = require('./extension-catalog.cjs');
 const { createChromeStore } = require('./chrome-store.cjs');
@@ -46,87 +50,167 @@ if (process.argv.includes('--smoke') && !isSmoke) {
   process.exit(2);
 }
 if (process.env.TASKMASTER_DATA_DIR) app.setPath('userData', process.env.TASKMASTER_DATA_DIR);
-const windows = new Map();
-const closedTabs = new Map();
-const profileChanges = new Set();
-const openingProfiles = new Map();
-const jobWaiters = new Map();
-const collectionProfiles = new Set();
-const agentActivity = new Map();
-const browserImportDirectories = new Set();
-const demoStats = { crawlerMediaRequests: 0 };
-let host, jobs, crawls, crawlBrowser, gateway, demo, demoBase, activeId, layout, previewTimer;
-let profiles, vault, tray, browserHistory, profileProxies;
-let library, cleaning, previewGeneration = 0, previewsPaused = false;
-let extensionCatalog;
-let chromeStore;
-let extensionDebugger;
-let activityLog;
-const temporaryProfiles = createTemporaryProfiles(partition => session.fromPartition(partition, { cache: false }));
-const agentProfileLeases = createAgentProfileLeases();
-const userAgentLab = createUserAgentLab();
-const navigationAdmission = createNavigationAdmission();
+
+const BIT_PREFIX = 'bit:';
+const ASSET_DIET_PATTERNS = ['*.mp4', '*.webm', '*.mov', '*.avi', '*.m3u8', '*.woff2', '*.woff', '*.ttf', '*.otf'];
+const AGENT_WRITE_LEASE_MS = 2400;
+const TAB_CLOSE_TIMEOUT_MS = 4000;
+const LIVE_FEEDBACK = new Set(['observe', 'find', 'extract', 'wait', 'capture', 'act', 'batch']);
 const mib = 1024 ** 2;
 const externalTabLimit = Math.min(64, Math.max(20, Math.floor(totalmem() / (420 * mib))));
 const profileTabLimit = Math.min(32, externalTabLimit);
-const AGENT_WRITE_LEASE_MS = 2400;
-const BACKGROUND_IDLE_MS = 45_000;
-const MAX_QUIET_HOSTS = 4;
-const quietHosts = new Set();
-const idleQuietHosts = new Map();
-const quietHostEvents = new EventEmitter().setMaxListeners(0);
+
+const windows = new Map();          // windowId -> entry
+const targetToWindow = new Map();   // cdp targetId -> entry
+const closedTabs = new Map();
+const profileChanges = new Set();
+const jobWaiters = new Map();
+const collectionProfiles = new Set();
+const agentActivity = new Map();
+const demoStats = { crawlerMediaRequests: 0 };
 const failureDiagnostics = createFailureDiagnostics();
 const diagnosticInputTabs = new WeakSet();
+const wiredConnections = new WeakSet();
+const agentProfileLeases = createAgentProfileLeases();
+const navigationAdmission = createNavigationAdmission();
+
+let host, jobs, crawls, crawlBrowser, gateway, demo, demoBase, tray;
+let profiles, profileProxies, library, extensionCatalog, chromeStore, activityLog;
+let chromeProvider, bitBrowser;
+let bitProfiles = [];
+let bitConfig = { enabled: false, baseUrl: 'http://127.0.0.1:54345', hasToken: false, maxConcurrentWindows: 8, keepOpenIds: [], keepOpenGroups: [] };
+let appSettings = { customChromePath: '', defaultLaunchMode: 'behind', copilotOverlay: false };
+let chromeDetection = { available: false, selected: null, candidates: [] };
+let cleaning, suspendBlocker;
 let stateWrite = Promise.resolve();
-let previewIndex = 0;
-let selectionRevision = 0;
 let quitting = false;
-let shellObscured = false;
-let suspendBlocker;
 const backgroundStart = process.argv.includes('--background');
-const systemLinks = [];
-let systemLinkReady = false, openingSystemLinks = false;
+
+// Ephemeral incognito temporary profile leases backed by NativeChromeProvider BrowserContexts.
+const temporaryProfiles = createTemporaryProfiles(partition => ({
+  partition,
+  async closeAllConnections() {},
+  async clearData() { await chromeProvider?.releaseEphemeralContext(partition); },
+  async clearAuthCache() {},
+}));
 
 function dataPath(name) { return path.join(app.getPath('userData'), name); }
+function isBitProfileId(id) { return typeof id === 'string' && id.startsWith(BIT_PREFIX); }
+function rawBitId(id) { return isBitProfileId(id) ? id.slice(BIT_PREFIX.length) : id; }
+
 async function readJson(filename, fallback) {
   try { return JSON.parse(await readFile(filename, 'utf8')); }
   catch (error) { if (error.code === 'ENOENT') return fallback; throw error; }
 }
+
 async function saveJson(filename, data) {
-  const temporary = filename + '.tmp';
-  await writeFile(temporary, JSON.stringify(data, null, 2));
-  await rename(temporary, filename);
+  await writeJson(filename, data);
 }
+
+function encryptSecret(plain) {
+  if (!plain) return '';
+  try {
+    if (safeStorage?.isEncryptionAvailable?.()) {
+      return 'enc:' + safeStorage.encryptString(plain).toString('base64');
+    }
+  } catch {}
+  return 'b64:' + Buffer.from(plain, 'utf8').toString('base64');
+}
+
+function decryptSecret(stored) {
+  if (!stored || typeof stored !== 'string') return '';
+  try {
+    if (stored.startsWith('enc:') && safeStorage?.isEncryptionAvailable?.()) {
+      return safeStorage.decryptString(Buffer.from(stored.slice(4), 'base64'));
+    }
+    if (stored.startsWith('b64:')) {
+      return Buffer.from(stored.slice(4), 'base64').toString('utf8');
+    }
+  } catch {}
+  return '';
+}
+
 function emit(topic, data) {
-  if (topic === 'error') activityLog?.record({ source: 'system', action: 'error', phase: 'event',
-    status: 'failed', code: 'desktop_error' });
+  if (topic === 'error') {
+    activityLog?.record({ source: 'system', action: 'error', phase: 'event', status: 'failed', code: 'desktop_error' });
+  }
   if (host && !host.isDestroyed()) host.webContents.send('taskmaster:update', { topic, data });
 }
 
-function workspaceShortcut(event, input) {
-  const mac = process.platform === 'darwin';
-  if (input.type !== 'keyDown' || input.isAutoRepeat || (mac ? !input.meta || input.control : !input.control || input.meta)) return;
-  const key = /^Key[A-Z]$/.test(input.code) ? input.code[3].toLowerCase() : input.key.toLowerCase();
-  let action;
-  if (key === 'd' && !input.alt && !input.shift && activeId) action = 'saveBookmark';
-  if (key === (mac ? 'y' : 'h') && !input.alt && !input.shift) action = 'history';
-  if (mac ? key === 'b' && input.alt && !input.shift : key === 'o' && input.shift && !input.alt) action = 'bookmarks';
-  if (action) {
-    event.preventDefault();
-    emit('workspaceShortcut', action);
+function getWorkAreaForHost() {
+  try {
+    const display = host && !host.isDestroyed()
+      ? screen.getDisplayMatching(host.getBounds())
+      : screen.getPrimaryDisplay();
+    const wa = display.workArea;
+    return { left: wa.x, top: wa.y, width: wa.width, height: wa.height, scaleFactor: display.scaleFactor || 1 };
+  } catch {
+    return { left: 0, top: 0, width: 1440, height: 900, scaleFactor: 1 };
   }
+}
+
+function getManagerBoundsForChrome() {
+  try {
+    if (host && !host.isDestroyed()) {
+      const b = host.getBounds();
+      return { x: b.x, y: b.y, width: b.width, height: b.height };
+    }
+  } catch {}
+  return null;
+}
+
+function findProfileMeta(profileId) {
+  if (isBitProfileId(profileId)) {
+    const raw = rawBitId(profileId);
+    const bit = bitProfiles.find(p => p.id === raw);
+    if (bit) return { ...bit, id: profileId, rawBitId: raw, provider: 'bitbrowser' };
+    return { id: profileId, rawBitId: raw, name: `比特 ${raw.slice(0, 8)}`, provider: 'bitbrowser' };
+  }
+  const local = profiles?.get(profileId);
+  return local ? { ...local, provider: 'chrome' } : null;
+}
+
+function resolveAnyProfile(value) {
+  if (value === undefined || value === null || value === '') {
+    const def = profiles.get();
+    return def ? { ...def, provider: 'chrome' } : null;
+  }
+  if (typeof value === 'string' && isBitProfileId(value)) {
+    const raw = rawBitId(value);
+    const bit = bitProfiles.find(p => p.id === raw);
+    if (!bit) return { id: value, rawBitId: raw, name: `比特 ${raw.slice(0, 8)}`, provider: 'bitbrowser' };
+    return { ...bit, id: value, rawBitId: raw, provider: 'bitbrowser' };
+  }
+  const local = profiles.resolve(value);
+  if (local) return { ...local, provider: 'chrome' };
+
+  if (typeof value === 'string') {
+    const byRawBit = bitProfiles.find(p => p.id === value);
+    if (byRawBit) return { ...byRawBit, id: BIT_PREFIX + byRawBit.id, rawBitId: byRawBit.id, provider: 'bitbrowser' };
+    const key = value.normalize('NFKC').trim().toLowerCase();
+    const matches = bitProfiles.filter(p => p.name.normalize('NFKC').trim().toLowerCase() === key);
+    if (matches.length > 1) throw Error('这组名称对应多个比特 Profile，请使用 bit:<id> 标识。');
+    if (matches.length === 1) {
+      return { ...matches[0], id: BIT_PREFIX + matches[0].id, rawBitId: matches[0].id, provider: 'bitbrowser' };
+    }
+  }
+  return null;
 }
 
 function logWindow(entry) {
   if (!entry) return {};
-  return { windowId: entry.id, profileId: entry.profileId,
-    profile: profiles?.get(entry.profileId)?.name, origin: entry.temporaryProfile ? undefined : pageOrigin(entry.url) };
+  return {
+    windowId: entry.id,
+    profileId: entry.profileId,
+    profile: findProfileMeta(entry.profileId)?.name,
+    origin: entry.temporaryProfile ? undefined : pageOrigin(entry.url),
+  };
 }
 
 function operationWindow(args, result) {
   const entry = windows.get(args.id) || windows.get(result?.id);
   if (entry) return logWindow(entry);
-  const profile = profiles?.get(args.profileId || args.id);
+  const profile = findProfileMeta(args.profileId || args.id);
   return profile ? { profileId: profile.id, profile: profile.name } : {};
 }
 
@@ -157,7 +241,7 @@ async function diagnoseAction(action, args, client, run) {
     let capture;
     if (input.diagnostics === true && outcome.blocker?.kind !== 'dialog' && windows.get(entry.id) === entry) {
       try { capture = captureFailureImage(entry, input.type, { privateInput: () => diagnosticInputTabs.has(entry) }); }
-      catch { /* Optional image capture must not affect the browser receipt. */ }
+      catch {}
     }
     const diagnostic = failureDiagnostics.failure(scope, { capture });
     const enhanced = { ...outcome, diagnostic };
@@ -170,14 +254,18 @@ async function diagnoseAction(action, args, client, run) {
 }
 
 function logWindowEvent(entry, action, status = 'info', fields) {
-  activityLog?.record({ source: 'browser', action, phase: 'event', status, ...logWindow(entry), ...fields,
-    ...(entry.temporaryProfile && { origin: undefined }) });
+  activityLog?.record({
+    source: 'browser', action, phase: 'event', status, ...logWindow(entry), ...fields,
+    ...(entry.temporaryProfile && { origin: undefined }),
+  });
 }
 
 function logRejectedCommand({ action, args, client, code, message }) {
-  activityLog?.record({ source: client?.id?.startsWith('cli-') ? 'cli' : 'agent',
+  activityLog?.record({
+    source: client?.id?.startsWith('cli-') ? 'cli' : 'agent',
     action: actionName(action, args), phase: 'finished', status: 'failed',
-    ...operationWindow(args), agent: client?.name, agentId: client?.id, code, message, detail: operationDetail(args) });
+    ...operationWindow(args), agent: client?.name, agentId: client?.id, code, message, detail: operationDetail(args),
+  });
 }
 
 function listAgentActivity() {
@@ -191,8 +279,12 @@ function recordAgentActivity(event) {
   const previous = agentActivity.get(event.id);
   const pending = previous?.pending || new Map();
   const entry = windows.get(event.windowId);
-  const details = { action: event.action, phase: event.phase, profileName: entry && profiles.get(entry.profileId)?.name,
-    windowTitle: entry?.title };
+  const details = {
+    action: event.action,
+    phase: event.phase,
+    profileName: entry && findProfileMeta(entry.profileId)?.name,
+    windowTitle: entry?.title,
+  };
   let key = `${event.action}:${event.windowId || ''}`;
   if (event.phase !== 'running' && !pending.has(key) && event.action === 'open') key = 'open:';
   const count = pending.get(key)?.count || 0;
@@ -212,20 +304,28 @@ function agentConnection() {
   const spec = { command: process.execPath, args, env: { ELECTRON_RUN_AS_NODE: '1' } };
   return { available: true, serverName, spec };
 }
+
 function storedWindow({ id, title, url, profileId, offscreen }) {
-  return { id, title, profileId, offscreen, url: url.startsWith(demoBase) ? '@demo' : url };
+  return { id, title, profileId, offscreen, url: demoBase && url.startsWith(demoBase) ? '@demo' : url };
 }
+
 function saveWindows() {
-  const state = [...windows.values()].filter(entry => !entry.temporaryProfile).map(storedWindow).concat([...closedTabs.values()]);
+  const state = [...windows.values()]
+    .filter(entry => !entry.temporaryProfile && !isBitProfileId(entry.profileId))
+    .map(storedWindow)
+    .concat([...closedTabs.values()]);
   stateWrite = stateWrite.catch(() => {}).then(() => saveJson(dataPath('windows.json'), state));
   stateWrite.catch(error => emit('error', error.message));
 }
+
 function entryFor(id) {
   const entry = windows.get(id);
   if (!entry) throw Error('找不到浏览器窗口。');
   return entry;
 }
+
 function proxyExitFor(profileId) {
+  if (isBitProfileId(profileId)) return;
   const status = profileProxies?.status(profileId);
   if (!status || status.egressStatus === 'inactive') return;
   if (status.egressStatus === 'ready' && status.egress) {
@@ -233,31 +333,50 @@ function proxyExitFor(profileId) {
   }
   if (['checking', 'unavailable'].includes(status.egressStatus)) return { state: status.egressStatus };
 }
+
 function publicWindow(entry) {
-  const { id, title, url, profileId, offscreen, batchEnabled, collectionEnabled, collectionRequest, realtimeActive, status, task, download, navigation } = entry;
+  const {
+    id, title, url, profileId, provider, offscreen, batchEnabled, collectionEnabled,
+    collectionRequest, realtimeActive, status, task, download, navigation, humanLock, staleTabsWarning,
+  } = entry;
+  const meta = entry.temporaryProfile ? null : findProfileMeta(profileId);
   const browserDialog = entry.engine.nativeDialogs?.last;
   const proxyExit = !entry.temporaryProfile && proxyExitFor(profileId);
-  return { id, title, url, profileId, profileName: entry.temporaryProfile ? '临时资料' : profiles.get(profileId)?.name,
-    ...(entry.temporaryProfile && { ephemeral: true }), batchEnabled, collectionEnabled,
+  return {
+    id, title, url, profileId,
+    provider: provider || (isBitProfileId(profileId) ? 'bitbrowser' : 'chrome'),
+    profileName: entry.temporaryProfile ? '临时隐身资料' : meta?.name,
+    ...(meta?.group && { profileGroup: meta.group }),
+    ...(meta?.notes && { profileNotes: meta.notes }),
+    ...(entry.temporaryProfile && { ephemeral: true }),
+    ...(humanLock && { humanLock: true }),
+    ...(staleTabsWarning ? { staleTabsWarning } : {}),
+    batchEnabled, collectionEnabled,
     ...(proxyExit && { proxyExit }),
     mode: collectionEnabled ? 'collection' : 'realtime',
-    offscreen, collectionRequest, realtimeActive, verification: entry.handoff.verification, handoffRevision: entry.handoff.revision,
+    offscreen, collectionRequest, realtimeActive,
+    verification: entry.handoff.verification,
+    handoffRevision: entry.handoff.revision,
     ...(entry.privateLogin && { privateLogin: true }),
-    status: browserDialog ? 'dialog' : status, task, download, navigation, ...(browserDialog && { dialog: browserDialog }) };
+    status: browserDialog ? 'dialog' : humanLock ? 'locked' : status,
+    task, download, navigation,
+    ...(browserDialog && { dialog: browserDialog }),
+  };
 }
+
 function agentWindow(entry) {
-  const window = publicWindow(entry);
-  if (!entry.privateLogin) return window;
-  const { title, url, navigation, dialog, download, task, ...state } = window;
+  const win = publicWindow(entry);
+  if (!entry.privateLogin) return win;
+  const { title, url, navigation, dialog: dlg, download, task, ...state } = win;
   return { ...state, title: '等待你登录', url: pageOrigin(url) || 'about:blank', status: 'waiting' };
 }
+
 function report(entry, change = {}) {
   Object.assign(entry, change);
   if (windows.get(entry.id) !== entry || entry.temporaryProfile || quitting) return;
   emit('window', publicWindow(entry));
 }
 
-const LIVE_FEEDBACK = new Set(['observe', 'find', 'extract', 'wait', 'capture', 'act', 'batch']);
 function markRealtimeActivity(entry) {
   if (entry.manual || entry.collectionEnabled || entry.handoff.verification) return;
   clearTimeout(entry.activityTimer);
@@ -265,200 +384,9 @@ function markRealtimeActivity(entry) {
   entry.activityTimer = setTimeout(() => report(entry, { realtimeActive: false }), 2400);
   entry.activityTimer.unref();
 }
-function wakeTab(entry) {
-  entry.lastUsed = performance.now();
-  if (!entry.idleThrottled) return;
-  entry.idleThrottled = false;
-  if (!entry.view.webContents.isDestroyed()) entry.view.webContents.setBackgroundThrottling(false);
-}
-function updateView() {
-  if (!host || host.isDestroyed()) return;
-  const entry = activeId && windows.get(activeId);
-  const page = entry?.view.webContents;
-  if (!page || page.isDestroyed()) return;
-  if (!layout || layout.width < 1 || layout.height < 1 || shellObscured || !host.isVisible() || host.isMinimized()) {
-    stopScreen(entry);
-    parkView(entry);
-    return;
-  }
-  const { width, height } = host.getContentBounds();
-  const x = Math.max(0, Math.min(width, Math.round(layout.x)));
-  const y = Math.max(0, Math.min(height, Math.round(layout.y)));
-  const bounds = {
-    x, y, width: Math.max(0, Math.min(width - x, Math.round(layout.width))),
-    height: Math.max(0, Math.min(height - y, Math.round(layout.height)))
-  };
-  if (entry.offscreen) {
-    entry.screenLease ||= useParkedSurface(entry);
-    const { width, height } = bounds;
-    if (width < 1 || height < 1 || !entry.quietHost) return;
-    const current = entry.view.getBounds();
-    if (current.width !== width || current.height !== height) {
-      entry.quietHost.setContentSize(width, height);
-      entry.view.setBounds({ x: 0, y: 0, width, height });
-    }
-    page.invalidate();
-    return;
-  }
-  if (entry.surfaceLeases) return;
-  const current = entry.view.getBounds();
-  if (current.x !== bounds.x || current.y !== bounds.y ||
-      current.width !== bounds.width || current.height !== bounds.height) {
-    entry.view.setBounds(bounds);
-  }
-  if (entry.parked) host.contentView.addChildView(entry.view);
-  entry.parked = false;
-  entry.engine.presented = true;
-  if (!entry.view.getVisible()) entry.view.setVisible(true);
-}
-function stopScreen(entry) {
-  const release = entry.screenLease;
-  entry.screenLease = undefined;
-  release?.(false);
-}
-function parkView(entry) {
-  const page = entry.view.webContents;
-  if (entry.parked || !page || page.isDestroyed()) return;
-  entry.parked = true;
-  entry.engine.presented = false;
-  entry.view.setVisible(false);
-  const { width, height } = entry.view.getBounds();
-  // Background input can briefly show the view. Keep it outside the host's visible area.
-  entry.view.setBounds({ x: -width - 1, y: 0, width, height });
-  host.contentView.addChildView(entry.view, 0);
-  if (entry.surfaceLeases) entry.view.setVisible(true);
-}
-function disposeQuietHost(entry) {
-  const auxiliary = entry.quietHost;
-  entry.quietHost = undefined;
-  entry.quietLease = false;
-  if (!auxiliary || auxiliary.isDestroyed()) return;
-  if (auxiliary.contentView.children.includes(entry.view)) auxiliary.contentView.removeChildView(entry.view);
-  if (quitting) { auxiliary.destroy(); return; }
-  const timer = setTimeout(() => {
-    idleQuietHosts.delete(auxiliary);
-    if (!auxiliary.isDestroyed()) auxiliary.destroy();
-  }, 4500);
-  timer.unref();
-  idleQuietHosts.set(auxiliary, timer);
-  quietHostEvents.emit('available');
-  if (activeId !== entry.id) queueMicrotask(updateView);
-}
 
-function getQuietHost(width, height) {
-  const idle = idleQuietHosts.keys().next().value;
-  if (idle) {
-    clearTimeout(idleQuietHosts.get(idle));
-    idleQuietHosts.delete(idle);
-    return idle;
-  }
-  if (quietHosts.size >= MAX_QUIET_HOSTS || quitting) return null;
-  const auxiliary = new BrowserWindow({ show: false, focusable: false, skipTaskbar: true, frame: false,
-    useContentSize: true, enableLargerThanScreen: true, paintWhenInitiallyHidden: true, width, height,
-    webPreferences: { sandbox: true, backgroundThrottling: false } });
-  quietHosts.add(auxiliary);
-  auxiliary.once('closed', () => {
-    quietHosts.delete(auxiliary);
-    clearTimeout(idleQuietHosts.get(auxiliary));
-    idleQuietHosts.delete(auxiliary);
-    quietHostEvents.emit('available');
-  });
-  return auxiliary;
-}
-
-function useParkedSurface(entry) {
-  const page = entry.view.webContents;
-  if (!page || page.isDestroyed() || !entry.parked || !host || host.isDestroyed()) return null;
-  if (!entry.offscreen && (!host.isVisible() || host.isMinimized())) return null;
-  if (!entry.surfaceLeases) {
-    if (entry.offscreen) {
-      const { width, height } = entry.view.getBounds();
-      entry.quietHost = getQuietHost(width, height);
-      if (!entry.quietHost) return null;
-      const bounds = entry.quietHost.getContentBounds();
-      if (bounds.width !== width || bounds.height !== height) entry.quietHost.setContentSize(width, height);
-      host.contentView.removeChildView(entry.view);
-      entry.view.setBounds({ x: 0, y: 0, width, height });
-      entry.quietHost.contentView.addChildView(entry.view);
-      entry.quietLease = true;
-    }
-    entry.view.setVisible(true);
-  }
-  entry.surfaceLeases = (entry.surfaceLeases || 0) + 1;
-  let released = false;
-  return (update = true) => {
-    if (released) return;
-    released = true;
-    entry.surfaceLeases -= 1;
-    // Electron clears view.webContents before emitting destroyed on the page.
-    if (entry.surfaceLeases || page.isDestroyed() || host.isDestroyed()) return;
-    entry.view.setVisible(false);
-    if (entry.quietLease) {
-      entry.quietLease = false;
-      entry.quietHost.contentView.removeChildView(entry.view);
-      const { width, height } = entry.view.getBounds();
-      entry.view.setBounds({ x: -width - 1, y: 0, width, height });
-      host.contentView.addChildView(entry.view, 0);
-      disposeQuietHost(entry);
-    }
-    if (update && activeId === entry.id) updateView();
-  };
-}
-function selectWindow(id) {
-  if (activeId) {
-    const previous = windows.get(activeId);
-    if (previous) {
-      stopScreen(previous);
-      parkView(previous);
-      setImmediate(() => refreshPreview(previous));
-    }
-  }
-  activeId = id ? entryFor(id).id : undefined;
-  if (activeId) wakeTab(windows.get(activeId));
-  selectionRevision++;
-  layout = undefined;
-  host?.webContents.focus();
-  return activeId;
-}
-async function refreshPreview(entry) {
-  if (quitting || !entry || windows.get(entry.id) !== entry || !host || host.isDestroyed() ||
-      !host.isVisible() || host.isMinimized() || entry.previewing || entry.url === 'about:blank') return;
-  const page = entry.view.webContents;
-  if (!page || page.isDestroyed()) return;
-  if (previewsPaused || entry.privateLogin || entry.idleThrottled || backgroundOwns(entry.id)) return;
-  const generation = previewGeneration;
-  entry.previewing = true;
-  try {
-    const image = await entry.engine.preview();
-    if (image && generation === previewGeneration && windows.get(entry.id) === entry && !entry.privateLogin) {
-      const source = nativeImage.createFromDataURL(image);
-      if (source.isEmpty()) return;
-      const resized = source.resize({ width: Math.min(420, source.getSize().width), quality: 'good' });
-      const thumbnail = 'data:image/jpeg;base64,' + resized.toJPEG(67).toString('base64');
-      if (entry.thumbnail !== thumbnail) {
-        entry.thumbnail = thumbnail;
-        emit('preview', { id: entry.id, image: thumbnail });
-      }
-    }
-  } catch {}
-  finally {
-    entry.previewing = false;
-  }
-}
-function profilePartition(id) { return 'persist:taskmaster-' + id; }
-function recordBrowserVisit(entry, url, inPage = false) {
-  if (quitting || entry.temporaryProfile || entry.restoringHistory || entry.privateLogin || entry.handoff.verification ||
-      pageOrigin(url) === pageOrigin(demoBase)) return;
-  if (inPage && entry.historyVisit?.url === historyUrl(url)) return;
-  entry.historyVisit = browserHistory.record(url);
-}
-function profileSession(id) {
-  const browserSession = session.fromPartition(profilePartition(id));
-  extensionDebugger?.register(browserSession);
-  return browserSession;
-}
 function checkExternalTabCapacity(profileId) {
-  if (windows.size >= externalTabLimit || [...windows.values()].filter(entry => entry.profileId === profileId).length >= profileTabLimit) {
+  if (windows.size >= externalTabLimit || [...windows.values()].filter(e => e.profileId === profileId).length >= profileTabLimit) {
     throw Object.assign(Error('已达到并发标签上限，请结束一个任务释放标签。'), { code: 'tab_capacity' });
   }
   if (windows.size >= 12 && freemem() < 640 * mib) {
@@ -466,29 +394,222 @@ function checkExternalTabCapacity(profileId) {
   }
 }
 
-async function useAgentSurface(entry) {
-  const deadline = AbortSignal.timeout(5000);
-  while (!quitting && windows.get(entry.id) === entry) {
-    const release = useParkedSurface(entry);
-    if (release || !entry.offscreen || !entry.parked) return release;
-    try { await once(quietHostEvents, 'available', { signal: deadline }); }
-    catch {
-      throw Object.assign(Error('后台视觉操作正在排队，请缩小同时操作的标签数量。'), { code: 'surface_busy' });
+async function applyAssetDiet(page, enabled) {
+  if (!page || page.isDestroyed()) return;
+  try {
+    if (enabled) {
+      await page.acquireNetworkDomain();
+      await page.sendCommand('Network.setBlockedURLs', { urls: ASSET_DIET_PATTERNS });
+      page._assetDietActive = true;
+    } else if (page._assetDietActive) {
+      await page.sendCommand('Network.setBlockedURLs', { urls: [] }).catch(() => {});
+      await page.releaseNetworkDomain().catch(() => {});
+      page._assetDietActive = false;
     }
-  }
-  return null;
+  } catch {}
 }
 
-function extensionWindow(profile, show = false) {
-  const window = new BrowserWindow({ width: 520, height: 660, show, parent: show ? host : undefined,
-    webPreferences: { session: profile, sandbox: true, contextIsolation: true, nodeIntegration: false } });
-  window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
-  window.webContents.on('will-navigate', (event, url) => {
-    const current = URL.parse(window.webContents.getURL());
-    const next = URL.parse(event.url ?? url ?? '');
-    if (!current || next?.protocol !== 'chrome-extension:' || next.hostname !== current.hostname) event.preventDefault();
+function wireInstancePopups(conn, profileId, provider) {
+  if (!conn || wiredConnections.has(conn)) return;
+  wiredConnections.add(conn);
+
+  conn.on('target-created', async info => {
+    if (quitting || !info?.targetId || !info.openerId) return;
+    if (targetToWindow.has(info.targetId)) return;
+    const openerEntry = targetToWindow.get(info.openerId);
+    if (!openerEntry || windows.get(openerEntry.id) !== openerEntry) return;
+    if (openerEntry.closingTab || profileChanges.has(openerEntry.profileId)) return;
+    if (openerEntry.temporaryProfile?.closing) return;
+
+    try {
+      const childPage = await conn.attachTarget(info);
+      if (targetToWindow.has(childPage.targetId)) return;
+      const triggeredBy = openerEntry.actionTaskScope;
+      const child = attachPageEntry({
+        page: childPage,
+        profileId: openerEntry.profileId,
+        provider,
+        offscreen: openerEntry.offscreen,
+        taskScope: openerEntry.taskScope,
+        familyId: openerEntry.familyId,
+        openedForJob: openerEntry.activeJobId || openerEntry.openedForJob,
+        temporaryProfile: openerEntry.temporaryProfile,
+        external: openerEntry.external || openerEntry.externalInput,
+        openerWindowId: openerEntry.id,
+      });
+      openerEntry.engine.openedWindow({ id: child.id, url: info.url || 'about:blank' }, {
+        read: async () => {
+          const signal = AbortSignal.timeout(400);
+          while (!signal.aborted && !childPage.isDestroyed() &&
+            (childPage.isLoadingMainFrame() || childPage.getURL() === 'about:blank')) {
+            await once(childPage, 'did-stop-loading', { signal }).catch(() => undefined);
+          }
+          if (windows.get(child.id) !== child || childPage.isDestroyed()) return undefined;
+          const loaded = childPage.getURL();
+          const title = childPage.getTitle() || child.title;
+          return { id: child.id, url: loaded && loaded !== 'about:blank' ? loaded : (info.url || 'about:blank'), title };
+        },
+        claim: () => {
+          if (triggeredBy && !child.temporaryProfile && windows.get(child.id) === child) {
+            child.taskScope = triggeredBy;
+          }
+        },
+      });
+      if (!child.temporaryProfile) saveWindows();
+    } catch {}
   });
-  return window;
+}
+
+function attachPageEntry({
+  id = randomUUID(),
+  page,
+  title = '新标签页',
+  profileId,
+  provider = 'chrome',
+  offscreen = false,
+  taskScope,
+  familyId = id,
+  openedForJob,
+  temporaryProfile,
+  external = false,
+  openerWindowId = null,
+  staleTabsWarning = 0,
+}) {
+  if (windows.has(id)) throw Error('此窗口已存在。');
+  const view = { webContents: page };
+  const entry = {
+    id, view, page, title: page.getTitle() || title, profileId, provider,
+    url: page.getURL() || 'about:blank',
+    engine: new BrowserEngine({ view, id }),
+    offscreen: offscreen === true,
+    batchEnabled: collectionProfiles.has(profileId),
+    collectionEnabled: collectionProfiles.has(profileId),
+    status: 'ready', task: '', queue: Promise.resolve(),
+    handoff: new Handoff(), collectionGate: new Handoff(),
+    downloads: 0, taskScope, familyId, openedForJob, temporaryProfile,
+    external, navigationVersion: 0, lastUsed: performance.now(),
+    pageWaits: 0, humanLock: false, openerWindowId, staleTabsWarning,
+  };
+  windows.set(id, entry);
+  if (page.targetId) targetToWindow.set(page.targetId, entry);
+
+  entry.engine.nativeDialogs = new NativeDialogs(page, {
+    offscreen: entry.offscreen,
+    canKeepOpen: () => !quitting && !entry.closingTab && !entry.offscreen && !entry.externalInput && !backgroundOwns(id),
+    onChange: () => {
+      const dlg = entry.engine.nativeDialogs?.last;
+      if (dlg) logWindowEvent(entry, 'dialog.' + dlg.type, dlg.state);
+      report(entry);
+    },
+  });
+
+  logWindowEvent(entry, 'tab.opened', 'info', { detail: `provider=${provider}` });
+
+  const meta = !temporaryProfile && findProfileMeta(profileId);
+  if (meta?.assetDiet) void applyAssetDiet(page, true);
+
+  page.on('did-start-navigation', (details, target, sameDocument, mainFrame) => {
+    if (!(details?.isMainFrame ?? mainFrame) || (details?.isSameDocument ?? sameDocument)) return;
+    entry.navigationVersion++;
+    const url = details?.url ?? target;
+    report(entry, { navigation: url === 'about:blank' ? undefined : { url, loading: true } });
+  });
+
+  page.on('did-fail-load', (_event, _code, reason, url, mainFrame) => {
+    if (!mainFrame) return;
+    const error = navigationFailure(reason);
+    if (error) {
+      logWindowEvent(entry, 'tab.load', 'failed', { code: identifier(reason), origin: pageOrigin(url) });
+      report(entry, { navigation: { url, error } });
+    } else if (entry.navigation?.loading && entry.navigation.url === url) {
+      report(entry, { navigation: undefined });
+    }
+  });
+
+  page.on('page-title-updated', (_event, value) => {
+    report(entry, { title: page.getURL() === 'about:blank' ? '新标签页' : (value || '浏览器窗口') });
+    if (!entry.temporaryProfile) saveWindows();
+  });
+
+  const updated = () => {
+    report(entry, { url: page.getURL() || 'about:blank' });
+    if (!entry.temporaryProfile) saveWindows();
+  };
+
+  page.on('did-navigate', (_event, url, status) => {
+    if (status === 429) navigationAdmission.backOff(profileId, url);
+    updated();
+    logWindowEvent(entry, 'tab.navigate', 'completed');
+  });
+
+  page.on('did-navigate-in-page', (_event, _url, mainFrame) => {
+    updated();
+    if (mainFrame) {
+      entry.navigationVersion++;
+      logWindowEvent(entry, 'tab.navigateInPage', 'completed');
+    }
+  });
+
+  page.on('did-finish-load', () => {
+    if (entry.navigation?.loading) report(entry, { navigation: undefined });
+    updated();
+  });
+
+  page.on('download-will-begin', () => {
+    entry.downloads += 1;
+    logWindowEvent(entry, 'download', 'started');
+  });
+
+  page.on('download-progress', rec => {
+    if (rec?.state !== 'completed' && rec?.state !== 'canceled') return;
+    entry.downloads = Math.max(0, entry.downloads - 1);
+    if (rec.state === 'completed') {
+      const finalPath = page.downloadDir && rec.suggestedFilename
+        ? path.join(page.downloadDir, rec.suggestedFilename)
+        : rec.suggestedFilename;
+      report(entry, { download: { name: rec.suggestedFilename || 'download', path: finalPath, bytes: rec.receivedBytes || 0 } });
+    } else {
+      report(entry, { task: '下载未完成' });
+    }
+    logWindowEvent(entry, 'download', rec.state, { detail: 'bytes=' + (rec.receivedBytes || 0) });
+    if (!entry.downloads && entry.reclaimAfterDownload && !quitting && windows.get(id) === entry) {
+      entry.reclaimAfterDownload = false;
+      void closeWindow(id).catch(() => {});
+    }
+  });
+
+  page.once('destroyed', () => {
+    stopVerificationObservation(entry);
+    if (page.targetId && targetToWindow.get(page.targetId) === entry) targetToWindow.delete(page.targetId);
+    if (quitting || windows.get(id) !== entry) return;
+    windows.delete(id);
+    logWindowEvent(entry, 'tab.closed', 'completed');
+    clearTimeout(entry.activityTimer);
+    entry.agentPageWait?.abort();
+    entry.handoff.close();
+    entry.collectionGate.close();
+    entry.feed?.stop().catch(() => {});
+    entry.pageErrors?.stop();
+
+    // Popup closed -> notify opener so Agent returns cleanly to the parent tab (#11).
+    if (entry.openerWindowId && windows.has(entry.openerWindowId)) {
+      const opener = windows.get(entry.openerWindowId);
+      logWindowEvent(opener, 'popup_closed_return_to_opener', 'info', { detail: `popup=${id}` });
+    }
+
+    if (entry.temporaryProfile) {
+      if (entry.temporaryProfile.closing && !entry.temporaryProfile.pending.size &&
+          ![...windows.values()].some(other => other.profileId === profileId)) {
+        void temporaryProfiles.release(entry.temporaryProfile);
+      }
+      return;
+    }
+    saveWindows();
+    if (!quitting) emit('state', publicState());
+  });
+
+  report(entry);
+  return entry;
 }
 
 async function loadBrowserPage(entry, url) {
@@ -509,279 +630,94 @@ async function loadBrowserPage(entry, url) {
   }
 }
 
-async function createWindow({ url = 'about:blank', profileId, restore = false, waitForLoad = !restore, ...options } = {}) {
-  const profile = options.temporaryProfile ?? profiles.get(profileId);
+async function resolveProxyOptionsForLocalProfile(profileId) {
+  const status = profileProxies?.status(profileId);
+  if (!status || status.mode === 'system') return { proxyUpstream: null, requireProxy: false };
+  const upstream = await profileProxies.resolveUpstream(profileId);
+  return { proxyUpstream: upstream, requireProxy: true };
+}
+
+async function createWindow({ url = 'about:blank', profileId, restore = false, waitForLoad = !restore, launchMode, ...options } = {}) {
+  const isTemp = Boolean(options.temporaryProfile);
+  const profile = isTemp ? options.temporaryProfile : findProfileMeta(profileId || profiles.get()?.id);
   if (!profile) throw Error('找不到此 Profile。');
   const destination = url === '@demo' ? demoBase : webUrl(url);
-  if (!options.temporaryProfile) await profileProxies.prepare(profile.id);
-  const extensions = !options.temporaryProfile && library?.activate(profile.id);
-  if (extensions) {
-    openingProfiles.set(profile.id, (openingProfiles.get(profile.id) || 0) + 1);
-    try {
-      for (const result of await extensions) if (result.status === 'rejected') emit('error', result.reason.message);
-    } finally {
-      const openings = openingProfiles.get(profile.id) - 1;
-      if (openings) openingProfiles.set(profile.id, openings);
-      else openingProfiles.delete(profile.id);
-    }
-  }
+
   async function open() {
     if (options.external) {
       checkAgentConnection(options.taskScope?.sessionId);
       if (options.temporaryProfile?.closing) throw Object.assign(Error('此任务正在回收临时 Profile。'), { code: 'task_closing' });
-      if (!options.temporaryProfile && (!profiles.get(profile.id) || profileChanges.has(profile.id))) {
-        throw Error('此 Profile 正在打开或关闭，或已删除。');
-      }
+      if (!isTemp && profileChanges.has(profile.id)) throw Error('此 Profile 正在打开或关闭。');
       checkExternalTabCapacity(profile.id);
     }
-    if (!options.temporaryProfile) await profileProxies.prepare(profile.id);
-    const entry = mountWindow({ ...options, profileId: profile.id, restoringHistory: restore });
+
+    let page;
+    let provider = 'chrome';
+    let staleTabsWarning = 0;
+
+    if (isTemp) {
+      const opened = await chromeProvider.openEphemeralTab(options.temporaryProfile.slot.partition, {
+        url: 'about:blank',
+        headless: true,
+      });
+      page = opened.page;
+      wireInstancePopups(opened.instance.conn, profile.id, 'chrome');
+    } else if (isBitProfileId(profile.id)) {
+      provider = 'bitbrowser';
+      const opened = await bitBrowser.openTab(rawBitId(profile.id), { url: 'about:blank', background: true });
+      page = opened.page;
+      staleTabsWarning = opened.staleTabsWarning || 0;
+      wireInstancePopups(opened.instance.conn, profile.id, 'bitbrowser');
+    } else {
+      const { proxyUpstream, requireProxy } = await resolveProxyOptionsForLocalProfile(profile.id);
+      const effectiveMode = launchMode || (isSmoke ? 'headless' : (profile.launchMode || appSettings.defaultLaunchMode || 'behind'));
+      const extensionDirs = library?.extensionDirsForProfile(profile.id) || [];
+      const opened = await chromeProvider.openTab(profile.id, {
+        url: 'about:blank',
+        background: effectiveMode !== 'foreground',
+        launchMode: effectiveMode,
+        proxyUpstream,
+        requireProxy,
+        extensionDirs,
+        enableExtensionDebugging: true,
+        windowBounds: profile.windowBounds || null,
+        lang: profile.lang || '',
+        timezone: profile.timezone || '',
+        muted: profile.muted === true,
+      });
+      page = opened.page;
+      wireInstancePopups(opened.instance.conn, profile.id, 'chrome');
+      void profiles.touch(profile.id).catch(() => {});
+      if (requireProxy && opened.instance.bridge) {
+        void probeBridgeExit(opened.instance.bridge.port, { allowLoopback: isSmoke })
+          .then(egress => {
+            if (egress?.ok) profileProxies.recordBridgeEgress?.(profile.id, egress);
+            emit('profiles', publicProfiles());
+          })
+          .catch(() => {});
+      }
+    }
+
+    const entry = attachPageEntry({
+      ...options,
+      page,
+      profileId: profile.id,
+      provider,
+      offscreen: (launchMode || profile.launchMode) === 'headless' || isTemp || options.offscreen === true,
+      staleTabsWarning,
+    });
     if (restore) entry.url = destination;
-    const loaded = loadBrowserPage(entry, destination);
-    if (waitForLoad) await loaded;
+    if (destination && destination !== 'about:blank') {
+      const loaded = loadBrowserPage(entry, destination);
+      if (waitForLoad) await loaded;
+    }
     if (!entry.temporaryProfile) saveWindows();
     return publicWindow(entry);
   }
+
   return options.external ? navigationAdmission.run(profile.id, destination, open) : open();
 }
 
-function mountWindow({ id = randomUUID(), title = '新标签页', profileId, offscreen = false, guest,
-  taskScope, familyId = id, openedForJob, temporaryProfile, external = false, restoringHistory = false } = {}) {
-  if (windows.has(id)) throw Error('此窗口已存在。');
-  previewsPaused = false;
-  const view = new WebContentsView({
-    ...(guest ? { webContents: guest } : {}),
-    webPreferences: {
-      partition: temporaryProfile?.slot.partition ?? profilePartition(profileId),
-      sandbox: true, contextIsolation: true, nodeIntegration: false, backgroundThrottling: false, offscreen: offscreen === true
-    }
-  });
-  view.setBounds({ x: 0, y: 0, width: 1120, height: 690 });
-  const entry = {
-    id, view, title, profileId, url: 'about:blank', engine: new BrowserEngine({ view, id }), offscreen: offscreen === true,
-    batchEnabled: collectionProfiles.has(profileId), collectionEnabled: collectionProfiles.has(profileId),
-    status: 'ready', task: '', queue: Promise.resolve(), handoff: new Handoff(), collectionGate: new Handoff(),
-    downloads: 0, taskScope, familyId, openedForJob, temporaryProfile, external, navigationVersion: 0,
-    lastUsed: performance.now(), pageWaits: 0, restoringHistory
-  };
-  entry.engine.nativeSurface = () => useAgentSurface(entry);
-  parkView(entry);
-  windows.set(id, entry);
-  const page = view.webContents;
-  page.on('before-input-event', workspaceShortcut);
-  entry.engine.nativeDialogs = new NativeDialogs(page, {
-    offscreen: entry.offscreen,
-    canKeepOpen: () => !quitting && !entry.closingTab && !entry.offscreen && !entry.externalInput &&
-      !backgroundOwns(id) && activeId === id && host.isVisible() && !host.isMinimized(),
-    onChange: () => {
-      const dialog = entry.engine.nativeDialogs?.last;
-      if (dialog) logWindowEvent(entry, 'dialog.' + dialog.type, dialog.state);
-      report(entry);
-    },
-  });
-  logWindowEvent(entry, 'tab.opened');
-  page.on('render-process-gone', (_event, details) => {
-    logWindowEvent(entry, 'tab.rendererStopped', 'failed', { code: identifier(details.reason),
-      detail: 'exitCode=' + details.exitCode });
-  });
-  const partitionSession = page.session;
-  if (entry.offscreen) {
-    page.setFrameRate(24);
-    page.on('paint', (_event, _dirty, bitmap) => {
-      if (activeId !== entry.id || !entry.screenLease || shellObscured || !host.isVisible() || bitmap.isEmpty()) return;
-      emit('surfaceFrame', { id: entry.id, image: `data:image/jpeg;base64,${bitmap.toJPEG(75).toString('base64')}` });
-    });
-  }
-  const onNavigation = (event, target) => {
-    try { webUrl(event.url ?? target); }
-    catch { event.preventDefault(); }
-  };
-  page.on('will-navigate', onNavigation);
-  page.on('will-redirect', onNavigation);
-  page.on('did-start-navigation', (details, target, sameDocument, mainFrame) => {
-    if (!(details.isMainFrame ?? mainFrame) || (details.isSameDocument ?? sameDocument)) return;
-    entry.navigationVersion++;
-    entry.historyVisit = undefined;
-    const url = details.url ?? target;
-    report(entry, { navigation: url === 'about:blank' ? undefined : { url, loading: true } });
-  });
-  page.on('did-fail-load', (_event, _code, reason, url, mainFrame) => {
-    if (!mainFrame) return;
-    entry.restoringHistory = false;
-    const error = navigationFailure(reason);
-    if (error) {
-      logWindowEvent(entry, 'tab.load', 'failed', { code: identifier(reason), origin: pageOrigin(url) });
-      report(entry, { navigation: { url, error } });
-    }
-    else if (entry.navigation?.loading && entry.navigation.url === url) report(entry, { navigation: undefined });
-  });
-  page.setWindowOpenHandler(({ url: target, disposition }) => {
-    let url;
-    try {
-      url = webUrl(target || 'about:blank');
-    } catch { return { action: 'deny' }; }
-    if (quitting || entry.closingTab || profileChanges.has(entry.profileId)) return { action: 'deny' };
-    if (entry.temporaryProfile?.closing || temporaryProfiles.disconnected((entry.actionTaskScope ?? entry.taskScope)?.sessionId)) {
-      return { action: 'deny' };
-    }
-    if (entry.external || entry.externalInput) {
-      try { checkExternalTabCapacity(profileId); }
-      catch { return { action: 'deny' }; }
-    }
-    const front = activeId === entry.id && !entry.externalInput && !backgroundOwns(entry.id) &&
-      disposition !== 'background-tab' && host.isVisible() && !host.isMinimized();
-    return {
-      action: 'allow', outlivesOpener: true,
-      overrideBrowserWindowOptions: { webPreferences: {
-        sandbox: true, contextIsolation: true, nodeIntegration: false, backgroundThrottling: false, offscreen: entry.offscreen,
-      } },
-      createWindow(options) {
-        const triggeredBy = entry.actionTaskScope;
-        const child = mountWindow({ profileId, offscreen: entry.offscreen, guest: options.webContents,
-          taskScope: entry.taskScope, familyId: entry.familyId,
-          openedForJob: entry.activeJobId || entry.openedForJob, temporaryProfile: entry.temporaryProfile,
-          external: entry.external || entry.externalInput });
-        const childPage = child.view.webContents;
-        entry.engine.openedWindow({ id: child.id, url }, { read: async () => {
-          const signal = AbortSignal.timeout(350);
-          while (!signal.aborted && !childPage.isDestroyed() &&
-            (childPage.isLoadingMainFrame() || childPage.getURL() === 'about:blank' || !childPage.getTitle())) {
-            await once(childPage, 'did-stop-loading', { signal }).catch(() => undefined);
-          }
-          if (windows.get(child.id) !== child || childPage.isDestroyed()) return undefined;
-          const loaded = childPage.getURL();
-          let title = childPage.getTitle();
-          // On a fast commit the browser title can still be the generated URL label.
-          if (loaded && loaded !== 'about:blank' && (!title || title === loaded || title === loaded.replace(/^https?:\/\//, ''))) {
-            const titleDeadline = AbortSignal.timeout(250);
-            const documentTitle = await Promise.race([
-              childPage.executeJavaScript('document.title').catch(() => undefined),
-              once(titleDeadline, 'abort').then(() => undefined),
-            ]);
-            if (windows.get(child.id) !== child || childPage.isDestroyed() || childPage.getURL() !== loaded) return undefined;
-            if (typeof documentTitle === 'string' && documentTitle.trim()) title = documentTitle.trim();
-          }
-          return { id: child.id, url: loaded && loaded !== 'about:blank' ? loaded : url,
-            title: title || child.title };
-        }, claim: () => { if (triggeredBy && !child.temporaryProfile && windows.get(child.id) === child) child.taskScope = triggeredBy; } });
-        if (!child.temporaryProfile) saveWindows();
-        if (front) {
-          selectWindow(child.id);
-          emit('focusWindow', { id: child.id });
-        }
-        return child.view.webContents;
-      },
-    };
-  });
-  page.on('page-title-updated', (_event, value, explicitSet) => {
-    report(entry, { title: page.getURL() === 'about:blank' ? '新标签页' : value || '浏览器窗口' });
-    if (explicitSet && !entry.privateLogin && !entry.handoff.verification) {
-      browserHistory.setTitle(entry.historyVisit, page.getURL(), value);
-    }
-    if (!entry.temporaryProfile) saveWindows();
-  });
-  const updated = () => {
-    report(entry, { url: page.getURL() || 'about:blank' });
-    if (!entry.temporaryProfile) saveWindows();
-  };
-  page.on('did-navigate', (_event, url, status) => {
-    if (status === 429) navigationAdmission.backOff(profileId, url);
-    updated();
-    recordBrowserVisit(entry, url);
-    logWindowEvent(entry, 'tab.navigate', 'completed');
-  });
-  page.on('did-navigate-in-page', (_event, url, mainFrame) => {
-    updated();
-    if (mainFrame) {
-      entry.navigationVersion++;
-      recordBrowserVisit(entry, url, true);
-      if (!entry.privateLogin && !entry.handoff.verification) {
-        browserHistory.setTitle(entry.historyVisit, url, page.getTitle());
-      }
-      logWindowEvent(entry, 'tab.navigateInPage', 'completed');
-    }
-  });
-  page.on('input-event', (_event, input) => {
-    if (entry.offscreen || entry.externalInput || backgroundOwns(id)) return;
-    const type = String(input?.type).toLowerCase();
-    if (type === 'mousedown') logWindowEvent(entry, 'input.click', 'info', { detail: identifier(input.button) });
-    if (type === 'keydown' && !input.isAutoRepeat) logWindowEvent(entry, 'input.key', 'info');
-    if (type === 'mousewheel' && performance.now() - (entry.scrollLoggedAt || 0) > 400) {
-      entry.scrollLoggedAt = performance.now();
-      logWindowEvent(entry, 'input.scroll', 'info');
-    }
-  });
-  page.on('did-finish-load', () => {
-    entry.restoringHistory = false;
-    if (!entry.privateLogin && !entry.handoff.verification) {
-      browserHistory.setTitle(entry.historyVisit, page.getURL(), page.getTitle());
-    }
-    previewsPaused = false;
-    if (entry.navigation?.loading) report(entry, { navigation: undefined });
-    updated();
-    setTimeout(() => refreshPreview(entry), 180);
-  });
-  partitionSession.setPermissionRequestHandler((_contents, _permission, callback) => callback(false));
-  const onDownload = (_event, item, contents) => {
-    if (contents !== page) return;
-    entry.downloads += 1;
-    const name = item.getFilename().replace(/[^\p{L}\p{N}._ -]/gu, '_').slice(0, 115).replace(/[ .]+$/, '') || 'download';
-    const target = path.join(app.getPath('downloads'), 'TaskMaster', randomUUID().slice(0, 8), name);
-    const started = performance.now();
-    logWindowEvent(entry, 'download', 'started');
-    item.setSavePath(target);
-    item.once('done', (_finished, state) => {
-      entry.downloads -= 1;
-      if (state === 'completed') report(entry, { download: {
-        name, path: item.getSavePath() || target, bytes: item.getReceivedBytes()
-      } });
-      else report(entry, { task: '下载未完成' });
-      logWindowEvent(entry, 'download', state, { elapsedMs: Math.round(performance.now() - started),
-        detail: 'bytes=' + item.getReceivedBytes() });
-      if (!entry.downloads && entry.reclaimAfterDownload && !quitting && windows.get(id) === entry) {
-        entry.reclaimAfterDownload = false;
-        void closeWindow(id).catch(() => {});
-      }
-    });
-  };
-  partitionSession.on('will-download', onDownload);
-  page.once('destroyed', () => {
-    partitionSession.off('will-download', onDownload);
-    stopVerificationObservation(entry);
-    if (quitting || windows.get(id) !== entry) return;
-    if (activeId === id) {
-      stopScreen(entry);
-      activeId = undefined;
-      layout = undefined;
-    }
-    windows.delete(id);
-    logWindowEvent(entry, 'tab.closed', 'completed');
-    clearTimeout(entry.activityTimer);
-    entry.agentPageWait?.abort();
-    entry.handoff.close();
-    entry.collectionGate.close();
-    entry.feed?.stop().catch(() => {});
-    entry.pageErrors?.stop();
-    if (host && !host.isDestroyed()) host.contentView.removeChildView(entry.view);
-    disposeQuietHost(entry);
-    if (entry.temporaryProfile) {
-      if (entry.temporaryProfile.closing && !entry.temporaryProfile.pending.size &&
-          ![...windows.values()].some(other => other.profileId === profileId)) {
-        void temporaryProfiles.release(entry.temporaryProfile);
-      }
-      return;
-    }
-    if (!openingProfiles.has(profileId) && ![...windows.values()].some(other => other.profileId === profileId)) {
-      try { library?.deactivate(profileId); }
-      catch (error) { emit('error', error.message); }
-      void profileProxies.release(profileId);
-    }
-    saveWindows();
-    if (!quitting) emit('state', publicState());
-  });
-  report(entry);
-  return entry;
-}
 function canClose(entry, keepTabs) {
   if (backgroundOwns(entry.id) || entry.downloads) throw Error('请先等此窗口的任务或下载结束。');
   if (entry.handoff.verification) throw Error('此窗口正在等待人工验证。');
@@ -790,7 +726,6 @@ function canClose(entry, keepTabs) {
   }
 }
 
-const TAB_CLOSE_TIMEOUT_MS = 4000;
 function tabCloseError(code) {
   const message = {
     beforeunload: '网页阻止了关闭。请检查是否有未保存的内容，再关闭标签。',
@@ -832,7 +767,7 @@ async function closeWindow(id, keepTabs = false, discardTemporary = false) {
         if (page.isDestroyed()) return { id, closed: true };
         const remaining = deadline - performance.now();
         if (remaining <= 0) throw tabCloseError('close_timeout');
-        if (keepTabs && !entry.temporaryProfile) {
+        if (keepTabs && !entry.temporaryProfile && !isBitProfileId(entry.profileId)) {
           closedTabs.set(id, { ...storedWindow(entry), closed: true });
           savedTab = true;
         }
@@ -866,29 +801,13 @@ async function closeWindow(id, keepTabs = false, discardTemporary = false) {
     return await Promise.race([closing, queueTimeout]);
   } catch (error) {
     logWindowEvent(entry, 'tab.close', error.code === 'beforeunload' ? 'blocked' : 'failed', {
-      code: error.code || 'close_failed', elapsedMs: Math.round(performance.now() - started)
+      code: error.code || 'close_failed', elapsedMs: Math.round(performance.now() - started),
     });
     throw error;
   }
 }
 
-async function closeTabs(profileId) {
-  if (profileId !== undefined && (!profileId || !profiles.get(profileId))) {
-    throw Error('请选择有效的 Profile。');
-  }
-  const entries = [...windows.values()].filter(entry => profileId === undefined || entry.profileId === profileId);
-  const closableProfiles = new Set(entries.map(entry => entry.profileId).filter(id => !profileChanges.has(id)));
-  for (const id of closableProfiles) profileChanges.add(id);
-  try {
-    return await closeSelectedTabs(entries, entry => closableProfiles.has(entry.profileId));
-  } finally {
-    for (const id of closableProfiles) profileChanges.delete(id);
-  }
-}
-
 async function closeSelectedTabs(entries, mayClose, reclaim = false) {
-  const previous = windows.get(activeId);
-  const revision = selectionRevision;
   try {
     const results = await Promise.all(entries.map(async entry => {
       const { id } = entry;
@@ -901,14 +820,22 @@ async function closeSelectedTabs(entries, mayClose, reclaim = false) {
         return { id, reason: error.message, ...(error.code && { code: error.code }) };
       }
     }));
-    if (!quitting && previous && revision === selectionRevision && !activeId && !windows.has(previous.id)) {
-      const remaining = [...windows.values()].find(entry => entry.profileId === previous.profileId);
-      if (remaining) selectWindow(remaining.id);
-    }
     const skipped = results.filter(Boolean);
     return { closed: entries.length - skipped.length, skipped };
   } finally {
     emit('state', publicState());
+  }
+}
+
+async function closeTabs(profileId) {
+  if (profileId !== undefined && !findProfileMeta(profileId)) throw Error('请选择有效的 Profile。');
+  const entries = [...windows.values()].filter(entry => profileId === undefined || entry.profileId === profileId);
+  const closable = new Set(entries.map(e => e.profileId).filter(id => !profileChanges.has(id)));
+  for (const id of closable) profileChanges.add(id);
+  try {
+    return await closeSelectedTabs(entries, entry => closable.has(entry.profileId));
+  } finally {
+    for (const id of closable) profileChanges.delete(id);
   }
 }
 
@@ -924,6 +851,7 @@ async function finishTask(sessionId, taskId, disconnect) {
   const temporary = temporaryProfiles.prepareFinish(sessionId, taskId, disconnect);
   const persistent = agentProfileLeases.prepareFinish(sessionId, taskId, disconnect);
   const belongs = scope => scope?.sessionId === sessionId && (disconnect || scope.taskId === taskId);
+
   for (const entry of windows.values()) {
     if (!temporary.includes(entry.temporaryProfile) && !(disconnect && belongs(entry.taskScope))) continue;
     const page = entry.view.webContents;
@@ -933,20 +861,48 @@ async function finishTask(sessionId, taskId, disconnect) {
   const producing = [...windows.values()].flatMap(entry => [...(entry.pendingInputs ?? [])]
     .filter(([, scope]) => belongs(scope) || belongs(entry.taskScope)).map(([operation]) => operation));
   await Promise.allSettled(producing);
+
   const entries = [...windows.values()].filter(entry => belongs(entry.taskScope) || temporary.includes(entry.temporaryProfile));
+  const touchedBitProfiles = new Set(entries.filter(e => isBitProfileId(e.profileId)).map(e => rawBitId(e.profileId)));
+
   const result = await closeSelectedTabs(entries, entry => !profileChanges.has(entry.profileId), true);
   for (const entry of windows.values()) {
     const lease = entry.writeLease;
     if (lease?.owner === sessionId && !lease.active && (disconnect || lease.taskId === taskId)) entry.writeLease = undefined;
   }
+
   const completed = temporary.filter(lease => ![...windows.values()].some(entry => entry.temporaryProfile === lease));
   const released = await Promise.all(completed.map(lease => temporaryProfiles.release(lease)));
   for (const lease of persistent) {
     lease.release(() => entries.some(entry => entry.profileId === lease.profileId && windows.get(entry.id) === entry &&
       (!disconnect || backgroundOwns(entry.id))));
   }
-  return temporary.length ? { ...result, temporaryProfilesReleased: released.filter(Boolean).length,
-    ...(released.some(success => !success) && { temporaryProfileCleanupFailed: true }) } : result;
+
+  // BitBrowser default auto-close via official POST /browser/close after task finishes (#3)
+  // (protects user-opened windows & keepOpenAfterTask Ads whitelist automatically).
+  const bitBrowserAutoClosed = [];
+  for (const rawId of touchedBitProfiles) {
+    const fullId = BIT_PREFIX + rawId;
+    const remaining = [...windows.values()].filter(e => e.profileId === fullId);
+    const hasRemainingWork = remaining.length > 0 || remaining.some(e => backgroundOwns(e.id));
+    const hasPendingVerification = remaining.some(e => Boolean(e.handoff.verification));
+    const skippedBeforeUnload = result.skipped.some(s => s.code === 'beforeunload');
+    try {
+      const outcome = await bitBrowser.handleTaskFinished(rawId, {
+        hasRemainingWork, hasPendingVerification, skippedBeforeUnload,
+      });
+      if (outcome.action === 'closed_via_api') bitBrowserAutoClosed.push(fullId);
+    } catch {}
+  }
+
+  return {
+    ...result,
+    ...(bitBrowserAutoClosed.length && { bitBrowserAutoClosed }),
+    ...(temporary.length ? {
+      temporaryProfilesReleased: released.filter(Boolean).length,
+      ...(released.some(success => !success) && { temporaryProfileCleanupFailed: true }),
+    } : {}),
+  };
 }
 
 function withWindow(entry, callback) {
@@ -984,6 +940,7 @@ async function runFormBatch(entry, steps) {
   let completed = 0;
   let code;
   for (const step of steps) {
+    if (entry.humanLock) { code = 'human_locked'; break; }
     if (entry.handoff.verification || entry.engine.nativeDialogs?.current) { code = 'dialog'; break; }
     if (entry.navigationVersion !== navigationVersion || page.getURL() !== originalUrl) { code = 'navigation_changed'; break; }
     const result = await entry.engine.act(step, entry.actionTaskScope, { formBatch: true });
@@ -1023,7 +980,7 @@ function acquireJobFeed(entry, verifiedHandoff) {
 }
 
 async function changeProfile(id, work) {
-  if (!id || !profiles.get(id)) throw Error('请选择有效的 Profile。');
+  if (!id || !findProfileMeta(id)) throw Error('请选择有效的 Profile。');
   if (profileChanges.has(id)) throw Error('此 Profile 正在打开或关闭。');
   profileChanges.add(id);
   try { return await work(); }
@@ -1034,46 +991,67 @@ async function changeProfile(id, work) {
   }
 }
 
-async function openProfile(id) {
+async function openProfile(id, options = {}) {
+  if (isBitProfileId(id)) {
+    const existing = [...windows.values()].find(e => e.profileId === id);
+    if (existing) {
+      await existing.page.bringToFront().catch(() => {});
+      return publicWindow(existing);
+    }
+    return createWindow({ profileId: id, url: options.url || 'about:blank' });
+  }
   let selected = [...windows.values()].find(entry => entry.profileId === id);
-  for (const record of [...closedTabs.values()].filter(entry => entry.profileId === id)) {
+  if (selected) {
+    await chromeProvider.bringProfileToFront(id).catch(() => {});
+    return publicWindow(selected);
+  }
+  const savedForProfile = [...closedTabs.values()].filter(entry => entry.profileId === id);
+  for (const record of savedForProfile) {
     closedTabs.delete(record.id);
-    try { selected = await createWindow({ ...record, restore: true }); }
+    try { selected = await createWindow({ ...record, restore: true, launchMode: options.launchMode }); }
     catch (error) { closedTabs.set(record.id, record); throw error; }
   }
-  return selected ? publicWindow(windows.get(selected.id)) : createWindow({ profileId: id });
+  if (selected) return publicWindow(windows.get(selected.id));
+  const meta = profiles.get(id);
+  const firstUrl = options.url || meta?.startupUrls?.[0] || 'about:blank';
+  return createWindow({ profileId: id, url: firstUrl, launchMode: options.launchMode });
 }
 
 async function closeProfile(id) {
+  if (isBitProfileId(id)) {
+    const entries = [...windows.values()].filter(e => e.profileId === id);
+    for (const entry of entries) canClose(entry, false);
+    await bitBrowser.closeProfileViaApi(rawBitId(id));
+    for (const entry of entries) {
+      if (windows.has(entry.id)) {
+        entry.page.markDestroyed('bitbrowser_closed');
+      }
+    }
+    return { closed: entries.length, closedViaApi: true };
+  }
   const entries = [...windows.values()].filter(entry => entry.profileId === id);
   for (const entry of entries) canClose(entry, true);
-  try {
-    for (const entry of entries) await closeWindow(entry.id, true);
-  } catch (error) {
-    if (entries.some(entry => closedTabs.has(entry.id))) await openProfile(id);
-    throw error;
+  for (const entry of entries) {
+    if (!entry.temporaryProfile) closedTabs.set(entry.id, { ...storedWindow(entry), closed: true });
   }
-  library.deactivate(id);
+  await chromeProvider.closeProfile(id);
   await profileProxies.release(id);
   return { closed: entries.length };
 }
 
 async function deleteProfile(id) {
+  if (isBitProfileId(id)) throw Error('比特浏览器 Profile 为只读托管，请在比特客户端内删除。');
   const affected = [...windows.values(), ...closedTabs.values()].filter(entry => entry.profileId === id);
   if (affected.some(entry => allJobs(entry.id).some(job =>
     job.hasCheckpoint && ['stopped', 'interrupted', 'failed'].includes(job.status)))) {
     throw Error('此 Profile 有可恢复的任务。请让 Agent 继续原任务。');
   }
   await closeProfile(id);
-  const local = profileSession(id);
-  await local.clearStorageData();
-  await local.clearCache();
-  await local.clearCodeCaches({});
-  await vault.removeProfile(id);
   await profileProxies.save({ profileId: id, mode: 'system' });
   await library.removeProfile(id);
   collectionProfiles.delete(id);
   for (const record of affected) closedTabs.delete(record.id);
+  await rm(chromeProvider.profileUserDataDir(id), { recursive: true, force: true }).catch(() => {});
   saveWindows();
   await stateWrite;
   await profiles.remove(id);
@@ -1084,32 +1062,20 @@ function cleanFiles(includeResults) {
   if (cleaning) return cleaning;
   cleaning = (async () => {
     failureDiagnostics.clear();
-    previewsPaused = true;
-    previewGeneration++;
-    let screenshots = 0;
-    for (const entry of windows.values()) {
-      if (entry.thumbnail) screenshots++;
-      entry.thumbnail = undefined;
-    }
-    emit('previewsCleared');
-    let caches = 0, skipped = 0;
-    for (const profile of profiles.list().profiles) {
-      if ([...windows.values()].some(entry => entry.profileId === profile.id && backgroundOwns(entry.id))) { skipped++; continue; }
-      try {
-        await profileSession(profile.id).clearCache();
-        await profileSession(profile.id).clearCodeCaches({});
-        caches++;
-      } catch { skipped++; }
-    }
     const scripted = await jobs.cleanup(includeResults);
     const crawled = await crawls.cleanup(includeResults);
     const legacy = await removeManagedFile(dataPath(''), 'settings.json');
     emit('jobs', allJobs());
-    return { screenshots, caches, skipped, scripts: scripted.scripts,
-      temporary: scripted.temporary + crawled.temporary + Number(legacy), outputs: scripted.outputs + crawled.outputs };
+    return {
+      screenshots: 0, caches: 0, skipped: 0,
+      scripts: scripted.scripts,
+      temporary: scripted.temporary + crawled.temporary + Number(legacy),
+      outputs: scripted.outputs + crawled.outputs,
+    };
   })().finally(() => { cleaning = undefined; });
   return cleaning;
 }
+
 function allJobs(id) {
   return [...(jobs?.list(id) || []), ...(crawls?.summaries(id) || [])]
     .sort((left, right) => String(right.createdAt).localeCompare(String(left.createdAt)))
@@ -1124,12 +1090,17 @@ function jobProfileId(job) {
 }
 function ledgerJob(job) {
   const profileId = jobProfileId(job);
-  const profileName = profileId && profiles.get(profileId)?.name;
+  const profileName = profileId && findProfileMeta(profileId)?.name;
   const recoverable = ['stopped', 'interrupted', 'failed'].includes(job.status);
-  return { ...job, ...(profileId && { profileId }), ...(profileName && { profileName }),
+  return {
+    ...job,
+    ...(profileId && { profileId }),
+    ...(profileName && { profileName }),
     canResume: Boolean(profileName && recoverable && job.hasCheckpoint),
-    canCancel: Boolean(profileName && (recoverable || ['queued', 'running', 'stopping'].includes(job.status))) };
+    canCancel: Boolean(profileName && (recoverable || ['queued', 'running', 'stopping'].includes(job.status))),
+  };
 }
+
 function waitJob({ jobId, timeoutMs = 25000 }) {
   const job = allJobs().find(item => item.id === jobId);
   if (!job) throw Error('找不到此后台任务。');
@@ -1150,12 +1121,10 @@ function waitJob({ jobId, timeoutMs = 25000 }) {
     waiters.add(finish);
   });
 }
-function backgroundOwns(id) {
-  return jobs?.owns(id) || crawls?.owns(id);
-}
-function isCrawl(jobId) {
-  return crawls?.has(jobId);
-}
+
+function backgroundOwns(id) { return jobs?.owns(id) || crawls?.owns(id); }
+function isCrawl(jobId) { return crawls?.has(jobId); }
+
 function updateSuspendBlocker() {
   const working = !quitting && [...windows.values()].some(entry => backgroundOwns(entry.id));
   if (working && suspendBlocker === undefined) suspendBlocker = powerSaveBlocker.start('prevent-app-suspension');
@@ -1164,15 +1133,16 @@ function updateSuspendBlocker() {
     suspendBlocker = undefined;
   }
 }
+
 function backgroundChanged(job) {
   const activeJob = ['queued', 'running', 'stopping'].includes(job.status);
   const entry = windows.get(job.windowId);
   if (job.status === 'failed' && !quitting) {
     const crawl = isCrawl(job.id);
     let capture;
-    if (!crawl && job.diagnostics === true) {
+    if (!crawl && job.diagnostics === true && entry) {
       try { capture = captureFailureImage(entry, 'click', { privateInput: () => diagnosticInputTabs.has(entry) }); }
-      catch { /* The job failure remains independently visible. */ }
+      catch {}
     }
     failureDiagnostics.failure('job:' + job.id, { jobId: job.id, capture, kind: crawl ? 'crawl' : 'job' });
   }
@@ -1182,10 +1152,12 @@ function backgroundChanged(job) {
   }
   emit('jobs', allJobs());
   const progress = job.progress;
-  activityLog?.record({ source: 'job', action: isCrawl(job.id) ? 'job.crawl' : 'job.script',
+  activityLog?.record({
+    source: 'job', action: isCrawl(job.id) ? 'job.crawl' : 'job.script',
     phase: activeJob ? 'event' : 'finished', status: job.status, ...logWindow(entry), windowId: job.windowId,
     detail: ['job=' + job.id, Number.isFinite(progress?.done) ? 'done=' + progress.done : '',
-      Number.isFinite(progress?.total) ? 'total=' + progress.total : ''].filter(Boolean).join(' · ') });
+      Number.isFinite(progress?.total) ? 'total=' + progress.total : ''].filter(Boolean).join(' · '),
+  });
   if (entry) {
     entry.activeJobId = activeJob ? job.id : undefined;
     report(entry);
@@ -1201,32 +1173,93 @@ function backgroundChanged(job) {
   }
   updateSuspendBlocker();
 }
+
+function publicProfiles(sessionId) {
+  const { profiles: items, defaultId } = profiles.list();
+  const localMapped = items.map(profile => {
+    const owner = agentProfileLeases.owner(profile.id);
+    const proxyExit = (!sessionId || !owner || owner.sessionId === sessionId) && proxyExitFor(profile.id);
+    const running = Boolean(chromeProvider?.getInstance(profile.id)) || [...windows.values()].some(e => e.profileId === profile.id);
+    const tabCount = [...windows.values()].filter(e => e.profileId === profile.id).length;
+    return {
+      ...profile,
+      provider: 'chrome',
+      open: running,
+      tabCount,
+      ...(proxyExit && { proxyExit }),
+      savedTabs: [...closedTabs.values()].filter(e => e.profileId === profile.id).length,
+      mode: collectionProfiles.has(profile.id) ? 'collection' : 'realtime',
+      occupancy: owner
+        ? { state: 'occupied', agentName: owner.name, ownedByCaller: owner.sessionId === sessionId }
+        : { state: 'idle' },
+    };
+  });
+
+  const bitMapped = bitProfiles.map(bp => {
+    const fullId = BIT_PREFIX + bp.id;
+    const owner = agentProfileLeases.owner(fullId);
+    const connected = Boolean(bitBrowser?.getConnection(bp.id));
+    const tabCount = [...windows.values()].filter(e => e.profileId === fullId).length;
+    return {
+      id: fullId,
+      rawBitId: bp.id,
+      provider: 'bitbrowser',
+      seq: bp.seq,
+      name: bp.name,
+      ...(bp.group && { group: bp.group }),
+      ...(bp.notes && { notes: bp.notes }),
+      coreProduct: bp.coreProduct,
+      coreVersion: bp.coreVersion,
+      coreMajor: bp.coreMajor,
+      keepOpenAfterTask: bitBrowser.shouldKeepOpen(bp.id, bp.group),
+      open: Boolean(bp.running || connected || tabCount > 0),
+      connected,
+      tabCount,
+      savedTabs: 0,
+      mode: collectionProfiles.has(fullId) ? 'collection' : 'realtime',
+      occupancy: owner
+        ? { state: 'occupied', agentName: owner.name, ownedByCaller: owner.sessionId === sessionId }
+        : { state: 'idle' },
+    };
+  });
+
+  return { defaultId, profiles: [...localMapped, ...bitMapped] };
+}
+
 function publicState() {
   const { profiles: items, defaultId } = publicProfiles();
   return {
-    windows: [...windows.values()].filter(entry => !entry.temporaryProfile).map(publicWindow), jobs: allJobs(),
+    windows: [...windows.values()].filter(entry => !entry.temporaryProfile).map(publicWindow),
+    jobs: allJobs(),
     demoUrl: demoBase,
-    chromium: process.versions.chrome, platform: process.platform, activeId, profiles: items, defaultProfileId: defaultId
+    chromium: chromeDetection.selected?.version || process.versions.chrome,
+    chrome: {
+      available: chromeDetection.available,
+      selected: chromeDetection.selected,
+      candidates: chromeDetection.candidates,
+    },
+    bitbrowser: {
+      enabled: bitConfig.enabled,
+      baseUrl: bitConfig.baseUrl,
+      hasToken: bitConfig.hasToken,
+      maxConcurrentWindows: bitConfig.maxConcurrentWindows,
+      keepOpenIds: bitConfig.keepOpenIds,
+      keepOpenGroups: bitConfig.keepOpenGroups,
+      syncedCount: bitProfiles.length,
+      connectedCount: bitBrowser ? bitBrowser.listConnectedProfileIds().length : 0,
+    },
+    settings: { ...appSettings },
+    platform: process.platform,
+    profiles: items,
+    defaultProfileId: defaultId,
+    memory: { freeMB: Math.round(freemem() / mib), totalMB: Math.round(totalmem() / mib) },
   };
-}
-function publicProfiles(sessionId) {
-  const { profiles: items, defaultId } = profiles.list();
-  return { defaultId, profiles: items.map(profile => {
-    const owner = agentProfileLeases.owner(profile.id);
-    const proxyExit = (!sessionId || !owner || owner.sessionId === sessionId) && proxyExitFor(profile.id);
-    return { ...profile, open: [...windows.values()].some(entry => entry.profileId === profile.id),
-      ...(proxyExit && { proxyExit }),
-      savedTabs: [...closedTabs.values()].filter(entry => entry.profileId === profile.id).length,
-      mode: collectionProfiles.has(profile.id) ? 'collection' : 'realtime',
-      occupancy: owner ? { state: 'occupied', agentName: owner.name, ownedByCaller: owner.sessionId === sessionId }
-        : { state: 'idle' } };
-  }) };
 }
 
 function checkAgentProfile(profileId, sessionId) {
   const owner = agentProfileLeases.owner(profileId);
   if (!owner || owner.sessionId === sessionId) return;
-  const { profiles: items, defaultId } = profiles.list();
+  const { profiles: items, defaultId } = publicProfiles(sessionId);
   const profile = items.find(item => item.id === profileId);
   const idle = items.filter(item => !agentProfileLeases.owner(item.id));
   const alternatives = [...idle.filter(item => item.id === defaultId), ...idle.filter(item => item.id !== defaultId)]
@@ -1239,12 +1272,10 @@ function checkAgentProfile(profileId, sessionId) {
 }
 
 function setProfileMode(id, mode) {
-  if (!id || !profiles.get(id) || !['realtime', 'collection'].includes(mode)) throw Error('请选择 Profile 和使用模式。');
+  if (!id || !findProfileMeta(id) || !['realtime', 'collection'].includes(mode)) throw Error('请选择 Profile 和使用模式。');
   const collecting = mode === 'collection';
   const affected = [...windows.values()].filter(entry => entry.profileId === id);
-  if (affected.some(entry => backgroundOwns(entry.id))) {
-    throw Error('请先等此 Profile 的任务结束。');
-  }
+  if (affected.some(entry => backgroundOwns(entry.id))) throw Error('请先等此 Profile 的任务结束。');
   if (collecting) collectionProfiles.add(id);
   else collectionProfiles.delete(id);
   for (const entry of affected) {
@@ -1280,35 +1311,46 @@ async function dispatchBrowser(action, args, source, client) {
     if (external && profileId) checkAgentProfile(profileId, sessionId);
     return job;
   };
+
   if (action === 'list') {
     const { profile, offset = 0, limit } = args;
     if (!Number.isSafeInteger(offset) || offset < 0 || (limit !== undefined && (!Number.isSafeInteger(limit) || limit < 1 || limit > 100))) {
       throw Error('无效的窗口分页参数。');
     }
-    const selected = profile === undefined ? undefined : profiles.resolve(profile);
+    const selected = profile === undefined ? undefined : resolveAnyProfile(profile);
     if (profile !== undefined && !selected) throw Error('找不到此 Profile。');
     if (external && selected) checkAgentProfile(selected.id, sessionId);
     return [...windows.values()].filter(entry => accessible(entry) && (!selected || selected.id === entry.profileId))
       .slice(offset, limit === undefined ? undefined : offset + limit).map(agentWindow);
   }
   if (action === 'profiles') return publicProfiles(sessionId);
-  if (action === 'service') return { running: true, visible: host.isVisible() && !host.isMinimized(),
-    version: app.getVersion(), browser: 'chromium', chromium: process.versions.chrome,
-    electron: process.versions.electron, userAgent: session.defaultSession.getUserAgent() };
+  if (action === 'service') {
+    return {
+      running: true,
+      visible: Boolean(host && !host.isDestroyed() && host.isVisible() && !host.isMinimized()),
+      version: app.getVersion(),
+      browser: 'native-chrome-cdp',
+      chromium: chromeDetection.selected?.version || process.versions.chrome,
+      chromeAvailable: chromeDetection.available,
+      bitbrowserEnabled: bitConfig.enabled,
+      electron: process.versions.electron,
+    };
+  }
   if (action === 'open') {
     checkAgentConnection(sessionId);
     const url = args.url === undefined ? 'about:blank' : webUrl(args.url);
     const taskScope = sessionId ? { sessionId, taskId: args.taskId } : undefined;
     if (args.ephemeral === true) {
-      return temporaryProfiles.open(taskScope, lease => createWindow({ url, profileId: lease.id, offscreen: true, taskScope,
-        temporaryProfile: lease, external: true }));
+      return temporaryProfiles.open(taskScope, lease => createWindow({
+        url, profileId: lease.id, offscreen: true, taskScope, temporaryProfile: lease, external: true,
+      }));
     }
-    const profile = args.newProfile === undefined ? profiles.resolve(args.profile) : await profiles.create(args.newProfile);
+    const profile = args.newProfile === undefined ? resolveAnyProfile(args.profile) : await profiles.create(args.newProfile);
     if (!profile) throw Error('找不到此 Profile。');
     if (profileChanges.has(profile.id)) throw Error('此 Profile 正在打开或关闭。');
     if (external) checkAgentProfile(profile.id, sessionId);
     if (args.newProfile !== undefined) emit('state', publicState());
-    const open = () => createWindow({ url, profileId: profile.id, offscreen: true, taskScope, external: true });
+    const open = () => createWindow({ url, profileId: profile.id, taskScope, external: true });
     return external && sessionId ? agentProfileLeases.run(profile.id, scopeFor(args.taskId), open) : open();
   }
   if (action === 'finishTask' || action === 'disconnectTaskSession') {
@@ -1348,7 +1390,8 @@ async function dispatchBrowser(action, args, source, client) {
     const job = checkJob(args.jobId);
     if (!job) throw Error('找不到要取消的任务。');
     const profileId = jobProfileId(job);
-    const cancel = () => job.kind === 'crawl' ? crawls.cancel(job.id).then(crawlSummary).then(ledgerJob)
+    const cancel = () => job.kind === 'crawl'
+      ? crawls.cancel(job.id).then(crawlSummary).then(ledgerJob)
       : jobs.cancel(job.id).then(ledgerJob);
     if (!external || !sessionId || !profileId) return cancel();
     checkAgentConnection(sessionId);
@@ -1361,7 +1404,7 @@ async function dispatchBrowser(action, args, source, client) {
     const id = job.windowId;
     const previous = windows.get(id) || closedTabs.get(id);
     const profileId = job.profileId || previous?.profileId;
-    if (!profileId || !profiles.get(profileId) || (previous && previous.profileId !== profileId)) {
+    if (!profileId || !findProfileMeta(profileId) || (previous && previous.profileId !== profileId)) {
       throw Error('任务原来的 Profile 已不可用，请检查原 Profile。');
     }
     if (external) checkAgentProfile(profileId, sessionId);
@@ -1374,8 +1417,10 @@ async function dispatchBrowser(action, args, source, client) {
       if (!entry) {
         const saved = closedTabs.get(id);
         if (!saved && job.kind !== 'crawl') throw Error('找不到任务原来的标签页，无法从这里恢复脚本。');
-        await createWindow({ id, profileId, url: saved?.url, title: saved?.title, offscreen: true,
-          openedForJob: job.id, external, ...(sessionId && { taskScope: { sessionId, taskId: args.taskId } }) });
+        await createWindow({
+          id, profileId, url: saved?.url, title: saved?.title, offscreen: true,
+          openedForJob: job.id, external, ...(sessionId && { taskScope: { sessionId, taskId: args.taskId } }),
+        });
         closedTabs.delete(id);
         saveWindows();
         entry = entryFor(id);
@@ -1388,12 +1433,13 @@ async function dispatchBrowser(action, args, source, client) {
     const taskId = args.taskId ?? (previous?.taskScope?.sessionId === sessionId ? previous.taskScope.taskId : undefined);
     return agentProfileLeases.run(profileId, scopeFor(taskId), resume);
   }
+
   const entry = entryFor(args.id);
   checkEntry(entry);
   const execute = () => dispatchWindowAction(action, args, source, client, sessionId, entry);
   if (!external || !sessionId || entry.temporaryProfile || !PROFILE_LEASE_ACTIONS.has(action)) return execute();
   checkAgentConnection(sessionId);
-  const taskId = args.taskId ?? (entry.taskScope?.sessionId === sessionId ? entry.taskScope?.taskId : undefined);
+  const taskId = args.taskId ?? (entry.taskScope?.sessionId === sessionId ? entry.taskScope.taskId : undefined);
   return agentProfileLeases.run(entry.profileId, scopeFor(taskId), execute);
 }
 
@@ -1410,9 +1456,10 @@ async function dispatchWindowAction(action, args, source, client, sessionId, ent
   };
   const readPage = callback => withWindow(entry, () => {
     checkLogin();
-    wakeTab(entry);
+    entry.lastUsed = performance.now();
     return callback();
   });
+
   if (action === 'status') return { ...(source === 'human' ? publicWindow(entry) : agentWindow(entry)), jobs: allJobs(args.id) };
   if (action === 'scriptVersions') return jobs.scriptVersions(entry.id);
   if (action === 'requestVerification') {
@@ -1427,7 +1474,6 @@ async function dispatchWindowAction(action, args, source, client, sessionId, ent
     state.verification.observationEndsAt = new Date(Date.now() + MAX_VERIFICATION_WATCH_MS).toISOString();
     entry.feed?.stop().catch(() => {});
     entry.pageErrors?.stop();
-    wakeTab(entry);
     beginVerificationObservation(entry, state.verification, args.watch);
     report(entry, { status: 'waiting', realtimeActive: false });
     const runningJobId = entry.activeJobId || jobId;
@@ -1451,21 +1497,26 @@ async function dispatchWindowAction(action, args, source, client, sessionId, ent
     return entry.handoff.receipt;
   }
   if (action === 'requestCollection') {
-    const profileName = profiles.get(entry.profileId)?.name || '当前资料';
-    const instruction = `请打开「${profileName}」的工作模式设置，选择「批量采集」并点「保存工作模式」。`;
+    const profileName = findProfileMeta(entry.profileId)?.name || '当前资料';
+    const instruction = `请在「${profileName}」中将工作模式切换为「批量采集」。`;
     if (!entry.collectionEnabled) {
       if (typeof args.reason !== 'string' || !args.reason.trim() || args.reason.length > 400) throw Error('请简要说明采集范围。');
       if (!entry.collectionGate.verification) entry.collectionGate.request('批量采集');
       report(entry, { collectionRequest: { reason: args.reason.trim(), instruction, requestedAt: new Date().toISOString() } });
     }
-    return { collectionEnabled: entry.collectionEnabled, requested: Boolean(entry.collectionRequest), id: entry.id,
-      profileId: entry.profileId, profileName, mode: 'collection', after: entry.collectionGate.revision,
-      ...(entry.collectionEnabled ? {} : { instruction }) };
+    return {
+      collectionEnabled: entry.collectionEnabled,
+      requested: Boolean(entry.collectionRequest),
+      id: entry.id,
+      profileId: entry.profileId,
+      profileName,
+      mode: 'collection',
+      after: entry.collectionGate.revision,
+      ...(entry.collectionEnabled ? {} : { instruction }),
+    };
   }
   if (action === 'waitCollection') {
-    if (entry.collectionEnabled) {
-      return { ready: true, collectionEnabled: true, after: entry.collectionGate.revision };
-    }
+    if (entry.collectionEnabled) return { ready: true, collectionEnabled: true, after: entry.collectionGate.revision };
     if (!entry.collectionGate.verification) entry.collectionGate.request('批量采集');
     const pending = await entry.collectionGate.wait(args.after, args.timeoutMs);
     if (pending.ready && !entry.collectionEnabled) return { ready: false, after: entry.collectionGate.revision };
@@ -1497,12 +1548,12 @@ async function dispatchWindowAction(action, args, source, client, sessionId, ent
   if (action === 'extract') return readPage(() => entry.engine.extract(args));
   if (action === 'wait') {
     checkLogin();
-    const wait = entry.agentPageWait ||= new AbortController();
+    const waitCtrl = entry.agentPageWait ||= new AbortController();
     entry.pageWaits++;
-    wakeTab(entry);
+    entry.lastUsed = performance.now();
     try {
-      const result = await entry.engine.wait(args, { signal: wait.signal });
-      wait.signal.throwIfAborted();
+      const result = await entry.engine.wait(args, { signal: waitCtrl.signal });
+      waitCtrl.signal.throwIfAborted();
       return result;
     } finally { entry.pageWaits--; }
   }
@@ -1514,18 +1565,25 @@ async function dispatchWindowAction(action, args, source, client, sessionId, ent
       return entry.feed.request(args);
     });
   }
-  if (action === 'pageErrors') return readPage(() => {
-    if (entry.handoff.verification && args.mode !== 'stop') throw Error('人工验证期间已暂停页面错误记录。');
-    entry.pageErrors ||= new PageErrorTap(entry.view.webContents);
-    return entry.pageErrors.request(args);
-  });
-  if (action === 'capture') return readPage(() => entry.engine.enqueue(async () => {
-    const release = args.fullPage ? undefined : useParkedSurface(entry);
-    try { return await captureRegion({ engine: entry.engine, options: { ...args, preferCDP: entry.offscreen && !release } }); }
-    finally { release?.(); }
-  }));
+  if (action === 'pageErrors') {
+    return readPage(() => {
+      if (entry.handoff.verification && args.mode !== 'stop') throw Error('人工验证期间已暂停页面错误记录。');
+      entry.pageErrors ||= new PageErrorTap(entry.view.webContents);
+      return entry.pageErrors.request(args);
+    });
+  }
+  if (action === 'capture') {
+    return readPage(() => entry.engine.enqueue(() => captureRegion({
+      engine: entry.engine,
+      options: { ...args, preferCDP: true },
+    })));
+  }
   if (action !== 'act' && action !== 'batch' && action !== 'setViewport') throw Error('未知浏览器指令。');
+
   checkLogin();
+  if (entry.humanLock && source !== 'human') {
+    throw Object.assign(Error('用户正在手动操作此窗口（人工接管锁已开启），请等待解锁后再继续。'), { code: 'human_locked' });
+  }
   const originalTask = entry.taskScope?.sessionId === sessionId ? entry.taskScope?.taskId : undefined;
   if (entry.temporaryProfile && args.taskId !== undefined && args.taskId !== originalTask) {
     throw Object.assign(Error('临时标签只属于创建它的任务。'), { code: 'temporary_task_mismatch' });
@@ -1535,9 +1593,12 @@ async function dispatchWindowAction(action, args, source, client, sessionId, ent
   const scope = sessionId ? { sessionId, taskId: writeTask } : undefined;
   const operation = readPage(async () => {
     checkAgentConnection(sessionId);
+    if (entry.humanLock && source !== 'human') {
+      throw Object.assign(Error('用户正在手动操作此窗口（人工接管锁已开启），请等待解锁后再继续。'), { code: 'human_locked' });
+    }
     if (backgroundOwns(entry.id)) throw Error('当前窗口有后台任务在运行。');
     if (entry.handoff.verification && source !== 'human') throw Error('需要人工验证。请等待用户交还，再读取最新页面。');
-    if (entry.collectionEnabled && source !== 'human') throw Error('此 Profile 处于批量采集模式，请手动切换到实时看屏后再操作网页。');
+    if (entry.collectionEnabled && source !== 'human') throw Error('此 Profile 处于批量采集模式，请手动切换到实时模式后再操作网页。');
     if (action === 'setViewport') return entry.engine.setViewport(args);
     const group = action === 'batch' ? args.steps : [args];
     if (!Array.isArray(group) || !group.length) throw Error('请发送一个实时动作，或一个连续填表动作组。');
@@ -1558,8 +1619,10 @@ async function dispatchWindowAction(action, args, source, client, sessionId, ent
       entry.externalInput = false;
       entry.actionTaskScope = undefined;
     }
-    report(entry, { status: result?.ok === false ? 'failed' : 'ready',
-      task: result?.error || (typeof result?.feedback === 'string' ? result.feedback : '') });
+    report(entry, {
+      status: result?.ok === false ? 'failed' : 'ready',
+      task: result?.error || (typeof result?.feedback === 'string' ? result.feedback : ''),
+    });
     return action === 'batch' && group.length === 1 ? { results: [result] } : result;
   });
   if (scope) (entry.pendingInputs ||= new Map()).set(operation, scope);
@@ -1569,6 +1632,7 @@ async function dispatchWindowAction(action, args, source, client, sessionId, ent
     releaseWrite();
   }
 }
+
 async function serveDemo() {
   const html = await readFile(path.join(__dirname, 'demo.html'));
   demo = createServer((req, res) => {
@@ -1589,8 +1653,10 @@ async function serveDemo() {
     const match = /^\/report\/(10|11|12)$/.exec(req.url);
     if (match) {
       const month = match[1];
-      res.writeHead(200, { 'content-type': 'text/csv; charset=utf-8',
-        'content-disposition': `attachment; filename="sales-${month}.csv"` });
+      res.writeHead(200, {
+        'content-type': 'text/csv; charset=utf-8',
+        'content-disposition': `attachment; filename="sales-${month}.csv"`,
+      });
       return res.end('\ufeffmonth,channel,revenue\n' + month + ',Online,88000\n');
     }
     if (req.url !== '/') { res.writeHead(404); return res.end(); }
@@ -1599,11 +1665,6 @@ async function serveDemo() {
   });
   await new Promise(resolve => demo.listen(0, '127.0.0.1', resolve));
   demoBase = `http://127.0.0.1:${demo.address().port}/`;
-}
-async function surfaceInput(entry, input) {
-  if (!entry.offscreen || !entry.screenLease || activeId !== entry.id || shellObscured ||
-      !host.isVisible() || host.isMinimized()) return false;
-  return forwardSurfaceInput(entry.engine, entry.view.getBounds(), input);
 }
 
 function stopVerificationObservation(entry) {
@@ -1650,37 +1711,107 @@ async function completeVerification(entry, details) {
       catch (error) { resumeError = error.message; }
     }
     if (entry.handoff.verification !== verification) return false;
-    if (entry.privateLogin) {
-      const browserSession = entry.view.webContents.session;
-      browserSession.flushStorageData();
-      void browserSession.cookies.flushStore().catch(() => {});
-      entry.privateLogin = false;
-    }
+    entry.privateLogin = false;
     entry.handoff.complete({ ...details, ...(resumedJobId ? { resumedJobId } : {}), ...(resumeError ? { resumeError } : {}) });
     report(entry, { status: resumeError ? 'failed' : 'ready', task: resumeError || '' });
     return true;
   } finally { entry.finishingVerification = false; }
 }
 
-const internalShellCalls = new Set(['init', 'layout', 'obscure', 'agentConnections', 'activityLogRecent',
-  'defaultBrowserStatus', 'extensionStatus']);
+async function saveBitBrowserConfig(patch = {}) {
+  const next = {
+    enabled: patch.enabled !== undefined ? Boolean(patch.enabled) : bitConfig.enabled,
+    baseUrl: patch.baseUrl !== undefined ? String(patch.baseUrl).trim() || 'http://127.0.0.1:54345' : bitConfig.baseUrl,
+    maxConcurrentWindows: Number.isInteger(patch.maxConcurrentWindows) ? patch.maxConcurrentWindows : bitConfig.maxConcurrentWindows,
+    keepOpenIds: Array.isArray(patch.keepOpenIds) ? [...new Set(patch.keepOpenIds)] : bitConfig.keepOpenIds,
+    keepOpenGroups: Array.isArray(patch.keepOpenGroups) ? [...new Set(patch.keepOpenGroups)] : bitConfig.keepOpenGroups,
+  };
+  let plainToken = bitBrowser.apiToken;
+  if (typeof patch.apiToken === 'string') {
+    plainToken = patch.apiToken.trim();
+  }
+  bitBrowser.configure({
+    baseUrl: next.baseUrl,
+    apiToken: plainToken,
+    maxConcurrentWindows: next.maxConcurrentWindows,
+    keepOpenIds: next.keepOpenIds,
+    keepOpenGroups: next.keepOpenGroups,
+  });
+  bitConfig = { ...next, hasToken: Boolean(plainToken) };
+  await saveJson(dataPath('bitbrowser-config.json'), {
+    ...next,
+    encryptedToken: plainToken ? encryptSecret(plainToken) : '',
+  });
+  emit('state', publicState());
+  return { ...bitConfig };
+}
+
+const internalShellCalls = new Set(['init', 'agentConnections', 'activityLogRecent', 'extensionStatus', 'chromeStatus']);
 
 async function shellRequest(action, args = {}) {
-  if (internalShellCalls.has(action) ||
-      (action === 'surfaceInput' && !['mouseReleased', 'keyDown', 'mouseWheel', 'text'].includes(args.event?.type))) {
-    return handleShellRequest(action, args);
-  }
+  if (internalShellCalls.has(action)) return handleShellRequest(action, args);
   return loggedOperation('desktop', action, args, undefined, () => handleShellRequest(action, args));
 }
 
 async function handleShellRequest(action, args) {
   switch (action) {
     case 'init': return publicState();
-    case 'defaultBrowserStatus': return defaultBrowserStatus();
-    case 'openDefaultBrowserSettings': return openDefaultBrowserSettings();
-    case 'uaLabPrepare': return userAgentLab.prepare(args);
-    case 'uaLabVerify': return userAgentLab.verify(args);
-    case 'uaLabOpen': return userAgentLab.open(args);
+    case 'chromeStatus': {
+      chromeDetection = await locateChrome({ customPath: appSettings.customChromePath || undefined });
+      return chromeDetection;
+    }
+    case 'settingsSave': {
+      if (typeof args.customChromePath === 'string') {
+        appSettings.customChromePath = args.customChromePath.trim();
+        chromeProvider.setCustomChromePath(appSettings.customChromePath || undefined);
+        chromeDetection = await locateChrome({ customPath: appSettings.customChromePath || undefined });
+      }
+      if (['behind', 'foreground', 'headless'].includes(args.defaultLaunchMode)) {
+        appSettings.defaultLaunchMode = args.defaultLaunchMode;
+      }
+      if (typeof args.copilotOverlay === 'boolean') appSettings.copilotOverlay = args.copilotOverlay;
+      await saveJson(dataPath('app-settings.json'), appSettings);
+      emit('state', publicState());
+      return { settings: { ...appSettings }, chrome: chromeDetection };
+    }
+    case 'chooseChromeExecutable': {
+      const choice = await dialog.showOpenDialog(host, {
+        title: '选择 Chrome / Edge 浏览器可执行文件',
+        properties: ['openFile'],
+        ...(process.platform === 'win32' ? { filters: [{ name: '可执行文件', extensions: ['exe'] }] } : {}),
+      });
+      if (choice.canceled || !choice.filePaths[0]) return null;
+      return handleShellRequest('settingsSave', { customChromePath: choice.filePaths[0] });
+    }
+    case 'tileRunningWindows': return chromeProvider.tileRunningWindows(getWorkAreaForHost(), { bringToFront: args.bringToFront !== false });
+    case 'minimizeRunningWindows': return chromeProvider.minimizeRunningWindows();
+    case 'focusRunningWindow': {
+      if (args.windowId && windows.has(args.windowId)) {
+        await windows.get(args.windowId).page.bringToFront().catch(() => {});
+        return { focused: true };
+      }
+      if (args.profileId) {
+        if (isBitProfileId(args.profileId)) {
+          const entry = [...windows.values()].find(e => e.profileId === args.profileId);
+          if (entry) { await entry.page.bringToFront().catch(() => {}); return { focused: true }; }
+          return { focused: false };
+        }
+        return { focused: await chromeProvider.bringProfileToFront(args.profileId) };
+      }
+      return { focused: false };
+    }
+    case 'toggleHumanLock': {
+      const entry = entryFor(args.id);
+      entry.humanLock = args.locked !== undefined ? Boolean(args.locked) : !entry.humanLock;
+      report(entry);
+      return { id: entry.id, humanLock: entry.humanLock };
+    }
+    case 'releaseProfileLease': {
+      if (!args.profileId) throw Error('请指定要强制释放的 Profile。');
+      agentProfileLeases.forceRelease?.(args.profileId);
+      emit('state', publicState());
+      return { released: true };
+    }
     case 'activityLogRecent': return { entries: await activityLog.recent({ limit: args.limit }), directory: activityLog.directory };
     case 'activityLogFolder': {
       await mkdir(activityLog.directory, { recursive: true, mode: 0o700 });
@@ -1697,11 +1828,10 @@ async function handleShellRequest(action, args) {
       const text = args.format === 'setup' ? [
         '请帮我把这台电脑已安装的 TaskMaster Desktop 接到当前 Agent。下面是这台电脑的本机 MCP 配置。',
         '我授权你添加这一个本机连接。请识别当前 Agent 客户端，使用它支持的本地 MCP 添加命令或用户配置。保持原有配置和其他 MCP 连接。',
-        '按原样保留 command、args 和 env，以 stdio 启动服务。如果 taskmaster 已经连接这份安装，使用现有条目。如果同名连接指向其他服务，保留它，使用 taskmaster-desktop 作为名称。',
-        '添加后刷新工具列表，在当前 Agent 中实际调用 browser_profiles 验证，只需告诉我连接结果。如果需要重开对话或客户端，请告诉我具体的一步。如果当前对话无法访问本机配置或运行命令，请告诉我该用哪个本机入口。',
+        '按原样保留 command、args 和 env，以 stdio 启动服务。如果 taskmaster 已经连接这份安装，使用现有条目。',
+        '添加后刷新工具列表，在当前 Agent 中实际调用 browser_profiles 验证，只需告诉我连接结果。',
         '后续每次使用 TaskMaster Desktop 做任务时，打开标签用同一个 taskId，回答前用该 taskId 调用 browser_finish_task 回收这些标签。',
-        '这台电脑保存采集任务的断点账本。用户要继续或取消时，先用 browser_jobs 查询。有多个匹配项时，列出任务名、Profile 和进度，请用户选择。',
-        '', '```json', config, '```'
+        '', '```json', config, '```',
       ].join('\n') : config;
       clipboard.writeText(text);
       return true;
@@ -1711,32 +1841,157 @@ async function handleShellRequest(action, args) {
       return createWindow(args);
     case 'closeWindow': return closeWindow(args.id);
     case 'closeTabs': return closeTabs(args.profileId);
-    case 'select': return selectWindow(args.id);
-    case 'layout':
-      if (activeId !== args.id) return;
-      layout = args; updateView(); return;
-    case 'obscure': {
-      shellObscured = args.hidden === true;
-      updateView();
-      return;
-    }
     case 'profiles': return publicProfiles();
+    case 'profileMetaUpdate': {
+      if (!args.id || !profiles.get(args.id)) throw Error('请选择有效的本机 Profile。');
+      const updated = await profiles.updateMeta(args.id, args.patch || args);
+      if (args.patch?.assetDiet !== undefined || args.assetDiet !== undefined) {
+        const enabled = updated.assetDiet === true;
+        for (const entry of windows.values()) {
+          if (entry.profileId === args.id) void applyAssetDiet(entry.page, enabled);
+        }
+      }
+      emit('state', publicState());
+      return updated;
+    }
+    case 'profileCloneClean': {
+      const src = profiles.get(args.sourceId);
+      if (!src) throw Error('找不到要复制的源 Profile。');
+      const created = await profiles.create(args.name || `${src.name} 副本`);
+      await profiles.updateMeta(created.id, {
+        group: src.group, tags: src.tags, color: src.color, launchMode: src.launchMode,
+        lang: src.lang, timezone: src.timezone, muted: src.muted, assetDiet: src.assetDiet,
+        startupUrls: src.startupUrls,
+      });
+      await library.inherit(src.id, created.id).catch(() => {});
+      emit('state', publicState());
+      return created;
+    }
+    case 'profileBatchAction': {
+      const ids = Array.isArray(args.ids) ? [...new Set(args.ids)] : [];
+      const results = [];
+      for (const id of ids) {
+        try {
+          if (args.op === 'open') results.push({ id, ok: true, data: await openProfile(id, { launchMode: args.launchMode }) });
+          else if (args.op === 'close') results.push({ id, ok: true, data: await closeProfile(id) });
+          else if (args.op === 'group') results.push({ id, ok: true, data: await profiles.updateMeta(id, { group: args.group }) });
+          else if (args.op === 'delete') results.push({ id, ok: true, data: await deleteProfile(id) });
+        } catch (error) {
+          results.push({ id, ok: false, error: error.message });
+        }
+      }
+      emit('state', publicState());
+      return { results };
+    }
     case 'profileProxy': {
-      if (!args.id || !profiles.get(args.id)) throw Error('请选择有效的 Profile。');
+      if (!args.id || !profiles.get(args.id)) throw Error('请选择有效的本机 Profile。');
       return profileProxies.status(args.id);
     }
     case 'profileProxySave': {
-      if (!args.id || !profiles.get(args.id)) throw Error('请选择有效的 Profile。');
-      return profileProxies.save({ ...args, profileId: args.id });
+      if (!args.id || !profiles.get(args.id)) throw Error('请选择有效的本机 Profile。');
+      const saved = await profileProxies.save({ ...args, profileId: args.id });
+      const inst = chromeProvider.getInstance(args.id);
+      if (inst?.bridge) {
+        const upstream = saved.mode === 'system' ? null : await profileProxies.resolveUpstream(args.id).catch(() => null);
+        chromeProvider.updateProfileProxy(args.id, upstream);
+      }
+      emit('profiles', publicProfiles());
+      return saved;
     }
+    case 'profileProxyRotate': {
+      if (!args.id || !profiles.get(args.id)) throw Error('请选择有效的本机 Profile。');
+      const rotated = await profileProxies.rotateDynamicProxy(args.id, chromeProvider, { allowLoopback: isSmoke });
+      emit('profiles', publicProfiles());
+      return rotated;
+    }
+    case 'proxyParseLines': return parseStaticProxyLines(args.text || '');
+    case 'proxyBatchSave': return profileProxies.saveBatchStatic(args.entries || [], chromeProvider);
     case 'profileMode': return setProfileMode(args.id, args.mode);
-    case 'profileOpen': return changeProfile(args.id, () => openProfile(args.id));
+    case 'profileOpen': return changeProfile(args.id, () => openProfile(args.id, args));
     case 'profileClose': return changeProfile(args.id, () => closeProfile(args.id));
     case 'profileRestart': return changeProfile(args.id, async () => {
       await closeProfile(args.id);
-      return openProfile(args.id);
+      return openProfile(args.id, args);
     });
     case 'profileDelete': return changeProfile(args.id, () => deleteProfile(args.id));
+
+    // --- BitBrowser Pure-Execution Bridge & Kernel Scanner/Probe ---
+    case 'bitbrowserConfig': return { ...bitConfig };
+    case 'bitbrowserSaveConfig': return saveBitBrowserConfig(args);
+    case 'bitbrowserHealth': return bitBrowser.healthCheck();
+    case 'bitbrowserSync': {
+      bitProfiles = await bitBrowser.listProfiles();
+      emit('state', publicState());
+      return { count: bitProfiles.length, profiles: publicProfiles().profiles.filter(p => p.provider === 'bitbrowser') };
+    }
+    case 'bitbrowserSetKeepOpen': {
+      const nextIds = new Set(bitConfig.keepOpenIds);
+      const nextGroups = new Set(bitConfig.keepOpenGroups);
+      if (args.bitId) {
+        const raw = rawBitId(args.bitId);
+        if (args.keepOpen) nextIds.add(raw);
+        else nextIds.delete(raw);
+      }
+      if (args.group) {
+        if (args.keepOpen) nextGroups.add(args.group);
+        else nextGroups.delete(args.group);
+      }
+      return saveBitBrowserConfig({ keepOpenIds: [...nextIds], keepOpenGroups: [...nextGroups] });
+    }
+    case 'bitbrowserScanKernels': {
+      const [scanned, synced] = await Promise.all([
+        scanInstalledBitKernels({ customKernelDirs: args.chromeBinDir ? [args.chromeBinDir] : [] }),
+        bitConfig.enabled || bitBrowser.apiToken ? bitBrowser.listProfiles().catch(() => bitProfiles) : Promise.resolve(bitProfiles),
+      ]);
+      if (synced.length) bitProfiles = synced;
+      const reportData = buildKernelDiagnosisReport({ profiles: bitProfiles, installedKernels: scanned.installedKernels });
+      emit('state', publicState());
+      return { ...reportData, scannedDirs: scanned.scannedDirs };
+    }
+    case 'bitbrowserProbeKernels': {
+      // Deduplicated 10-point live CDP compatibility probe: opens AT MOST 1 representative profile per unique kernel version,
+      // and ALWAYS closes via official POST /browser/close if we launched it!
+      if (!bitProfiles.length) bitProfiles = await bitBrowser.listProfiles();
+      const byCore = new Map();
+      for (const p of bitProfiles) {
+        if (p.coreProduct && p.coreProduct !== 'chrome') continue;
+        const key = String(p.coreMajor || p.coreVersion || 'unknown');
+        if (!byCore.has(key)) byCore.set(key, p);
+      }
+      const targetCores = Array.isArray(args.cores) && args.cores.length
+        ? [...byCore.entries()].filter(([k]) => args.cores.includes(k))
+        : [...byCore.entries()];
+      const results = [];
+      for (const [coreKey, sample] of targetCores) {
+        const wasConnected = Boolean(bitBrowser.getConnection(sample.id));
+        const wasAlive = wasConnected || Boolean(await bitBrowser.checkAlivePid(sample.id));
+        try {
+          const entry = await bitBrowser.ensureProfileConnected(sample.id);
+          const probe = await runTenPointCdpProbe(entry.conn);
+          results.push({ core: coreKey, sampleProfileId: sample.id, sampleProfileName: sample.name, ...probe });
+          if (!wasAlive) await bitBrowser.closeProfileViaApi(sample.id).catch(() => {});
+        } catch (error) {
+          results.push({ core: coreKey, sampleProfileId: sample.id, sampleProfileName: sample.name, ok: false, error: error.message });
+        }
+      }
+      return { probedCores: results.length, results };
+    }
+    case 'bitbrowserAttachExisting': {
+      const raw = rawBitId(args.id);
+      const pages = await bitBrowser.attachExistingTabs(raw);
+      const attached = [];
+      for (const page of pages) {
+        if (targetToWindow.has(page.targetId)) {
+          attached.push(publicWindow(targetToWindow.get(page.targetId)));
+          continue;
+        }
+        const entry = attachPageEntry({ page, profileId: BIT_PREFIX + raw, provider: 'bitbrowser' });
+        attached.push(publicWindow(entry));
+      }
+      emit('state', publicState());
+      return { attached };
+    }
+
     case 'cleanup': return cleanFiles(args.includeResults === true);
     case 'library': return library.state();
     case 'libraryCatalog': {
@@ -1758,61 +2013,20 @@ async function handleShellRequest(action, args) {
       return result.canceled ? null : library.import(result.filePaths[0]);
     }
     case 'libraryImport': return library.import(args.file);
-    case 'browserImportSources': {
-      const sources = await discoverChromiumProfiles();
-      for (const { directory } of sources) browserImportDirectories.add(directory);
-      return sources;
-    }
-    case 'chooseBrowserImportFolder': {
-      const choice = await dialog.showOpenDialog(host, { title: '选择 Chromium 浏览器资料文件夹', properties: ['openDirectory'] });
-      const directory = choice.filePaths[0];
-      if (choice.canceled || !directory) return null;
-      browserImportDirectories.add(directory);
-      return { directory, name: path.basename(directory) };
-    }
-    case 'importBrowserData': {
-      if (!browserImportDirectories.has(args.directory) || typeof args.bookmarks !== 'boolean' || typeof args.history !== 'boolean' ||
-          (!args.bookmarks && !args.history)) throw Error('请选择资料目录和要导入的数据。');
-      const result = await importChromiumProfile(args.directory, { bookmarks: args.bookmarks, history: args.history });
-      const [saved, visits] = await Promise.all([
-        result.bookmarks.length ? library.importBookmarks(path.basename(args.directory) + ' · 已导入书签', result.bookmarks) : { count: 0 },
-        result.history.length ? browserHistory.importVisits(result.history) : 0,
-      ]);
-      return { bookmarks: saved.count, history: visits, sites: result.sites, issues: result.issues, truncated: result.truncated };
-    }
     case 'libraryRemoveExtension': return library.removeExtension(args.id);
     case 'libraryDetachExtension': return library.detachExtension(args.id, args.profileId);
+    case 'libraryBatchAssign': return library.batchAssign(args);
     case 'libraryApply': {
       if (!['extension', 'bookmarks'].includes(args.kind) || !Array.isArray(args.targets) ||
           args.targets.some(id => !id || !profiles.get(id) || profileChanges.has(id)) ||
           (args.source && (!profiles.get(args.source) || profileChanges.has(args.source)))) {
-        throw Error('请选择可用的 Profile。');
+        throw Error('请选择可用的本机 Profile。');
       }
       return library.apply({ ...args, targets: [...new Set(args.targets)] });
     }
-    case 'libraryConfigure': {
-      if (args.profileId !== undefined && (!profiles.get(args.profileId) || profileChanges.has(args.profileId))) {
-        throw Error('请选择可用的 Profile。');
-      }
-      return library.configure(args, result => {
-        activityLog?.record({ source: 'desktop', action: 'librarySync', phase: 'finished',
-          status: result.failures.length ? 'partial' : 'completed', profileId: result.sourceProfileId,
-          detail: 'settings=' + result.updatedKeys + ' · profiles=' + result.synced.length + ' · failed=' + result.failures.length });
-        if (!quitting) emit('libraryConfigured', result);
-      });
-    }
-    case 'librarySyncNow': {
-      const result = await library.syncNow({ extensionId: args.extensionId });
-      activityLog?.record({ source: 'desktop', action: 'librarySync', phase: 'finished',
-        status: result.failures.length ? 'partial' : 'completed', profileId: result.sourceProfileId,
-        detail: 'settings=' + result.updatedKeys + ' · profiles=' + result.synced.length + ' · failed=' + result.failures.length });
-      return result;
-    }
-    case 'activeExtensions': return library.active(entryFor(args.id).profileId);
-    case 'extensionPopup': return library.popup(args.extensionId, entryFor(args.id).profileId, profile => extensionWindow(profile, true));
     case 'extensionStatus': {
-      const entry = windows.get(args.id);
-      return entry ? library.extensionStatus(entry.profileId) : [];
+      const pid = args.profileId || windows.get(args.id)?.profileId;
+      return pid && !isBitProfileId(pid) ? library.extensionStatus(pid) : [];
     }
     case 'bookmarks': return library.bookmarks();
     case 'bookmarkAdd': {
@@ -1822,7 +2036,6 @@ async function handleShellRequest(action, args) {
       return true;
     }
     case 'bookmarkRemove': return library.removeBookmark(args.bookmarkId);
-    case 'browserHistory': return browserHistory.list(args);
     case 'openNpcWebsite': return shell.openExternal('https://www.npctech.site/');
     case 'openExtensionSource': {
       const sources = {
@@ -1842,6 +2055,9 @@ async function handleShellRequest(action, args) {
       if (args.source && (!profiles.get(args.source) || profileChanges.has(args.source))) throw Error('找不到可用的来源 Profile。');
       const profile = action === 'profileCreate' ? await profiles.create(args.name)
         : action === 'profileRename' ? await profiles.rename(args.id, args.name) : await profiles.setDefault(args.id);
+      if (action === 'profileCreate' && args.patch) {
+        await profiles.updateMeta(profile.id, args.patch);
+      }
       if (action === 'profileCreate' && args.source) {
         try { await library.inherit(args.source, profile.id); }
         catch (error) {
@@ -1853,78 +2069,18 @@ async function handleShellRequest(action, args) {
       emit('state', publicState());
       return profile;
     }
-    case 'clearProfileCache': {
-      if (!profiles.get(args.id) || !args.id) throw Error('请选择有效的 Profile。');
-      if ([...windows.values()].some(entry => entry.profileId === args.id && backgroundOwns(entry.id))) {
-        throw Error('此 Profile 正在运行任务，请等任务结束后清除缓存。');
-      }
-      const profileSession = session.fromPartition(profilePartition(args.id));
-      await profileSession.clearCache();
-      await profileSession.clearCodeCaches({});
-      return { ok: true };
-    }
-    case 'passwordList':
-    case 'passwordSave':
-    case 'passwordRead':
-    case 'passwordRemove': {
-      const { profileId, id } = args;
-      if (!profileId || !profiles.get(profileId)) throw Error('请选择有效的 Profile。');
-      if (action === 'passwordList') return vault.list(profileId);
-      if (action === 'passwordSave') return vault.save(args);
-      if (action === 'passwordRead') return vault.read(profileId, id);
-      return vault.remove(profileId, id);
-    }
-    case 'passwordFill': {
-      const entry = entryFor(args.id);
-      return withWindow(entry, async () => {
-        if (activeId !== entry.id || backgroundOwns(entry.id)) throw Error('请先打开对应网页并结束当前任务。');
-        const page = entry.view.webContents;
-        const credential = await vault.read(entry.profileId, args.passwordId, page.getURL());
-        if (!credential) throw Error('当前网站或 Profile 与这条登录资料不匹配。');
-        const result = await fillSavedLogin(page, credential);
-        if (!result.ok) throw Error('当前页面没有能安全识别的登录表单。');
-        return { ok: true };
-      });
-    }
     case 'toggleCollection': {
       const entry = entryFor(args.id);
       return setProfileMode(entry.profileId, entry.collectionEnabled ? 'realtime' : 'collection');
-    }
-    case 'onePasswordLogin': {
-      const entry = entryFor(args.id);
-      return withWindow(entry, () => {
-        if (activeId !== entry.id || !pageOrigin(entry.view.webContents.getURL())) throw Error('请先打开需要登录的网站。');
-        if (backgroundOwns(entry.id) || entry.finishingVerification) throw Error('请先等当前任务结束。');
-        if (entry.privateLogin) return { ready: true };
-        stopVerificationObservation(entry);
-        entry.privateLogin = true;
-        entry.agentPageWait?.abort(Error('此标签正在等待你登录。'));
-        entry.agentPageWait = undefined;
-        diagnosticInputTabs.add(entry);
-        entry.thumbnail = undefined;
-        emit('previewCleared', { id: entry.id });
-        entry.handoff.request('请在这个标签中登录，再交还给 Agent。');
-        const feed = entry.feed;
-        entry.feed = undefined;
-        void feed?.stop().catch(() => {});
-        entry.pageErrors?.stop();
-        report(entry, { status: 'waiting', realtimeActive: false });
-        return { ready: true };
-      });
     }
     case 'manual': {
       const entry = entryFor(args.id);
       if (!entry.privateLogin && entry.handoff.verification?.observation === 'expired') return false;
       return completeVerification(entry);
     }
-    case 'surfaceInput': {
-      const entry = entryFor(args.id);
-      if (['keyDown', 'text'].includes(args.event?.type)) diagnosticInputTabs.add(entry);
-      return surfaceInput(entry, args.event);
-    }
     case 'openDownload': {
-      const download = entryFor(args.id).download;
-      if (download) shell.showItemInFolder(download.path);
+      const dl = entryFor(args.id).download;
+      if (dl?.path) shell.showItemInFolder(dl.path);
       return;
     }
     case 'address': return dispatch('act', { id: args.id, type: 'navigate', url: addressUrl(args.input) }, 'human');
@@ -1944,58 +2100,6 @@ function revealHost() {
   if (host.isMinimized()) host.restore();
   host.show();
   host.focus();
-  updateView();
-}
-
-function defaultBrowserStatus() {
-  const supported = ['win32', 'darwin'].includes(process.platform);
-  const isDefault = supported && app.isPackaged && ['http', 'https'].every(protocol =>
-    process.platform === 'win32'
-      ? app.isDefaultProtocolClient(protocol, process.execPath, ['--open-url'])
-      : app.isDefaultProtocolClient(protocol));
-  return { supported, isDefault };
-}
-
-async function openDefaultBrowserSettings() {
-  const state = defaultBrowserStatus();
-  if (!state.supported || state.isDefault) return state;
-  if (!app.isPackaged) throw Error('请先安装 TaskMaster Desktop，再把它设为默认浏览器。');
-  if (process.platform === 'win32') {
-    const settings = 'ms-settings:defaultapps';
-    await shell.openExternal(settings + '?registeredAppUser=TaskMaster%20Desktop').catch(() => shell.openExternal(settings));
-    return { ...state, instruction: '在系统设置中选择 TaskMaster Desktop，再点「设为默认值」。' };
-  }
-  await shell.openExternal('x-apple.systempreferences:com.apple.Desktop-Settings.extension')
-    .catch(() => shell.openExternal('x-apple.systempreferences:'));
-  return { ...state, instruction: '在「系统设置 → 桌面与程序坞 → 默认网页浏览器」中选择 TaskMaster Desktop。' };
-}
-
-function enqueueSystemLink(raw) {
-  const url = systemWebLink(raw);
-  if (!url || systemLinks.length >= 32) return false;
-  systemLinks.push(url);
-  void openSystemLinks();
-  return true;
-}
-
-async function openSystemLinks() {
-  if (!systemLinkReady || openingSystemLinks || quitting) return;
-  openingSystemLinks = true;
-  try {
-    while (systemLinks.length && !quitting) {
-      const url = systemLinks.shift();
-      revealHost();
-      try {
-        const tab = await createWindow({ url, profileId: profiles.list().defaultId, waitForLoad: false });
-        selectWindow(tab.id);
-        emit('focusWindow', { id: tab.id });
-      } catch {
-        emit('error', '无法在默认 Profile 打开外部链接，请检查 Profile 的网络设置后重试。');
-      }
-    }
-  } finally {
-    openingSystemLinks = false;
-  }
 }
 
 function startTray() {
@@ -2004,8 +2108,9 @@ function startTray() {
   tray.setToolTip(app.getName());
   tray.setContextMenu(Menu.buildFromTemplate([
     { label: `打开 ${app.getName()}`, click: revealHost },
+    { label: '铺排全部运行窗口', click: () => void chromeProvider?.tileRunningWindows(getWorkAreaForHost()) },
     { type: 'separator' },
-    { label: '退出并保存断点', click: () => app.quit() }
+    { label: '退出并保存断点', click: () => app.quit() },
   ]));
   tray.on('click', revealHost);
 }
@@ -2013,8 +2118,10 @@ function startTray() {
 async function start() {
   activityLog = createActivityLog(dataPath('activity-logs'));
   process.on('uncaughtExceptionMonitor', error => {
-    activityLog.record({ source: 'system', action: 'uncaughtException', phase: 'event', status: 'failed',
-      code: identifier(error?.code) || identifier(error?.name) || 'uncaught_exception', detail: errorLocation(error) });
+    activityLog.record({
+      source: 'system', action: 'uncaughtException', phase: 'event', status: 'failed',
+      code: identifier(error?.code) || identifier(error?.name) || 'uncaught_exception', detail: errorLocation(error),
+    });
   });
   activityLog.record({ source: 'system', action: 'startup', phase: 'started', status: 'started', detail: 'version=' + app.getVersion() });
   await mkdir(app.getPath('userData'), { recursive: true });
@@ -2023,51 +2130,78 @@ async function start() {
     await mkdir(testDownloads, { recursive: true });
     app.setPath('downloads', testDownloads);
   }
+
+  appSettings = { ...appSettings, ...(await readJson(dataPath('app-settings.json'), {})) };
+  const storedBit = await readJson(dataPath('bitbrowser-config.json'), {});
+  const bitToken = decryptSecret(storedBit.encryptedToken);
+  bitConfig = {
+    enabled: Boolean(storedBit.enabled),
+    baseUrl: storedBit.baseUrl || 'http://127.0.0.1:54345',
+    hasToken: Boolean(bitToken),
+    maxConcurrentWindows: Number.isInteger(storedBit.maxConcurrentWindows) ? storedBit.maxConcurrentWindows : 8,
+    keepOpenIds: Array.isArray(storedBit.keepOpenIds) ? storedBit.keepOpenIds : [],
+    keepOpenGroups: Array.isArray(storedBit.keepOpenGroups) ? storedBit.keepOpenGroups : [],
+  };
+
+  chromeDetection = await locateChrome({ customPath: appSettings.customChromePath || undefined });
+  chromeProvider = new NativeChromeProvider({
+    userDataRoot: app.getPath('userData'),
+    downloadsRoot: path.join(app.getPath('downloads'), 'TaskMaster'),
+    customChromePath: appSettings.customChromePath || undefined,
+    getManagerBounds: getManagerBoundsForChrome,
+    getWorkArea: getWorkAreaForHost,
+    allowLoopbackProxy: isSmoke,
+  });
+  chromeProvider.on('profile-closed', () => {
+    if (!quitting) emit('state', publicState());
+  });
+
+  bitBrowser = new BitBrowserProvider({
+    baseUrl: bitConfig.baseUrl,
+    apiToken: bitToken,
+    maxConcurrentWindows: bitConfig.maxConcurrentWindows,
+  });
+  bitBrowser.configure({
+    keepOpenIds: bitConfig.keepOpenIds,
+    keepOpenGroups: bitConfig.keepOpenGroups,
+  });
+  bitBrowser.on('profile-closed', () => {
+    if (!quitting) emit('state', publicState());
+  });
+
   await serveDemo();
   profiles = await loadProfiles(dataPath('profiles.json'));
   profileProxies = await loadProfileProxies(dataPath('profile-proxies.json'), safeStorage, {
-    sessionFor: profileSession, allowLoopback: isSmoke, requestExit: requestProfileExit,
-    ...(isSmoke && { exitUrl: 'http://taskmaster-profile-proxy.test/exit-trace' }),
+    allowLoopback: isSmoke,
+    allowAuthenticatedSocks5: true,
     onStatusChange: () => emit('profiles', publicProfiles()),
   });
-  app.on('login', (event, contents, details, authInfo, respond) => {
-    const credentials = profileProxies.credentialsFor(contents?.session, details, authInfo);
-    if (!credentials) return;
-    event.preventDefault();
-    respond(credentials.username, credentials.password);
+
+  library = await openBrowserLibrary({
+    filename: dataPath('browser-library.json'),
+    root: dataPath('extensions'),
+    chromeProvider,
+    isProfileOpen: id => Boolean(chromeProvider.getInstance(id)),
   });
-  browserHistory = await loadBrowserHistory(dataPath('browser-history.json'), {
-    onWriteError: error => activityLog.record({ source: 'system', action: 'browserHistory.save', phase: 'finished',
-      status: 'failed', code: identifier(error?.code) }),
-  });
-  vault = await loadPasswordVault(dataPath('passwords.json'), safeStorage);
-  extensionDebugger = createExtensionDebugger({ ipcMain, tabs: () => windows.values(),
-    canControl: entry => windows.get(entry.id) === entry && !entry.closingTab && !entry.privateLogin &&
-      !entry.handoff.verification && !backgroundOwns(entry.id),
-    run: (entry, command) => withWindow(entry, () => {
-      wakeTab(entry);
-      return entry.engine.enqueue(command);
-    }),
-  });
-  library = await openBrowserLibrary({ filename: dataPath('browser-library.json'), root: dataPath('extensions'),
-    profileSession, isProfileOpen: id => [...windows.values()].some(entry => entry.profileId === id),
-    createSettingsWindow: extensionWindow });
   extensionCatalog = createExtensionCatalog(library);
   chromeStore = createChromeStore(library);
+
   const saved = isSmoke ? undefined : await readJson(dataPath('windows.json'));
   const existing = (saved || []).filter(record => typeof record?.id === 'string' && /^[a-f\d-]{36}$/i.test(record.id));
   await profiles.ensureLegacy(existing);
+  for (const record of existing) {
+    closedTabs.set(record.id, { ...record, profileId: record.profileId || record.id, closed: true });
+  }
+
   Menu.setApplicationMenu(null);
   host = new BrowserWindow({
-    width: 1370, height: 900, minWidth: 900, minHeight: 640, show: false, backgroundColor: '#ffffff',
-    paintWhenInitiallyHidden: true, icon: path.join(__dirname, 'app-icon.png'),
-    webPreferences: { preload: path.join(__dirname, 'preload.cjs'), sandbox: true, contextIsolation: true, nodeIntegration: false,
-      backgroundThrottling: false }
+    width: 1240, height: 820, minWidth: 880, minHeight: 600, show: false, backgroundColor: '#f8fafc',
+    icon: path.join(__dirname, 'app-icon.png'),
+    webPreferences: {
+      preload: path.join(__dirname, 'preload.cjs'),
+      sandbox: true, contextIsolation: true, nodeIntegration: false, backgroundThrottling: false,
+    },
   });
-  host.on('hide', updateView);
-  host.on('minimize', updateView);
-  host.on('show', updateView);
-  host.on('restore', updateView);
   host.on('close', event => {
     if (!quitting && tray && !tray.isDestroyed()) {
       event.preventDefault();
@@ -2076,78 +2210,69 @@ async function start() {
   });
   if (!isSmoke) startTray();
   host.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
-  host.webContents.on('before-input-event', workspaceShortcut);
   host.webContents.on('will-navigate', event => event.preventDefault());
+
   ipcMain.handle('taskmaster:shell', (event, action, args = {}) => {
     if (event.sender !== host.webContents || event.senderFrame !== host.webContents.mainFrame) {
       throw Error('无效的软件请求。');
     }
     return shellRequest(action, args);
   });
-  jobs = new JobManager({ root: dataPath('jobs'), getWindow: id => windows.get(id),
-    openFeed: acquireJobFeed, onChange: backgroundChanged, onAction: ({ jobId, windowId, ...step }) => {
+
+  jobs = new JobManager({
+    root: dataPath('jobs'),
+    getWindow: id => windows.get(id),
+    openFeed: acquireJobFeed,
+    onChange: backgroundChanged,
+    onAction: ({ jobId, windowId, ...step }) => {
       const entry = windows.get(windowId);
       if (entry && privateDiagnosticAction(step.type)) diagnosticInputTabs.add(entry);
       failureDiagnostics.note('job:' + jobId, step);
-    } });
-  crawlBrowser = new CrawlBrowserPool();
-  crawls = new CrawlManager({
-    root: dataPath('crawler'), getWindow: id => windows.get(id), onChange: backgroundChanged,
-    browserPage: details => crawlBrowser.page(details)
+    },
   });
+
+  crawlBrowser = new ChromeCrawlBrowserPool({ chromeProvider });
+  crawls = new CrawlManager({
+    root: dataPath('crawler'),
+    getWindow: id => windows.get(id),
+    onChange: backgroundChanged,
+    browserPage: details => crawlBrowser.page(details),
+  });
+
+  // OS sleep/unlock resilience (#18): probe all active CDP sessions after system resume.
+  powerMonitor.on('resume', () => {
+    void chromeProvider.probeAllConnections().then(() => {
+      if (!quitting) emit('state', publicState());
+    }).catch(() => {});
+  });
+
   await host.loadFile(path.join(__dirname, 'index.html'));
-  if (!saved) {
-    try { await createWindow({ title: '销售报表演示', url: '@demo' }); }
-    catch (error) {
-      if (error.code !== 'profile_proxy_unavailable') throw error;
-      emit('error', error.message);
-    }
+
+  // Auto-sync BitBrowser read-only profile catalog in background if enabled.
+  if (bitConfig.enabled && !isSmoke) {
+    void bitBrowser.listProfiles().then(list => {
+      bitProfiles = list;
+      if (!quitting) emit('state', publicState());
+    }).catch(() => {});
   }
-  else {
-    const unavailableProxies = new Set();
-    for (const record of existing) {
-      const tab = { ...record, profileId: record.profileId || record.id };
-      if (tab.closed || unavailableProxies.has(tab.profileId)) { closedTabs.set(tab.id, { ...tab, closed: true }); continue; }
-      try { await createWindow({ ...tab, restore: true }); }
-      catch (error) {
-        if (error.code !== 'profile_proxy_unavailable') throw error;
-        unavailableProxies.add(tab.profileId);
-        closedTabs.set(tab.id, { ...tab, closed: true });
-        emit('error', error.message);
-      }
-    }
-    if (unavailableProxies.size) saveWindows();
-  }
-  gateway = await startGateway({ dispatch, onClientActivity: recordAgentActivity, onRejected: logRejectedCommand,
-    endpointFile: process.env.TASKMASTER_ENDPOINT_FILE || dataPath('endpoint.json') });
+
+  gateway = await startGateway({
+    dispatch,
+    onClientActivity: recordAgentActivity,
+    onRejected: logRejectedCommand,
+    endpointFile: process.env.TASKMASTER_ENDPOINT_FILE || dataPath('endpoint.json'),
+  });
   activityLog.record({ source: 'system', action: 'startup', phase: 'finished', status: 'completed' });
   emit('state', publicState());
-  systemLinkReady = true;
-  void openSystemLinks();
   if (!isSmoke && !backgroundStart) host.show();
-  setTimeout(() => refreshPreview(windows.values().next().value), 350);
-  previewTimer = setInterval(() => {
-    const idleBefore = performance.now() - BACKGROUND_IDLE_MS;
-    for (const entry of windows.values()) {
-      const page = entry.view.webContents;
-      if (entry.id === activeId || entry.lastUsed >= idleBefore || entry.idleThrottled || entry.queuedOperations ||
-          entry.pageWaits || entry.downloads || entry.handoff.verification || entry.surfaceLeases || backgroundOwns(entry.id) ||
-          !page || page.isDestroyed() || page.isLoadingMainFrame()) continue;
-      page.setBackgroundThrottling(true);
-      entry.idleThrottled = true;
-    }
-    if (activeId) return;
-    const items = [...windows.values()].filter(entry => !entry.temporaryProfile);
-    if (items.length) refreshPreview(items[previewIndex++ % items.length]);
-  }, 2200);
-  previewTimer.unref();
+
   if (isSmoke) {
     const { smoke } = require('../test/desktop-smoke.cjs');
-    host.showInactive();
-    await smoke({ host, windows, dispatch, createWindow, shellRequest, demoBase, demoStats, gateway });
+    await smoke({ host, windows, dispatch, createWindow, shellRequest, demoBase, demoStats, gateway, chromeProvider, bitBrowser });
     app.quit();
   }
 }
+
 app.on('before-quit', event => {
   if (quitting) return;
   event.preventDefault();
@@ -2155,8 +2280,7 @@ app.on('before-quit', event => {
   activityLog?.record({ source: 'system', action: 'shutdown', phase: 'started', status: 'started' });
   updateSuspendBlocker();
   tray?.destroy();
-  userAgentLab.close();
-  clearInterval(previewTimer);
+
   const feedStops = [];
   for (const entry of windows.values()) {
     clearTimeout(entry.activityTimer);
@@ -2166,42 +2290,47 @@ app.on('before-quit', event => {
     if (entry.feed) feedStops.push(entry.feed.stop());
     entry.pageErrors?.stop();
   }
-  Promise.allSettled([jobs?.close(), crawls?.close(), gateway?.close(), library?.flush({ syncOpen: true }),
-    browserHistory?.flush(), stateWrite, ...feedStops]).finally(async () => {
+
+  // IMPORTANT (#3): detach BitBrowser CDP sockets cleanly WITHOUT killing user's BitBrowser windows!
+  bitBrowser?.detachAll();
+
+  Promise.allSettled([
+    jobs?.close(),
+    crawls?.close(),
+    gateway?.close(),
+    library?.flush?.({ syncOpen: true }),
+    stateWrite,
+    ...feedStops,
+  ]).finally(async () => {
     crawlBrowser?.close();
     demo?.close();
-    for (const entry of windows.values()) {
-      const page = entry.view.webContents;
-      if (page && !page.isDestroyed()) page.close();
-      disposeQuietHost(entry);
-    }
-    for (const auxiliary of quietHosts) if (!auxiliary.isDestroyed()) auxiliary.destroy();
+    await chromeProvider?.shutdownAll().catch(() => {});
     if (activityLog) {
       activityLog.record({ source: 'system', action: 'shutdown', phase: 'finished', status: 'completed' });
-      await Promise.race([activityLog.flush().catch(() => {}), new Promise(resolve => {
-        setTimeout(resolve, 1500).unref();
-      })]);
+      await Promise.race([
+        activityLog.flush().catch(() => {}),
+        new Promise(resolve => { setTimeout(resolve, 1500).unref(); }),
+      ]);
     }
     app.quit();
   });
 });
+
 app.on('window-all-closed', () => app.quit());
-const systemLinkArg = process.argv.indexOf('--open-url');
-const startupLink = systemLinkArg === -1 ? undefined : systemWebLink(process.argv[systemLinkArg + 1]);
-if (app.requestSingleInstanceLock({ startupLink })) {
-  if (startupLink) enqueueSystemLink(startupLink);
-  app.on('open-url', (event, url) => {
-    event.preventDefault();
-    enqueueSystemLink(url);
-  });
-  app.on('second-instance', (_event, argv, _workingDirectory, launch) => {
-    if (!enqueueSystemLink(launch?.startupLink) && !argv.includes('--background')) revealHost();
+
+if (app.requestSingleInstanceLock()) {
+  app.on('second-instance', (_event, argv) => {
+    if (!argv.includes('--background')) revealHost();
   });
   app.whenReady().then(start).catch(async error => {
-    activityLog?.record({ source: 'system', action: 'startup', phase: 'finished', status: 'failed',
-      code: identifier(error?.code) || 'startup_failed' });
+    activityLog?.record({
+      source: 'system', action: 'startup', phase: 'finished', status: 'failed',
+      code: identifier(error?.code) || 'startup_failed',
+    });
     await activityLog?.flush().catch(() => {});
     console.error(error);
     app.exit(1);
   });
-} else app.quit();
+} else {
+  app.quit();
+}

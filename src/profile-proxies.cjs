@@ -389,6 +389,16 @@ async function loadProfileProxies(filename, safeStorage, { sessionFor, allowLoop
       }
       return { rotated: true, liveHotSwap: false, upstream: { scheme: upstream.scheme, host: upstream.host, port: upstream.port } };
     },
+    recordBridgeEgress(profileId, exit) {
+      let workspace = workspaces.get(profileId);
+      if (!workspace) {
+        workspace = { endpoint: null, secret: find(store.get(), profileId)?.secret ?? null, egressStatus: 'inactive' };
+        workspaces.set(profileId, workspace);
+      }
+      workspace.egress = exit?.ok ? { ip: exit.ip, country: exit.country } : null;
+      workspace.egressStatus = exit?.ok ? 'ready' : 'unavailable';
+      notify(profileId);
+    },
     // Bulk save static proxies with per-row target profileId + hot-update running bridges.
     async saveBatchStatic(assignments = [], chromeProvider = null) {
       const saved = [];

@@ -45,9 +45,6 @@
       "test/settings-navigation-smoke.cjs",
       "test/concurrency-smoke.cjs",
       "test/form-batch-smoke.cjs",
-      "test/extension-debugger-smoke.cjs",
-      "test/browser-chrome-smoke.cjs",
-      "test/browser-import-smoke.cjs",
       "test/profile-proxy-smoke.cjs",
       "package.json"
     ],
@@ -64,21 +61,13 @@
       "target": "dmg",
       "category": "public.app-category.productivity",
       "artifactName": "TaskMaster-Desktop-${version}-mac-${arch}.${ext}",
-      "protocols": [
-        {
-          "name": "site.npctech.taskmaster.desktop",
-          "schemes": ["http", "https"],
-          "role": "Viewer"
-        }
-      ],
       "identity": "-",
       "entitlements": "build/entitlements.mac.plist",
       "entitlementsInherit": "build/entitlements.mac.plist"
     },
     "nsis": {
       "oneClick": true,
-      "perMachine": false,
-      "include": "build/default-browser.nsh"
+      "perMachine": false
     }
   },
   "dependencies": {
