@@ -46,12 +46,25 @@
     }
   }
 
-  // --- Robot 3-state indicator ---
+  const TAB_TITLES = {
+    profiles: '环境列表',
+    bitbrowser: '比特浏览器',
+    proxies: '网络代理',
+    extensions: '扩展插件',
+    passwords: '密码迁移',
+    jobs: '任务与宏',
+    settings: '设置与日志',
+  };
+
+  // --- Robot 3-state indicator & clean workspace status ---
   function updateRobotAndHeader() {
     const d = state.data;
     if (!d) return;
-    const verifying = (d.windows || []).filter(w => Boolean(w.verification));
-    const collecting = (d.profiles || []).some(p => p.mode === 'collection' && p.open);
+    const wins = d.windows || [];
+    const profiles = d.profiles || [];
+    const verifying = wins.filter(w => Boolean(w.verification));
+    const collecting = profiles.some(p => p.mode === 'collection' && p.open);
+    const runningProfiles = profiles.filter(p => p.open).length;
     const robot = $('robotBadge');
     robot.classList.remove('state-realtime', 'state-collection', 'state-verification');
     if (verifying.length) {
@@ -62,38 +75,48 @@
       robot.title = '批量采集模式运行中';
     } else {
       robot.classList.add('state-realtime');
-      robot.title = '实时智能模式就绪';
+      robot.title = '智能模式就绪';
     }
 
     const ch = d.chrome || {};
     const chromeChip = $('chromeChip');
+    const shortVer = String(ch.selected?.version || '').split('.')[0];
     if (ch.available && ch.selected) {
-      chromeChip.textContent = `Chrome ${ch.selected.version || ''}`.trim();
-      chromeChip.className = 'pill pill-green';
-      $('engineSummary').textContent = `真实 Chrome CDP 双引擎 · 运行中 ${(d.windows || []).length} 标签`;
+      chromeChip.textContent = shortVer ? `Chrome ${shortVer}` : 'Chrome 就绪';
+      chromeChip.className = 'metric-chip is-ok';
+      $('engineSummary').textContent = shortVer ? `Chrome ${shortVer} · 就绪` : '本机引擎就绪';
     } else {
-      chromeChip.textContent = '未检测到 Chrome（纯比特模式）';
-      chromeChip.className = 'pill pill-amber';
-      $('engineSummary').textContent = '纯比特模式 / 可在设置指定本机 Chrome';
+      chromeChip.textContent = '未装 Chrome';
+      chromeChip.className = 'metric-chip is-warn';
+      $('engineSummary').textContent = '纯比特模式';
     }
 
     const bit = d.bitbrowser || {};
     const bitChip = $('bitChip');
     if (bit.enabled) {
-      bitChip.textContent = `比特 ${bit.syncedCount || 0} 窗口 (${bit.connectedCount || 0} 连接)`;
-      bitChip.className = 'pill pill-purple';
+      bitChip.textContent = `比特 ${bit.syncedCount || 0}`;
+      bitChip.className = 'metric-chip is-purple';
     } else {
-      bitChip.textContent = '比特桥接未启用';
-      bitChip.className = 'pill pill-muted';
+      bitChip.textContent = '比特未启用';
+      bitChip.className = 'metric-chip';
     }
 
     if (d.memory) {
-      $('memChip').textContent = `可用内存 ${Math.round(d.memory.freeMB / 1024 * 10) / 10} GB`;
+      $('memChip').textContent = `内存 ${Math.round(d.memory.freeMB / 1024 * 10) / 10}G`;
+    }
+
+    // Topbar running summary badge
+    const runPill = $('runningSummaryPill');
+    if (runningProfiles > 0) {
+      runPill.textContent = `运行中 ${runningProfiles}`;
+      runPill.hidden = false;
+    } else {
+      runPill.hidden = true;
     }
 
     // Nav counts
-    $('navProfileCount').textContent = String((d.profiles || []).length);
-    const bitCount = (d.profiles || []).filter(p => p.provider === 'bitbrowser').length;
+    $('navProfileCount').textContent = String(profiles.length);
+    const bitCount = profiles.filter(p => p.provider === 'bitbrowser').length;
     $('navBitCount').textContent = String(bitCount);
     $('navBitCount').hidden = bitCount === 0;
     const activeJobs = (d.jobs || []).filter(j => ['queued', 'running', 'stopping'].includes(j.status)).length;
@@ -111,8 +134,8 @@
       item.className = 'verify-item';
       item.innerHTML = `
         <span><strong>${escapeHtml(win.profileName || win.title)}</strong> · ${escapeHtml(win.verification?.reason || '需要人工验证')}</span>
-        <button class="btn btn-xs btn-secondary" data-vfocus="${escapeHtml(win.id)}" type="button">拉到前台</button>
-        <button class="btn btn-xs btn-primary" data-vdone="${escapeHtml(win.id)}" type="button">我已完成验证</button>
+        <button class="btn btn-xs btn-secondary" data-vfocus="${escapeHtml(win.id)}" type="button">置顶查看</button>
+        <button class="btn btn-xs btn-primary" data-vdone="${escapeHtml(win.id)}" type="button">已完成验证</button>
       `;
       vList.appendChild(item);
     }
@@ -121,13 +144,13 @@
   function renderAgents() {
     const feed = $('agentFeed');
     if (!state.agents.length) {
-      feed.innerHTML = '<div class="muted-text">暂无 MCP Agent 连接</div>';
+      feed.innerHTML = '<div class="agent-empty">等待本机 Agent 接入</div>';
       return;
     }
-    feed.innerHTML = state.agents.slice(0, 6).map(a => `
+    feed.innerHTML = state.agents.slice(0, 5).map(a => `
       <div class="agent-row">
         <strong>${escapeHtml(a.name || 'Agent')}</strong>
-        <span>${escapeHtml(a.action || 'idle')} · ${escapeHtml(a.profileName || a.phase || '')}</span>
+        <span>${escapeHtml(a.action || '空闲')} ${a.profileName ? '· ' + escapeHtml(a.profileName) : ''}</span>
       </div>
     `).join('');
   }
@@ -169,65 +192,117 @@
     sel.value = groups.includes(prev) ? prev : '';
   }
 
+  function buildMoreMenuHtml(p, { isBit, firstWin, occupied }) {
+    const items = [];
+    if (!isBit) {
+      items.push(`<button class="more-menu-item" data-pedit="${escapeHtml(p.id)}" type="button">编辑环境</button>`);
+    }
+    items.push(
+      `<button class="more-menu-item" data-pmode="${escapeHtml(p.id)}" data-nextmode="${p.mode === 'collection' ? 'realtime' : 'collection'}" type="button">${p.mode === 'collection' ? '切换为实时模式' : '切换为采集模式'}</button>`
+    );
+    if (firstWin) {
+      items.push(`<button class="more-menu-item" data-plock="${escapeHtml(firstWin.id)}" type="button">${firstWin.humanLock ? '解除人工接管锁' : '开启人工接管锁'}</button>`);
+    }
+    if (p.open) {
+      items.push(`<button class="more-menu-item" data-psitetools="${escapeHtml(p.id)}" type="button">登录态巡检与清站</button>`);
+    }
+    if (!isBit) {
+      items.push(`<button class="more-menu-item" data-protate="${escapeHtml(p.id)}" type="button">热换动态 IP</button>`);
+      items.push(`<button class="more-menu-item" data-pclone="${escapeHtml(p.id)}" type="button">纯净克隆环境</button>`);
+    }
+    if (isBit) {
+      items.push(`<button class="more-menu-item" data-bkeep="${escapeHtml(p.id)}" data-keepval="${p.keepOpenAfterTask ? '0' : '1'}" type="button">${p.keepOpenAfterTask ? '取消任务后常驻' : '设为任务后常驻'}</button>`);
+      items.push(`<button class="more-menu-item" data-battach="${escapeHtml(p.id)}" type="button">热挂载已有标签页</button>`);
+    }
+    if (occupied) {
+      items.push('<div class="more-menu-sep"></div>');
+      items.push(`<button class="more-menu-item is-danger" data-prelease="${escapeHtml(p.id)}" type="button">释放 Agent 占用</button>`);
+    }
+    return `
+      <details class="card-more">
+        <summary title="更多操作" aria-label="更多操作">···</summary>
+        <div class="more-menu">${items.join('')}</div>
+      </details>`;
+  }
+
   function renderProfiles() {
     refreshGroupFilterOptions();
     const list = filteredProfiles();
     const wins = state.data?.windows || [];
     const container = $('profilesContainer');
+    const hasSelection = state.selectedIds.size > 0;
 
     // Batch bar
-    $('batchBar').hidden = state.selectedIds.size === 0;
+    $('batchBar').hidden = !hasSelection;
     $('batchCount').textContent = String(state.selectedIds.size);
 
     if (!list.length) {
       container.className = '';
-      container.innerHTML = '<div class="card muted-text">没有匹配的 Profile。可以点击右上角「+ 新建 Profile」或在「比特浏览器桥接」同步已有窗口。</div>';
+      container.innerHTML = `
+        <div class="empty-state">
+          <strong>暂无匹配的浏览器环境</strong>
+          <span>点击右上角「+ 新建环境」，或在左侧「比特浏览器」一键同步已有窗口</span>
+        </div>`;
       return;
     }
 
     if (state.viewMode === 'table') {
-      container.className = 'profiles-table-wrap';
+      container.className = 'profiles-table-wrap' + (hasSelection ? ' has-selection' : '');
       container.innerHTML = `
         <table class="data-table">
           <thead>
             <tr>
-              <th style="width:28px"></th>
-              <th>名称 / 分组</th>
+              <th style="width:36px"></th>
+              <th>环境名称</th>
               <th>引擎</th>
-              <th>状态 / 出口 IP</th>
+              <th>状态</th>
               <th>备注</th>
-              <th>操作</th>
+              <th class="col-right">操作</th>
             </tr>
           </thead>
           <tbody>
             ${list.map(p => {
               const pWins = wins.filter(w => w.profileId === p.id);
               const firstWin = pWins[0];
+              const verifying = pWins.some(w => Boolean(w.verification));
               const isBit = p.provider === 'bitbrowser';
+              const occupied = p.occupancy?.state === 'occupied';
+              const dotColor = p.color || (isBit ? '#7c3aed' : '#2563eb');
               const checked = state.selectedIds.has(p.id) ? 'checked' : '';
+              const statusBadge = verifying
+                ? '<span class="card-status is-verify">待验证</span>'
+                : p.open
+                  ? `<span class="card-status is-live">运行中${(p.tabCount || pWins.length || 1) > 1 ? ' · ' + (p.tabCount || pWins.length) + '页' : ''}</span>`
+                  : '<span class="muted-text" style="margin:0">未启动</span>';
               return `
                 <tr>
-                  <td><input type="checkbox" data-select-pid="${escapeHtml(p.id)}" ${checked}></td>
+                  <td><input class="card-checkbox" style="opacity:1" type="checkbox" data-select-pid="${escapeHtml(p.id)}" ${checked}></td>
                   <td>
-                    <strong>${escapeHtml(p.name)}</strong>
-                    ${p.group ? `<span class="pill pill-muted">${escapeHtml(p.group)}</span>` : ''}
+                    <div class="table-name-cell">
+                      <span class="card-dot" style="background:${escapeHtml(dotColor)}"></span>
+                      <strong>${escapeHtml(p.name)}</strong>
+                      ${p.group ? `<span class="pill pill-muted">${escapeHtml(p.group)}</span>` : ''}
+                    </div>
                   </td>
-                  <td>${isBit ? `<span class="pill pill-purple">比特 ${escapeHtml(p.coreVersion || '')}</span>` : '<span class="pill pill-blue">Chrome</span>'}</td>
+                  <td>${isBit ? `<span class="card-status is-bit">比特 ${escapeHtml(p.coreVersion || '')}</span>` : '<span class="card-status is-idle">Chrome</span>'}</td>
                   <td>
-                    ${p.open ? `<span class="pill pill-green">运行中 (${p.tabCount || pWins.length || 1})</span>` : '<span class="pill pill-muted">已停止</span>'}
-                    ${p.proxyExit?.ip ? `<span class="pill pill-blue">${escapeHtml(p.proxyExit.ip)}</span>` : ''}
-                    ${isBit && p.keepOpenAfterTask ? '<span class="pill pill-amber">常驻白名单</span>' : ''}
+                    <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+                      ${statusBadge}
+                      ${p.proxyExit?.ip ? `<span class="pill pill-blue">${escapeHtml(p.proxyExit.ip)}</span>` : ''}
+                      ${p.mode === 'collection' ? '<span class="pill pill-amber">采集</span>' : ''}
+                      ${isBit && p.keepOpenAfterTask ? '<span class="pill pill-amber">常驻</span>' : ''}
+                      ${occupied ? `<span class="pill pill-red">占用：${escapeHtml(p.occupancy.agentName)}</span>` : ''}
+                      ${firstWin?.humanLock ? '<span class="pill pill-red">人工锁</span>' : ''}
+                    </div>
                   </td>
-                  <td class="muted-text">${escapeHtml((p.notes || '').slice(0, 60))}</td>
-                  <td>
-                    <div class="btn-row" style="margin:0">
+                  <td class="table-notes-cell" title="${escapeHtml(p.notes || '')}">${escapeHtml(p.notes || '—')}</td>
+                  <td class="col-right">
+                    <div class="table-actions-cell">
                       ${p.open
                         ? `<button class="btn btn-xs btn-secondary" data-pfocus="${escapeHtml(p.id)}" type="button">置顶</button>
                            <button class="btn btn-xs btn-ghost" data-pclose="${escapeHtml(p.id)}" type="button">关闭</button>`
                         : `<button class="btn btn-xs btn-primary" data-popen="${escapeHtml(p.id)}" type="button">启动</button>`}
-                      ${firstWin ? `<button class="btn btn-xs ${firstWin.humanLock ? 'btn-danger' : 'btn-ghost'}" data-plock="${escapeHtml(firstWin.id)}" type="button">${firstWin.humanLock ? '解锁' : '人工锁'}</button>` : ''}
-                      ${!isBit ? `<button class="btn btn-xs btn-ghost" data-pedit="${escapeHtml(p.id)}" type="button">编辑</button>` : ''}
-                      ${isBit ? `<button class="btn btn-xs btn-ghost" data-bkeep="${escapeHtml(p.id)}" data-keepval="${p.keepOpenAfterTask ? '0' : '1'}" type="button">${p.keepOpenAfterTask ? '取消常驻' : '设为常驻'}</button>` : ''}
+                      ${buildMoreMenuHtml(p, { isBit, firstWin, occupied })}
                     </div>
                   </td>
                 </tr>`;
@@ -237,54 +312,61 @@
       return;
     }
 
-    container.className = 'profiles-grid';
+    container.className = 'profiles-grid' + (hasSelection ? ' has-selection' : '');
     container.innerHTML = list.map(p => {
       const pWins = wins.filter(w => w.profileId === p.id);
       const firstWin = pWins[0];
       const verifying = pWins.some(w => Boolean(w.verification));
       const isBit = p.provider === 'bitbrowser';
-      const stripeColor = p.color || (isBit ? '#7c3aed' : '#2563eb');
-      const checked = state.selectedIds.has(p.id) ? 'checked' : '';
+      const dotColor = p.color || (isBit ? '#7c3aed' : '#2563eb');
+      const isSelected = state.selectedIds.has(p.id);
+      const checked = isSelected ? 'checked' : '';
       const occupied = p.occupancy?.state === 'occupied';
+      const tabCount = p.tabCount || pWins.length || 1;
+
+      const rightStatus = verifying
+        ? '<span class="card-status is-verify">待验证</span>'
+        : p.open
+          ? `<span class="card-status is-live">运行中${tabCount > 1 ? ' · ' + tabCount + '页' : ''}</span>`
+          : isBit
+            ? `<span class="card-status is-bit">比特 ${escapeHtml(p.coreVersion || '')}</span>`
+            : '<span class="card-status is-idle">Chrome</span>';
+
+      const metaPills = [];
+      if (p.open && isBit) metaPills.push(`<span class="pill pill-purple">比特 ${escapeHtml(p.coreVersion || '')}</span>`);
+      if (p.group) metaPills.push(`<span class="pill pill-muted">${escapeHtml(p.group)}</span>`);
+      if (p.proxyExit?.ip) {
+        metaPills.push(`<span class="pill pill-blue" title="已验证出口 IP">${escapeHtml(p.proxyExit.ip)}${p.proxyExit.countryCode ? ' ' + escapeHtml(p.proxyExit.countryCode) : ''}</span>`);
+      }
+      if (p.mode === 'collection') metaPills.push('<span class="pill pill-amber">采集模式</span>');
+      if (isBit && p.keepOpenAfterTask) metaPills.push('<span class="pill pill-amber">常驻</span>');
+      if (occupied) metaPills.push(`<span class="pill pill-red">占用：${escapeHtml(p.occupancy.agentName)}</span>`);
+      if (firstWin?.humanLock) metaPills.push('<span class="pill pill-red">人工锁</span>');
+
+      const notesText = (p.notes || '').trim();
+
       return `
-        <article class="profile-card ${p.open ? 'is-running' : ''} ${verifying ? 'is-verifying' : ''}">
-          <div class="card-stripe" style="background:${escapeHtml(stripeColor)}"></div>
-          <div class="card-body">
-            <div class="card-top">
-              <div class="card-title-wrap">
-                <input type="checkbox" data-select-pid="${escapeHtml(p.id)}" ${checked}>
-                <span class="card-title" title="${escapeHtml(p.name)}">${escapeHtml(p.name)}</span>
-              </div>
-              <span class="pill ${isBit ? 'pill-purple' : 'pill-blue'}">${isBit ? `比特 ${escapeHtml(p.coreVersion || '')}` : 'Chrome'}</span>
+        <article class="profile-card ${p.open ? 'is-running' : ''} ${verifying ? 'is-verifying' : ''} ${isSelected ? 'is-selected' : ''}">
+          <div class="card-top">
+            <div class="card-title-wrap">
+              <input class="card-checkbox" type="checkbox" data-select-pid="${escapeHtml(p.id)}" ${checked}>
+              <span class="card-dot" style="background:${escapeHtml(dotColor)}"></span>
+              <span class="card-title" title="${escapeHtml(p.name)}">${escapeHtml(p.name)}</span>
             </div>
+            ${rightStatus}
+          </div>
 
-            <div class="card-meta">
-              ${p.open ? `<span class="pill pill-green">运行中 · ${p.tabCount || pWins.length || 1} 标签</span>` : '<span class="pill pill-muted">未启动</span>'}
-              ${p.group ? `<span class="pill pill-muted">${escapeHtml(p.group)}</span>` : ''}
-              <span class="pill ${p.mode === 'collection' ? 'pill-amber' : 'pill-muted'}">${p.mode === 'collection' ? '采集模式' : '实时模式'}</span>
-              ${p.proxyExit?.ip ? `<span class="pill pill-blue" title="已验证出口 IP">${escapeHtml(p.proxyExit.ip)}${p.proxyExit.countryCode ? ' ' + escapeHtml(p.proxyExit.countryCode) : ''}</span>` : ''}
-              ${isBit && p.keepOpenAfterTask ? '<span class="pill pill-amber">任务后保持打开</span>' : ''}
-              ${occupied ? `<span class="pill pill-red">占用：${escapeHtml(p.occupancy.agentName)}</span>` : ''}
-              ${firstWin?.humanLock ? '<span class="pill pill-red">人工接管锁</span>' : ''}
-            </div>
+          ${metaPills.length ? `<div class="card-meta">${metaPills.join('')}</div>` : ''}
+          ${notesText ? `<div class="card-notes" title="${escapeHtml(notesText)}">${escapeHtml(notesText)}</div>` : ''}
 
-            <div class="card-notes">${escapeHtml(p.notes || (isBit ? '只读托管（IP / 代理 / 指纹完全由比特管理）' : '点击「编辑」可添加分组、备注与启动配置'))}</div>
-
-            <div class="card-actions">
+          <div class="card-footer">
+            <div class="card-primary-actions">
               ${p.open
-                ? `<button class="btn btn-xs btn-secondary" data-pfocus="${escapeHtml(p.id)}" type="button">拉到前台</button>
+                ? `<button class="btn btn-xs btn-secondary" data-pfocus="${escapeHtml(p.id)}" type="button">置顶</button>
                    <button class="btn btn-xs btn-ghost" data-pclose="${escapeHtml(p.id)}" type="button">关闭</button>`
-                : `<button class="btn btn-xs btn-primary" data-popen="${escapeHtml(p.id)}" type="button">静默启动</button>`}
-              <button class="btn btn-xs btn-ghost" data-pmode="${escapeHtml(p.id)}" data-nextmode="${p.mode === 'collection' ? 'realtime' : 'collection'}" type="button">${p.mode === 'collection' ? '切实时' : '切采集'}</button>
-              ${firstWin ? `<button class="btn btn-xs ${firstWin.humanLock ? 'btn-danger' : 'btn-ghost'}" data-plock="${escapeHtml(firstWin.id)}" type="button">${firstWin.humanLock ? '解锁' : '人工锁'}</button>` : ''}
-              ${occupied ? `<button class="btn btn-xs btn-danger" data-prelease="${escapeHtml(p.id)}" type="button">释放占用</button>` : ''}
-              ${!isBit ? `<button class="btn btn-xs btn-ghost" data-protate="${escapeHtml(p.id)}" type="button">热换IP</button>` : ''}
-              ${!isBit ? `<button class="btn btn-xs btn-ghost" data-pclone="${escapeHtml(p.id)}" type="button">纯净克隆</button>` : ''}
-              ${p.open ? `<button class="btn btn-xs btn-ghost" data-psitetools="${escapeHtml(p.id)}" type="button">巡检/清站</button>` : ''}
-              ${!isBit ? `<button class="btn btn-xs btn-ghost" data-pedit="${escapeHtml(p.id)}" type="button">编辑</button>` : ''}
-              ${isBit ? `<button class="btn btn-xs btn-ghost" data-bkeep="${escapeHtml(p.id)}" data-keepval="${p.keepOpenAfterTask ? '0' : '1'}" type="button">${p.keepOpenAfterTask ? '取消常驻' : '常驻白名单'}</button>` : ''}
-              ${isBit ? `<button class="btn btn-xs btn-ghost" data-battach="${escapeHtml(p.id)}" type="button">挂载已有页</button>` : ''}
+                : `<button class="btn btn-xs btn-primary" data-popen="${escapeHtml(p.id)}" type="button">启动</button>`}
             </div>
+            ${buildMoreMenuHtml(p, { isBit, firstWin, occupied })}
           </div>
         </article>`;
     }).join('');
@@ -528,6 +610,7 @@
     const btn = e.target.closest('[data-tab]');
     if (!btn) return;
     state.activeTab = btn.dataset.tab;
+    $('pageTitle').textContent = TAB_TITLES[state.activeTab] || 'TaskMaster';
     document.querySelectorAll('.nav-item').forEach(el => el.classList.toggle('active', el === btn));
     document.querySelectorAll('.tab-panel').forEach(p => { p.hidden = p.id !== `tab-${state.activeTab}`; });
     if (state.activeTab === 'proxies') void loadSelectedProxy();
@@ -535,6 +618,37 @@
     if (state.activeTab === 'jobs') void renderMacros();
     if (state.activeTab === 'settings') void loadLogs();
   });
+
+  // Popover menu single-open, smart flip direction & outside-click dismissal
+  function closeAllMoreMenus(except = null) {
+    document.querySelectorAll('details.card-more[open]').forEach(d => {
+      if (d !== except) {
+        d.removeAttribute('open');
+        d.closest('.profile-card')?.classList.remove('has-open-menu');
+      }
+    });
+  }
+  document.addEventListener('click', e => {
+    const currentMenu = e.target.closest('details.card-more');
+    if (!currentMenu) closeAllMoreMenus();
+  });
+  $('profilesContainer').addEventListener('toggle', e => {
+    const details = e.target;
+    if (!(details instanceof HTMLDetailsElement) || !details.classList.contains('card-more')) return;
+    const card = details.closest('.profile-card');
+    if (details.open) {
+      closeAllMoreMenus(details);
+      const rect = details.getBoundingClientRect();
+      const menuEl = details.querySelector('.more-menu');
+      const menuHeight = (menuEl && menuEl.offsetHeight) || 210;
+      const spaceBelow = window.innerHeight - rect.bottom - 12;
+      const spaceAbove = rect.top - 72;
+      details.classList.toggle('is-up', spaceBelow < menuHeight && spaceAbove > spaceBelow);
+      card?.classList.add('has-open-menu');
+    } else {
+      card?.classList.remove('has-open-menu');
+    }
+  }, true);
 
   $('providerFilter').addEventListener('click', e => {
     const btn = e.target.closest('[data-provider]');
@@ -586,6 +700,8 @@
     if (!cb) return;
     if (cb.checked) state.selectedIds.add(cb.dataset.selectPid);
     else state.selectedIds.delete(cb.dataset.selectPid);
+    cb.closest('.profile-card')?.classList.toggle('is-selected', cb.checked);
+    $('profilesContainer').classList.toggle('has-selection', state.selectedIds.size > 0);
     $('batchBar').hidden = state.selectedIds.size === 0;
     $('batchCount').textContent = String(state.selectedIds.size);
   });
@@ -593,6 +709,11 @@
   $('profilesContainer').addEventListener('click', async e => {
     const btn = e.target.closest('button');
     if (!btn) return;
+    const menu = btn.closest('details.card-more');
+    if (menu) {
+      menu.removeAttribute('open');
+      menu.closest('.profile-card')?.classList.remove('has-open-menu');
+    }
     if (btn.dataset.popen) {
       await req('profileOpen', { id: btn.dataset.popen });
       showToast('已启动窗口');
@@ -656,7 +777,7 @@
   // Create / Edit Profile Modal
   function openProfileModal(profileId = '') {
     const p = profileId ? (state.data?.profiles || []).find(x => x.id === profileId) : null;
-    $('profileModalTitle').textContent = p ? '编辑 Profile' : '新建本机 Chrome Profile';
+    $('profileModalTitle').textContent = p ? '编辑环境' : '新建环境';
     $('pmId').value = p?.id || '';
     $('pmName').value = p?.name || '';
     $('pmGroup').value = p?.group || '';
@@ -668,6 +789,10 @@
     $('pmMuted').checked = Boolean(p?.muted);
     $('pmAssetDiet').checked = Boolean(p?.assetDiet);
     $('pmStartupUrl').value = p?.startupUrls?.[0] || '';
+    const advBox = $('profileModal').querySelector('details.collapse-box');
+    if (advBox) {
+      advBox.open = Boolean(p && (p.launchMode || p.lang || p.timezone || p.muted || p.assetDiet || (p.startupUrls && p.startupUrls.length)));
+    }
     $('profileModal').showModal();
   }
   $('newProfileBtn').addEventListener('click', () => openProfileModal());

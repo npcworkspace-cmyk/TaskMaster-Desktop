@@ -2435,7 +2435,7 @@ async function start() {
 
   Menu.setApplicationMenu(null);
   host = new BrowserWindow({
-    width: 1240, height: 820, minWidth: 880, minHeight: 600, show: false, backgroundColor: '#f8fafc',
+    width: 1280, height: 840, minWidth: 920, minHeight: 620, show: false, backgroundColor: '#f6f7f9',
     icon: path.join(__dirname, 'app-icon.png'),
     webPreferences: {
       preload: path.join(__dirname, 'preload.cjs'),
