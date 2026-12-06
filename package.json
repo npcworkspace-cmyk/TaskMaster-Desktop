@@ -1,8 +1,8 @@
 {
   "name": "taskmaster-desktop",
-  "version": "0.4.13",
+  "version": "1.0.0",
   "private": true,
-  "description": "TaskMaster Desktop browser workspace for AI agents",
+  "description": "Dual-engine real Chrome & BitBrowser profile manager and precision MCP/CLI automation workspace for AI agents. Built by NPC.",
   "license": "MIT",
   "main": "src/main.cjs",
   "scripts": {

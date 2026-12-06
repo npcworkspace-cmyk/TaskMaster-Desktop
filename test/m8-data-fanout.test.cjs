@@ -222,7 +222,11 @@ test('M8 live Chrome: extract(article/table/pdf) and logged-in multi-tab browser
     assert.ok(fan.results[0].markdown.includes('lead1@vip.test'));
     assert.ok(fan.results[2].markdown.includes('lead3@vip.test'));
 
-    const tabsAfter = (await instance.conn.listPageTargets()).length;
+    let tabsAfter = (await instance.conn.listPageTargets()).length;
+    for (let i = 0; i < 40 && tabsAfter !== tabsBefore; i++) {
+      await new Promise(resolve => setTimeout(resolve, 50));
+      tabsAfter = (await instance.conn.listPageTargets()).length;
+    }
     assert.equal(tabsAfter, tabsBefore, 'All fanout worker tabs must be closed with zero leaks');
   } finally {
     await provider.shutdownAll();

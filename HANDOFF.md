@@ -1,12 +1,11 @@
-# TaskMaster Desktop 架构与开发移交（`feat/native-chrome-engine`）
+# TaskMaster Desktop v1.0.0 架构与开发移交
 
 ## 基本信息
 
 | 项目 | 当前状态 |
 |---|---|
-| 开发分支 | `feat/native-chrome-engine`（基于 `main` `d6d23be` / `v0.4.13`，`main` 保持未动直至本机验收确认） |
-| 本机项目根目录 | `C:/Users/eric/Documents/Codex/2026-12-01/nenb/outputs/taskmaster-desktop` |
-| 远端 | `https://github.com/npcworkspace-cmyk/TaskMaster-Desktop.git` |
+| 正式版本 | `v1.0.0`（`main` 分支） |
+| 远端仓库 | `https://github.com/npcworkspace-cmyk/TaskMaster-Desktop.git` |
 | 架构模式 | 纯 Profile 管理器（Electron 轻量壳）+ **双引擎真实 Chrome CDP**（`NativeChromeProvider` + `BitBrowserProvider`） |
 
 ## 核心模块总览

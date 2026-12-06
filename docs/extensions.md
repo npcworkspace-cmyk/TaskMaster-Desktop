@@ -1,6 +1,6 @@
 # 浏览器扩展管理（真实 Chrome CDP 模式）
 
-自 `v0.5.0` 起，TaskMaster Desktop 直接托管本机真实 Google Chrome，不再受 Electron 内置扩展 API 限制。扩展管理通过真实 Chrome 的 `--enable-unsafe-extension-debugging` 与 CDP `Extensions.*` 协议实现：
+自 `v1.0.0` 起，TaskMaster Desktop 直接托管本机真实 Google Chrome，不再受 Electron 内置扩展 API 限制。扩展管理通过真实 Chrome 的 `--enable-unsafe-extension-debugging` 与 CDP `Extensions.*` 协议实现：
 
 - **批量热装（免重启）**：已运行中的本机 Chrome Profile 通过 `Extensions.loadUnpacked` 立即热加载，未启动的 Profile 在下次启动时按严格时序（先装齐扩展，再打开业务 URL）自动挂载。
 - **跨 Profile 设置同步**：通过扩展 Service Worker 或扩展页 CDP Session 调用 `Extensions.getStorageItems` / `Extensions.setStorageItems` 同步 `local` 与 `sync` 存储，并自动剥离 `password`、`token`、`apiToken`、`cookie`、`secret`、`authorization` 等敏感凭据键。

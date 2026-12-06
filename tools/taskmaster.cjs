@@ -157,7 +157,7 @@ const tools = [
   tool('browser_finish_task', 'finishTask',
     'Finish this task, release its Profile reservation and close its tabs before replying. Pass the same taskId used on open. Omitting taskId closes only ungrouped tabs owned by this connection. Check skipped for protected tabs and for beforeunload, close_busy, or close_timeout.',
     { taskId }),
-  tool('browser_service', 'service', 'Read local service availability, desktop visibility, the bundled Chromium and Electron versions, and the default browser User-Agent for compatibility troubleshooting.', {}, [], true),
+  tool('browser_service', 'service', 'Read local service availability, desktop visibility, the managed Chrome/BitBrowser runtime and Electron shell versions, and compatibility details.', {}, [], true),
   tool('browser_request_collection', 'requestCollection', 'Ask the user to switch this Profile to 批量采集. Returns after for browser_wait_collection and collectionEnabled if already enabled.', {
     id, reason: { type: 'string', minLength: 1, maxLength: COLLECTION_REASON_LIMIT },
   }, ['id', 'reason']),

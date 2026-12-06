@@ -2,7 +2,7 @@
 
 ## 把配置交给 Agent
 
-1. 在安装了 TaskMaster Desktop 的电脑上打开软件，在主页点 **复制给 Agent**。
+1. 在安装了 TaskMaster Desktop 的电脑上打开软件，点右上角 **复制 MCP 配置**（或在「设置 & 日志 → MCP Agent 接入」点 **复制一键接入提示词**）。
 2. 在同一台电脑的 Agent 客户端里新开一个对话，把刚复制的整段消息粘贴进去并发送。消息会带上本机程序路径和连接信息。客户端如果弹出添加本地工具或写入配置的请求，确认这次操作是在添加 `taskmaster`。
 3. 配置完成后，让 Agent 实际调用 TaskMaster Desktop 的 `browser_profiles`。看到软件中现有的 Profile 名称，或看到工具明确返回空列表，才算连通。如果当前对话还看不到新工具，按客户端提示刷新或新开对话，再说「用 TaskMaster Desktop 列出我的 Profile」。
 
@@ -10,7 +10,7 @@
 
 ## 手动添加时，先复制配置
 
-在 TaskMaster Desktop 主页展开 Agent 接入指引，点 **复制 MCP 配置**。如果客户端接受 JSON，把复制内容中的 `mcpServers.taskmaster` 合并到已有的 `mcpServers`，保留其他连接。如果有分栏表单，名称填 `taskmaster`，类型选「本地」或 `STDIO`，将 `command` 填到命令、`args` 按原顺序一项项填到参数，再填 `env` 中的环境变量。保留完整路径和 `ELECTRON_RUN_AS_NODE=1`。
+在 TaskMaster Desktop 中打开 **设置 & 日志 → MCP Agent 接入**，点 **仅复制 JSON**。如果客户端接受 JSON，把复制内容中的 `mcpServers.taskmaster` 合并到已有的 `mcpServers`，保留其他连接。如果有分栏表单，名称填 `taskmaster`，类型选「本地」或 `STDIO`，将 `command` 填到命令、`args` 按原顺序一项项填到参数，再填 `env` 中的环境变量。保留完整路径和 `ELECTRON_RUN_AS_NODE=1`。
 
 ## Codex
 
@@ -21,6 +21,11 @@
 
 - **让 Agent 配置**。在本机 App、IDE 或 CLI 的对话里发送整段消息，允许它编辑当前客户端使用的 `mcp_config.json`。IDE 和 CLI 的用户级路径为 `~/.gemini/config/mcp_config.json`，也支持工作区的 `.agents/mcp_config.json`。
 - **手动配置**。App 从 **Customizations → Installed → MCP Servers** 的区块标题点 **Copy Config File Path**，打开该文件并合并 `taskmaster`。IDE 在 Agent 侧栏点 **⋯ → MCP Servers → Manage MCP Servers → View raw config**，合并后刷新。CLI 使用 `/mcp` 查看连接及重新加载配置。[Google 官方说明](https://antigravity.google/docs/mcp#getting-started-by-surface)
+
+## Cursor
+
+- **让 Agent 配置**。把一键接入提示词发到本机 Cursor Agent 对话，让它把 `taskmaster` 合并进 `~/.cursor/mcp.json`（全局）或项目根目录的 `.cursor/mcp.json`。
+- **手动配置**。打开 **Cursor Settings → Tools & MCP → Add new global MCP server**，将 `mcpServers.taskmaster` 合并进去并保存，确认状态灯变绿后即可调用 `browser_profiles`。
 
 ## WorkBuddy
 
