@@ -15,7 +15,7 @@ const { BrowserEngine } = require('./browser.cjs');
 const { JobManager } = require('./jobs.cjs');
 const { CrawlManager, crawlSummary } = require('./crawl.cjs');
 const { ChromeCrawlBrowserPool } = require('./crawl-chrome.cjs');
-const { runAuthenticatedFanout } = require('./fanout.cjs');
+const { runAuthenticatedFanout, runMultiProfileFanout } = require('./fanout.cjs');
 const { captureRegion } = require('./visual.cjs');
 const { NetworkJsonTap } = require('./network-json.cjs');
 const { PageErrorTap } = require('./page-errors.cjs');
@@ -26,7 +26,9 @@ const { loadProfileProxies, parseStaticProxyLines } = require('./profile-proxies
 const { probeBridgeExit } = require('./proxy-bridge.cjs');
 const { locateChrome } = require('./chrome-locator.cjs');
 const { NativeChromeProvider } = require('./chrome-runtime.cjs');
-const { BitBrowserProvider, isBitBuiltinUrl } = require('./bitbrowser-provider.cjs');
+const { BitBrowserProvider, detectLocalBitBrowserConfig, isBitBuiltinUrl } = require('./bitbrowser-provider.cjs');
+const { buildCodexTomlBlock, inspectAgentClients, installAgentClientConfig } = require('./agent-config-installer.cjs');
+const { FloatingMacroHud } = require('./floating-hud.cjs');
 const { scanInstalledBitKernels, buildKernelDiagnosisReport, runTenPointCdpProbe } = require('./cdp-compat-probe.cjs');
 const { PasswordCsvImportManager, wipeAndUnlink } = require('./password-csv-import.cjs');
 const { checkProfileSessions, clearSingleSiteData } = require('./session-watchdog.cjs');
@@ -71,6 +73,9 @@ const profileChanges = new Set();
 const jobWaiters = new Map();
 const collectionProfiles = new Set();
 const agentActivity = new Map();
+const taskTouchedBitProfiles = new Map(); // `${sessionId}:${taskId || ''}` -> Set<rawBitId>
+const liveFeed = [];                      // bounded ring buffer (max 200) for real-time console drawer
+const MAX_LIVE_FEED = 200;
 const demoStats = { crawlerMediaRequests: 0 };
 const failureDiagnostics = createFailureDiagnostics();
 const diagnosticInputTabs = new WeakSet();
@@ -78,7 +83,7 @@ const wiredConnections = new WeakSet();
 const agentProfileLeases = createAgentProfileLeases();
 const navigationAdmission = createNavigationAdmission();
 
-let host, jobs, crawls, crawlBrowser, gateway, demo, demoBase, tray;
+let host, jobs, crawls, crawlBrowser, gateway, demo, demoBase, tray, floatingHud;
 let profiles, profileProxies, library, extensionCatalog, chromeStore, activityLog;
 let chromeProvider, bitBrowser, macroRecorder;
 let bitProfiles = [];
@@ -219,12 +224,246 @@ function operationWindow(args, result) {
   return profile ? { profileId: profile.id, profile: profile.name } : {};
 }
 
+function shortUrlLabel(raw) {
+  if (typeof raw !== 'string' || !raw.trim() || raw === 'about:blank') return '';
+  try {
+    const u = new URL(raw);
+    const tail = u.pathname && u.pathname !== '/' ? u.pathname.slice(0, 32) : '';
+    return `${u.host}${tail}`;
+  } catch {
+    return raw.slice(0, 42);
+  }
+}
+
+function describeLiveAction(action, args = {}) {
+  const actType = action === 'act' ? args.type : action;
+  const hostLabel = shortUrlLabel(args.url);
+  switch (actType) {
+    case 'open':
+      return { verb: '打开环境', detail: hostLabel ? `访问 ${hostLabel}` : '打开空白标签页' };
+    case 'close':
+      return { verb: '关闭窗口', detail: args.profile ? `强制关闭 ${args.profile}` : '关闭当前标签' };
+    case 'finishTask':
+      return { verb: '结束任务', detail: args.taskId ? `回收任务 ${args.taskId}` : '回收会话标签与窗口' };
+    case 'profiles':
+      return { verb: '查询环境', detail: args.group ? `分组「${args.group}」` : args.refresh ? '实时刷新全部环境' : '获取环境列表' };
+    case 'updateProfile':
+      return { verb: '更新标签', detail: [args.group && `分组→${args.group}`, args.notes !== undefined && '更新备注'].filter(Boolean).join(' · ') };
+    case 'observe':
+      return { verb: '读取页面', detail: args.since ? '读取页面增量变化' : '扫描页面可交互元素' };
+    case 'find':
+      return { verb: '查找元素', detail: args.query ? `搜索「${String(args.query).slice(0, 28)}」` : '定位页面控件' };
+    case 'extract':
+      return { verb: '提取数据', detail: args.mode ? `模式：${args.mode}` : '结构化提取' };
+    case 'capture':
+      return { verb: '页面截图', detail: args.annotate ? '带数字标注截图 (SoM)' : '截取当前视口' };
+    case 'click':
+    case 'dblclick':
+    case 'rightClick':
+    case 'clickAt':
+      return { verb: '点击操作', detail: args.match?.name ? `点击「${args.match.name}」` : args.ref ? `元素 ${args.ref}` : '坐标点击' };
+    case 'fill':
+    case 'type':
+      return { verb: '填写输入', detail: args.match?.name ? `输入「${args.match.name}」` : '写入内容（敏感值已脱敏）' };
+    case 'selectOption':
+      return { verb: '下拉选择', detail: args.option?.label || args.option?.value || '选择选项' };
+    case 'setChecked':
+      return { verb: '勾选切换', detail: args.match?.name ? `${args.checked ? '勾选' : '取消'}「${args.match.name}」` : '切换复选框' };
+    case 'press':
+      return { verb: '按键', detail: args.key || '' };
+    case 'navigate':
+      return { verb: '跳转页面', detail: hostLabel || '导航新地址' };
+    case 'reload':
+      return { verb: '刷新页面', detail: '' };
+    case 'back':
+      return { verb: '后退页面', detail: '' };
+    case 'scroll':
+    case 'scrollIntoView':
+    case 'scrollContainer':
+      return { verb: '滚动页面', detail: args.direction || '' };
+    case 'batch':
+      return { verb: '连续操作', detail: `执行 ${args.steps?.length || 0} 步微流水线` };
+    case 'wait':
+      return { verb: '等待条件', detail: typeof args.condition === 'string' ? args.condition.slice(0, 28) : '等待页面就绪' };
+    case 'fanout':
+      return Array.isArray(args.profiles)
+        ? { verb: '批量巡检', detail: `${args.profiles.length} 个环境 → ${hostLabel}` }
+        : { verb: '并发提取', detail: `${args.urls?.length || 0} 个页面` };
+    case 'crawl':
+      return { verb: '后台采集', detail: args.project?.purpose || `${args.project?.seeds?.length || 0} 个入口` };
+    case 'requestVerification':
+      return { verb: '触发验证', detail: String(args.reason || '等待人工完成人机验证').slice(0, 60) };
+    case 'resumeVerification':
+      return { verb: '验证完成', detail: '恢复自动化执行' };
+    case 'feed':
+      return { verb: '接口监听', detail: `${args.mode || ''} ${args.prefix || ''}`.trim() };
+    default:
+      return { verb: action, detail: '' };
+  }
+}
+
+function summarizeLiveResult(action, result) {
+  if (!result || typeof result !== 'object') return '';
+  if (action === 'profiles' && Array.isArray(result.profiles)) {
+    return `返回 ${result.profiles.length}/${result.total ?? result.profiles.length} 个环境`;
+  }
+  if (action === 'observe' && Array.isArray(result.elements)) {
+    return `识别 ${result.elements.length} 个元素`;
+  }
+  if (action === 'fanout' && Number.isInteger(result.total)) {
+    return `完成 ${result.succeeded}/${result.total}${result.failed ? ` · 失败 ${result.failed}` : ''}`;
+  }
+  if (action === 'finishTask') {
+    const autoClosed = result.bitBrowserAutoClosed?.length || 0;
+    return `关闭 ${result.closed || 0} 标签${autoClosed ? ` · 回收 ${autoClosed} 个比特窗` : ''}`;
+  }
+  if (action === 'close' && result.bitBrowserClosed) {
+    return '已关闭并回收比特窗';
+  }
+  if (action === 'updateProfile' && Number.isInteger(result.updated)) {
+    return `已更新 ${result.updated} 个环境`;
+  }
+  if (result.ok === false && result.error) return String(result.error).slice(0, 80);
+  if (result.verified === false && result.error) return String(result.error).slice(0, 80);
+  return '';
+}
+
+function channelForLive(source, client) {
+  return source !== 'external' ? 'desktop' : client?.id?.startsWith('cli-') ? 'cli' : 'agent';
+}
+
+function pushLiveEvent(event) {
+  if (quitting) return;
+  const now = new Date().toISOString();
+  const existingIdx = event.opId ? liveFeed.findIndex(item => item.opId === event.opId) : -1;
+  const record = {
+    opId: event.opId || randomUUID(),
+    at: existingIdx >= 0 ? liveFeed[existingIdx].at : now,
+    updatedAt: now,
+    source: event.source || 'agent',
+    agent: event.agent || '',
+    action: event.action || '',
+    verb: event.verb || event.action || '',
+    detail: event.detail || '',
+    outcome: event.outcome || '',
+    profileId: event.profileId || '',
+    profileName: event.profileName || '',
+    windowId: event.windowId || '',
+    status: event.status || 'ok', // 'running' | 'ok' | 'warn' | 'error'
+    elapsedMs: event.elapsedMs,
+    progress: event.progress,
+  };
+  if (existingIdx >= 0) {
+    liveFeed[existingIdx] = { ...liveFeed[existingIdx], ...record };
+  } else {
+    liveFeed.push(record);
+    if (liveFeed.length > MAX_LIVE_FEED) liveFeed.splice(0, liveFeed.length - MAX_LIVE_FEED);
+  }
+  emit('liveEvent', record);
+}
+
+function recordTaskBitProfile(taskScope, rawId) {
+  if (!taskScope?.sessionId || !rawId) return;
+  const key = `${taskScope.sessionId}:${taskScope.taskId || ''}`;
+  let set = taskTouchedBitProfiles.get(key);
+  if (!set) {
+    set = new Set();
+    taskTouchedBitProfiles.set(key, set);
+  }
+  set.add(rawId);
+}
+
+function consumeTaskBitProfiles(sessionId, taskId, disconnect) {
+  const found = new Set();
+  for (const [key, set] of [...taskTouchedBitProfiles.entries()]) {
+    if (!key.startsWith(`${sessionId}:`)) continue;
+    const keyTask = key.slice(sessionId.length + 1);
+    if (disconnect || keyTask === (taskId || '')) {
+      for (const rawId of set) found.add(rawId);
+      taskTouchedBitProfiles.delete(key);
+    }
+  }
+  return found;
+}
+
+const SILENT_LIVE_ACTIONS = new Set(['list', 'service', 'status', 'waitHandoff', 'waitCollection', 'disconnectTaskSession']);
+
 function loggedOperation(source, action, args, client, run) {
   const privateTab = args.ephemeral === true || windows.get(args.id)?.temporaryProfile;
+  const shouldBroadcast = source !== 'desktop' && !SILENT_LIVE_ACTIONS.has(action);
+  const opId = shouldBroadcast ? randomUUID() : null;
+  const startedAt = Date.now();
+  const winInfoBefore = shouldBroadcast ? operationWindow(args) : {};
+  const targetMeta = shouldBroadcast && !winInfoBefore.profileId && args.profile ? resolveAnyProfile(args.profile) : null;
+  const baseProfileId = winInfoBefore.profileId || targetMeta?.id || '';
+  const baseProfileName = winInfoBefore.profile || targetMeta?.name || '';
+  const desc = shouldBroadcast ? describeLiveAction(action, args) : null;
+
+  if (shouldBroadcast) {
+    pushLiveEvent({
+      opId,
+      source,
+      agent: client?.name || (source === 'cli' ? 'CLI' : 'Agent'),
+      action,
+      verb: desc.verb,
+      detail: desc.detail,
+      profileId: baseProfileId,
+      profileName: baseProfileName,
+      windowId: winInfoBefore.windowId || '',
+      status: action === 'requestVerification' ? 'warn' : 'running',
+    });
+  }
+
+  const exec = async () => {
+    try {
+      const result = await run();
+      if (shouldBroadcast) {
+        const winInfoAfter = operationWindow(args, result);
+        const failed = result?.ok === false || result?.verified === false;
+        const status = action === 'requestVerification' ? 'warn'
+          : failed ? 'warn'
+          : 'ok';
+        pushLiveEvent({
+          opId,
+          source,
+          agent: client?.name || (source === 'cli' ? 'CLI' : 'Agent'),
+          action,
+          verb: desc.verb,
+          detail: desc.detail,
+          outcome: summarizeLiveResult(action, result),
+          profileId: winInfoAfter.profileId || baseProfileId,
+          profileName: winInfoAfter.profile || baseProfileName,
+          windowId: winInfoAfter.windowId || winInfoBefore.windowId || '',
+          status,
+          elapsedMs: Date.now() - startedAt,
+        });
+      }
+      return result;
+    } catch (error) {
+      if (shouldBroadcast) {
+        pushLiveEvent({
+          opId,
+          source,
+          agent: client?.name || (source === 'cli' ? 'CLI' : 'Agent'),
+          action,
+          verb: desc.verb,
+          detail: desc.detail,
+          outcome: String(error?.message || error).slice(0, 100),
+          profileId: baseProfileId,
+          profileName: baseProfileName,
+          windowId: winInfoBefore.windowId || '',
+          status: 'error',
+          elapsedMs: Date.now() - startedAt,
+        });
+      }
+      throw error;
+    }
+  };
+
   return activityLog ? trackOperation(activityLog, {
     source, action, args: privateTab ? { ...args, url: undefined } : args, client,
     windowDetails: result => operationWindow(args, result),
-  }, run) : run();
+  }, exec) : exec();
 }
 
 async function diagnoseAction(action, args, client, run) {
@@ -618,14 +857,14 @@ function attachPageEntry({
   return entry;
 }
 
-async function loadBrowserPage(entry, url) {
+async function loadBrowserPage(entry, url, timeoutMs) {
   if (!entry.temporaryProfile && !isBitProfileId(entry.profileId) && chromeProvider?.getInstance(entry.profileId)?.proxyRestartRequired) {
     throw Object.assign(Error('该 Profile 的代理模式已切换，请先重启 Profile 使新路由生效。'), { code: 'profile_proxy_restart_required' });
   }
   try {
     const page = entry.view.webContents;
-    if (entry.external) await loadWithinDeadline(page, url);
-    else await page.loadURL(url);
+    if (entry.external) await loadWithinDeadline(page, url, timeoutMs);
+    else await page.loadURL(url, timeoutMs ? { timeoutMs } : undefined);
     return { ok: true, verified: true };
   } catch (error) {
     const timeout = error.code === 'navigation_timeout';
@@ -646,7 +885,7 @@ async function resolveProxyOptionsForLocalProfile(profileId) {
   return { proxyUpstream: upstream, requireProxy: true };
 }
 
-async function createWindow({ url = 'about:blank', profileId, restore = false, waitForLoad = !restore, launchMode, ...options } = {}) {
+async function createWindow({ url = 'about:blank', profileId, restore = false, waitForLoad = !restore, launchMode, timeoutMs, ...options } = {}) {
   const isTemp = Boolean(options.temporaryProfile);
   const profile = isTemp ? options.temporaryProfile : findProfileMeta(profileId || profiles.get()?.id);
   if (!profile) throw Error('找不到此 Profile。');
@@ -663,6 +902,7 @@ async function createWindow({ url = 'about:blank', profileId, restore = false, w
     let page;
     let provider = 'chrome';
     let staleTabsWarning = 0;
+    let launchedNewBitId = null;
 
     if (isTemp) {
       const opened = await chromeProvider.openEphemeralTab(options.temporaryProfile.slot.partition, {
@@ -673,7 +913,11 @@ async function createWindow({ url = 'about:blank', profileId, restore = false, w
       wireInstancePopups(opened.instance.conn, profile.id, 'chrome');
     } else if (isBitProfileId(profile.id)) {
       provider = 'bitbrowser';
-      const opened = await bitBrowser.openTab(rawBitId(profile.id), { url: 'about:blank', background: true });
+      const rawId = rawBitId(profile.id);
+      const wasConnected = Boolean(bitBrowser.getConnection(rawId));
+      const opened = await bitBrowser.openTab(rawId, { url: 'about:blank', background: true });
+      if (!wasConnected && !opened.instance.openedByUser) launchedNewBitId = rawId;
+      recordTaskBitProfile(options.taskScope, rawId);
       page = opened.page;
       staleTabsWarning = opened.staleTabsWarning || 0;
       wireInstancePopups(opened.instance.conn, profile.id, 'bitbrowser');
@@ -712,21 +956,34 @@ async function createWindow({ url = 'about:blank', profileId, restore = false, w
       }
     }
 
-    const entry = attachPageEntry({
-      ...options,
-      page,
-      profileId: profile.id,
-      provider,
-      offscreen: (launchMode || profile.launchMode) === 'headless' || isTemp || options.offscreen === true,
-      staleTabsWarning,
-    });
-    if (restore) entry.url = destination;
-    if (destination && destination !== 'about:blank') {
-      const loaded = loadBrowserPage(entry, destination);
-      if (waitForLoad) await loaded;
+    let entry;
+    try {
+      entry = attachPageEntry({
+        ...options,
+        page,
+        profileId: profile.id,
+        provider,
+        offscreen: (launchMode || profile.launchMode) === 'headless' || isTemp || options.offscreen === true,
+        staleTabsWarning,
+      });
+      if (restore) entry.url = destination;
+      if (destination && destination !== 'about:blank') {
+        const loaded = loadBrowserPage(entry, destination, timeoutMs);
+        if (waitForLoad) await loaded;
+      }
+      if (!entry.temporaryProfile) saveWindows();
+      return publicWindow(entry);
+    } catch (error) {
+      // Prevent half-open orphan BitBrowser windows if setup threw before returning to caller.
+      if (entry && windows.has(entry.id)) {
+        await closeWindow(entry.id, false, true).catch(() => {});
+      }
+      if (launchedNewBitId && !bitBrowser.shouldKeepOpen(launchedNewBitId)) {
+        const stillHasTabs = [...windows.values()].some(e => e.profileId === BIT_PREFIX + launchedNewBitId);
+        if (!stillHasTabs) await bitBrowser.closeProfileViaApi(launchedNewBitId).catch(() => {});
+      }
+      throw error;
     }
-    if (!entry.temporaryProfile) saveWindows();
-    return publicWindow(entry);
   }
 
   return options.external ? navigationAdmission.run(profile.id, destination, open) : open();
@@ -888,7 +1145,10 @@ async function finishTask(sessionId, taskId, disconnect) {
   await Promise.allSettled(producing);
 
   const entries = [...windows.values()].filter(entry => belongs(entry.taskScope) || temporary.includes(entry.temporaryProfile));
-  const touchedBitProfiles = new Set(entries.filter(e => isBitProfileId(e.profileId)).map(e => rawBitId(e.profileId)));
+  const touchedBitProfiles = new Set([
+    ...entries.filter(e => isBitProfileId(e.profileId)).map(e => rawBitId(e.profileId)),
+    ...consumeTaskBitProfiles(sessionId, taskId, disconnect),
+  ]);
 
   const result = await closeSelectedTabs(entries, entry => !profileChanges.has(entry.profileId), true);
   for (const entry of windows.values()) {
@@ -1205,6 +1465,7 @@ function publicProfiles(sessionId) {
   const { profiles: items, defaultId } = profiles.list();
   const localMapped = items.map(profile => {
     const owner = agentProfileLeases.owner(profile.id);
+    const proxyStatus = profileProxies?.status(profile.id);
     const proxyExit = (!sessionId || !owner || owner.sessionId === sessionId) && proxyExitFor(profile.id);
     const running = Boolean(chromeProvider?.getInstance(profile.id)) || [...windows.values()].some(e => e.profileId === profile.id);
     const tabCount = [...windows.values()].filter(e => e.profileId === profile.id).length;
@@ -1213,6 +1474,7 @@ function publicProfiles(sessionId) {
       provider: 'chrome',
       open: running,
       tabCount,
+      proxyMode: proxyStatus?.mode || 'system',
       ...(proxyExit && { proxyExit }),
       savedTabs: [...closedTabs.values()].filter(e => e.profileId === profile.id).length,
       mode: collectionProfiles.has(profile.id) ? 'collection' : 'realtime',
@@ -1350,7 +1612,100 @@ async function dispatchBrowser(action, args, source, client) {
     return [...windows.values()].filter(entry => accessible(entry) && (!selected || selected.id === entry.profileId))
       .slice(offset, limit === undefined ? undefined : offset + limit).map(agentWindow);
   }
-  if (action === 'profiles') return publicProfiles(sessionId);
+  if (action === 'profiles') {
+    if (args.refresh === true && bitConfig.enabled) {
+      bitProfiles = await bitBrowser.listProfiles();
+      emit('state', publicState());
+    }
+    const base = publicProfiles(sessionId);
+    const allItems = base.profiles;
+    const allGroups = [...new Set(allItems.map(p => p.group).filter(Boolean))].sort((a, b) => a.localeCompare(b, 'zh-CN'));
+    const hasFilters = Object.keys(args).length > 0;
+    let list = allItems;
+    if (args.provider && args.provider !== 'all') {
+      list = list.filter(p => p.provider === args.provider);
+    }
+    if (typeof args.group === 'string' && args.group.trim()) {
+      const targetGroup = args.group.trim().toLowerCase();
+      const exact = list.filter(p => (p.group || '').toLowerCase() === targetGroup);
+      list = exact.length ? exact : list.filter(p => (p.group || '').toLowerCase().includes(targetGroup));
+    }
+    if (args.openOnly === true) {
+      list = list.filter(p => p.open === true);
+    }
+    if (typeof args.search === 'string' && args.search.trim()) {
+      const q = args.search.trim().toLowerCase();
+      list = list.filter(p => `${p.name} ${p.group || ''} ${p.notes || ''} ${p.id} ${p.seq ?? ''}`.toLowerCase().includes(q));
+    }
+    const filteredCount = list.length;
+    const offset = Number.isInteger(args.offset) ? args.offset : 0;
+    const limit = Number.isInteger(args.limit) ? args.limit : undefined;
+    const paged = limit === undefined ? list.slice(offset) : list.slice(offset, offset + limit);
+
+    // Protect LLM context & credentials: when returning >30 profiles without explicit includeNotes, omit notes.
+    const includeNotes = args.includeNotes !== undefined ? args.includeNotes : paged.length <= 30;
+    const finalItems = includeNotes
+      ? paged
+      : paged.map(({ notes: _omitted, ...rest }) => rest);
+
+    if (!hasFilters && includeNotes) {
+      return { defaultId: base.defaultId, total: allItems.length, groups: allGroups, profiles: finalItems };
+    }
+    return {
+      defaultId: base.defaultId,
+      total: allItems.length,
+      filtered: filteredCount,
+      returned: finalItems.length,
+      ...(offset > 0 && { offset }),
+      ...(!includeNotes && { notesOmitted: true }),
+      groups: allGroups,
+      profiles: finalItems,
+    };
+  }
+  if (action === 'updateProfile') {
+    const targets = Array.isArray(args.profiles) ? args.profiles : [args.profile];
+    const resolved = targets.map(ref => {
+      const found = resolveAnyProfile(ref);
+      if (!found) throw Error(`找不到环境：${ref}`);
+      if (external) checkAgentProfile(found.id, sessionId);
+      return found;
+    });
+    const localIds = resolved.filter(p => p.provider !== 'bitbrowser').map(p => p.id);
+    const bitRawIds = resolved.filter(p => p.provider === 'bitbrowser').map(p => rawBitId(p.id));
+    const patch = {
+      ...(args.notes !== undefined && { notes: args.notes }),
+      ...(args.group !== undefined && { group: args.group }),
+    };
+
+    for (const lid of localIds) {
+      await profiles.updateMeta(lid, patch);
+    }
+    if (bitRawIds.length) {
+      if (!bitConfig.enabled) throw Error('比特浏览器桥接未启用，无法更新比特环境标签。');
+      await bitBrowser.updateProfileMeta(bitRawIds, {
+        remark: args.notes,
+        groupName: args.group,
+      });
+      // Sync updated remark/group into in-memory bitProfiles cache immediately.
+      for (const bp of bitProfiles) {
+        if (!bitRawIds.includes(bp.id)) continue;
+        if (args.notes !== undefined) bp.notes = args.notes.slice(0, 200);
+        if (args.group !== undefined) {
+          const meta = bitBrowser.profileMeta.get(bp.id);
+          bp.group = meta?.group || args.group;
+          bp.keepOpenAfterTask = bitBrowser.shouldKeepOpen(bp.id, bp.group);
+        }
+      }
+    }
+    emit('state', publicState());
+    return {
+      ok: true,
+      updated: resolved.length,
+      profileIds: resolved.map(p => p.id),
+      ...(args.notes !== undefined && { notes: args.notes }),
+      ...(args.group !== undefined && { group: args.group }),
+    };
+  }
   if (action === 'service') {
     return {
       running: true,
@@ -1369,7 +1724,7 @@ async function dispatchBrowser(action, args, source, client) {
     const taskScope = sessionId ? { sessionId, taskId: args.taskId } : undefined;
     if (args.ephemeral === true) {
       return temporaryProfiles.open(taskScope, lease => createWindow({
-        url, profileId: lease.id, offscreen: true, taskScope, temporaryProfile: lease, external: true,
+        url, profileId: lease.id, offscreen: true, taskScope, temporaryProfile: lease, external: true, timeoutMs: args.timeoutMs,
       }));
     }
     const profile = args.newProfile === undefined ? resolveAnyProfile(args.profile) : await profiles.create(args.newProfile);
@@ -1377,7 +1732,7 @@ async function dispatchBrowser(action, args, source, client) {
     if (profileChanges.has(profile.id)) throw Error('此 Profile 正在打开或关闭。');
     if (external) checkAgentProfile(profile.id, sessionId);
     if (args.newProfile !== undefined) emit('state', publicState());
-    const open = () => createWindow({ url, profileId: profile.id, taskScope, external: true });
+    const open = () => createWindow({ url, profileId: profile.id, taskScope, external: true, timeoutMs: args.timeoutMs });
     return external && sessionId ? agentProfileLeases.run(profile.id, scopeFor(args.taskId), open) : open();
   }
   if (action === 'finishTask' || action === 'disconnectTaskSession') {
@@ -1385,9 +1740,166 @@ async function dispatchBrowser(action, args, source, client) {
     return finishTask(sessionId, args.taskId, action === 'disconnectTaskSession');
   }
   if (action === 'close') {
+    // Support explicit orphan profile force-close by profile name/ID (e.g. browser_close({ profile: 'bit:xxx' }))
+    if (args.profile && !args.id) {
+      const target = resolveAnyProfile(args.profile);
+      if (!target) throw Error(`找不到环境：${args.profile}`);
+      if (external) checkAgentProfile(target.id, sessionId);
+      const matchingTabs = [...windows.values()].filter(e => e.profileId === target.id);
+      const tabResult = matchingTabs.length
+        ? await closeSelectedTabs(matchingTabs, () => !profileChanges.has(target.id), true)
+        : { closed: 0, skipped: [] };
+      let bitBrowserClosed = false;
+      if (isBitProfileId(target.id)) {
+        const rawId = rawBitId(target.id);
+        await bitBrowser.closeProfileViaApi(rawId);
+        bitBrowserClosed = true;
+      } else if (!matchingTabs.length || tabResult.skipped.length === 0) {
+        await chromeProvider.closeProfile(target.id).catch(() => {});
+      }
+      if (![...windows.values()].some(e => e.profileId === target.id)) {
+        const owner = agentProfileLeases.owner(target.id);
+        if (!owner || owner.sessionId === sessionId) agentProfileLeases.forceRelease(target.id);
+      }
+      emit('state', publicState());
+      return { profileId: target.id, closed: tabResult.closed, skipped: tabResult.skipped, bitBrowserClosed };
+    }
+
     const entry = entryFor(args.id);
     checkEntry(entry);
-    return closeWindow(args.id, false, true);
+    const targetProfileId = entry.profileId;
+    const closed = await closeWindow(args.id, false, true);
+    let bitBrowserClosed = false;
+    if (isBitProfileId(targetProfileId) && args.keepProfileOpen !== true) {
+      const remaining = [...windows.values()].filter(e => e.profileId === targetProfileId);
+      if (remaining.length === 0) {
+        try {
+          const outcome = await bitBrowser.handleTaskFinished(rawBitId(targetProfileId), {
+            hasRemainingWork: false,
+            hasPendingVerification: false,
+            skippedBeforeUnload: false,
+          });
+          bitBrowserClosed = outcome.action === 'closed_via_api';
+        } catch {}
+      }
+    }
+    if (![...windows.values()].some(e => e.profileId === targetProfileId)) {
+      const owner = agentProfileLeases.owner(targetProfileId);
+      if (!owner || owner.sessionId === sessionId) agentProfileLeases.forceRelease(targetProfileId);
+    }
+    emit('state', publicState());
+    return { ...closed, ...(bitBrowserClosed && { bitBrowserClosed }) };
+  }
+  if (action === 'fanout' && Array.isArray(args.profiles)) {
+    const resolvedTargets = args.profiles.map(ref => {
+      const found = resolveAnyProfile(ref);
+      if (!found) throw Error(`找不到环境：${ref}`);
+      if (external) checkAgentProfile(found.id, sessionId);
+      return found;
+    });
+    const fanOpId = randomUUID();
+    const fanAgent = client?.name || 'Agent';
+    return runMultiProfileFanout({
+      profiles: resolvedTargets,
+      url: args.url,
+      concurrency: args.concurrency,
+      mode: args.mode,
+      selector: args.selector,
+      fields: args.fields,
+      readySelector: args.readySelector,
+      timeoutMs: args.timeoutMs,
+      maxChars: args.maxChars,
+      onProgress(progress) {
+        pushLiveEvent({
+          opId: fanOpId,
+          source: channelForLive(source, client),
+          agent: fanAgent,
+          action: 'fanout',
+          verb: `批量巡检 ${progress.done}/${progress.total}`,
+          detail: progress.profileName || '',
+          outcome: progress.ok
+            ? `成功 ${progress.succeeded} · 失败 ${progress.failed}`
+            : `${progress.profileName}：${String(progress.error || '失败').slice(0, 60)}`,
+          profileId: progress.profileId,
+          profileName: progress.profileName,
+          status: progress.done >= progress.total
+            ? (progress.failed ? 'warn' : 'ok')
+            : (progress.ok ? 'running' : 'warn'),
+          elapsedMs: progress.elapsedMs,
+          progress: { done: progress.done, total: progress.total, succeeded: progress.succeeded, failed: progress.failed },
+        });
+      },
+      async openProfileTab(target, url, { timeoutMs }) {
+        if (isBitProfileId(target.id)) {
+          const rawId = rawBitId(target.id);
+          const connEntry = await bitBrowser.ensureProfileConnected(rawId);
+          const page = await connEntry.conn.createPage({ url: 'about:blank', background: true });
+          try {
+            await loadWithinDeadline(page, url, timeoutMs);
+            return {
+              profileId: target.id,
+              profileName: target.name,
+              provider: 'bitbrowser',
+              rawBitId: rawId,
+              conn: connEntry.conn,
+              page,
+              engine: new BrowserEngine({ view: { webContents: page }, id: 'mpf-' + randomUUID().slice(0, 8) }),
+            };
+          } catch (error) {
+            await connEntry.conn.send('Target.closeTarget', { targetId: page.targetId }).catch(() => {});
+            const remaining = [...windows.values()].filter(e => e.profileId === target.id);
+            if (!remaining.length) {
+              await bitBrowser.handleTaskFinished(rawId, { hasRemainingWork: false }).catch(() => {});
+            }
+            throw error;
+          }
+        }
+        const { proxyUpstream, requireProxy } = await resolveProxyOptionsForLocalProfile(target.id);
+        const extensionDirs = library?.extensionDirsForProfile(target.id) || [];
+        const wasRunning = Boolean(chromeProvider.getInstance(target.id));
+        const opened = await chromeProvider.openTab(target.id, {
+          url: 'about:blank',
+          background: true,
+          launchMode: isSmoke ? 'headless' : (target.launchMode || 'behind'),
+          proxyUpstream,
+          requireProxy,
+          extensionDirs,
+          enableExtensionDebugging: true,
+          lang: target.lang || '',
+          timezone: target.timezone || '',
+          muted: true,
+        });
+        try {
+          await loadWithinDeadline(opened.page, url, timeoutMs);
+          return {
+            profileId: target.id,
+            profileName: target.name,
+            provider: 'chrome',
+            wasRunning,
+            conn: opened.instance.conn,
+            page: opened.page,
+            engine: new BrowserEngine({ view: { webContents: opened.page }, id: 'mpf-' + randomUUID().slice(0, 8) }),
+          };
+        } catch (error) {
+          await opened.instance.conn.send('Target.closeTarget', { targetId: opened.page.targetId }).catch(() => {});
+          if (!wasRunning && ![...windows.values()].some(e => e.profileId === target.id)) {
+            await chromeProvider.closeProfile(target.id).catch(() => {});
+          }
+          throw error;
+        }
+      },
+      async closeProfileTab(handle) {
+        await handle.conn?.send('Target.closeTarget', { targetId: handle.page.targetId }).catch(() => {});
+        const remaining = [...windows.values()].filter(e => e.profileId === handle.profileId);
+        if (handle.provider === 'bitbrowser') {
+          if (!remaining.length) {
+            await bitBrowser.handleTaskFinished(handle.rawBitId, { hasRemainingWork: false }).catch(() => {});
+          }
+        } else if (!handle.wasRunning && !remaining.length) {
+          await chromeProvider.closeProfile(handle.profileId).catch(() => {});
+        }
+      },
+    });
   }
   if (action === 'diagnostic') return failureDiagnostics.read(args.id, args.image === true);
   if (action === 'jobs') {
@@ -1588,6 +2100,24 @@ async function dispatchWindowAction(action, args, source, client, sessionId, ent
       fields: args.fields,
       readySelector: args.readySelector,
       timeoutMs: args.timeoutMs,
+      maxChars: args.maxChars,
+      onProgress(progress) {
+        pushLiveEvent({
+          opId: 'fanout-url-' + entry.id,
+          source: channelForLive(source, client),
+          agent: client?.name || 'Agent',
+          action: 'fanout',
+          verb: `并发提取 ${progress.done}/${progress.total}`,
+          detail: shortUrlLabel(progress.url),
+          outcome: `成功 ${progress.succeeded} · 失败 ${progress.failed}`,
+          profileId: entry.profileId,
+          profileName: findProfileMeta(entry.profileId)?.name || '',
+          windowId: entry.id,
+          status: progress.done >= progress.total ? (progress.failed ? 'warn' : 'ok') : 'running',
+          elapsedMs: progress.elapsedMs,
+          progress: { done: progress.done, total: progress.total, succeeded: progress.succeeded, failed: progress.failed },
+        });
+      },
       async openWorkerTab(url, { timeoutMs }) {
         const page = await conn.createPage({ url: 'about:blank', background: true });
         try {
@@ -1809,7 +2339,7 @@ async function saveBitBrowserConfig(patch = {}) {
   return { ...bitConfig };
 }
 
-const internalShellCalls = new Set(['init', 'agentConnections', 'activityLogRecent', 'extensionStatus', 'chromeStatus']);
+const internalShellCalls = new Set(['init', 'agentConnections', 'agentClients', 'activityLogRecent', 'liveFeedRecent', 'extensionStatus', 'chromeStatus']);
 
 async function shellRequest(action, args = {}) {
   if (internalShellCalls.has(action)) return handleShellRequest(action, args);
@@ -1882,13 +2412,58 @@ async function handleShellRequest(action, args) {
       if (problem) throw Error('无法在文件管理器中打开操作日志。');
       return { opened: true };
     }
+    case 'themeSet': {
+      const dark = args.theme === 'dark';
+      if (host && !host.isDestroyed() && process.platform === 'win32' && typeof host.setTitleBarOverlay === 'function') {
+        try {
+          host.setTitleBarOverlay({
+            color: dark ? '#111214' : '#ffffff',
+            symbolColor: dark ? '#f5f5f7' : '#1d1d1f',
+            height: 46,
+          });
+        } catch {}
+      }
+      return { theme: dark ? 'dark' : 'light' };
+    }
+    case 'liveFeedRecent': return { entries: liveFeed.slice(-(args.limit || 120)) };
+    case 'liveFeedClear': {
+      liveFeed.length = 0;
+      return { cleared: true };
+    }
+    case 'hudAttach': {
+      if (!floatingHud) throw Error('悬浮宏助手尚未初始化。');
+      const winId = args.windowId || [...windows.values()].find(e => e.profileId === args.profileId)?.id;
+      if (!winId || !windows.has(winId)) throw Error('请先启动该环境后再开启悬浮宏助手。');
+      return floatingHud.attach(winId);
+    }
+    case 'hudClose': {
+      floatingHud?.close();
+      return { closed: true };
+    }
     case 'agentConnection': return agentConnection();
     case 'agentConnections': return listAgentActivity();
+    case 'agentClients': {
+      const connection = agentConnection();
+      return {
+        available: connection.available,
+        message: connection.message,
+        serverName: connection.serverName || 'taskmaster',
+        toml: connection.available ? buildCodexTomlBlock(connection.serverName, connection.spec) : '',
+        json: connection.available ? JSON.stringify({ mcpServers: { [connection.serverName]: connection.spec } }, null, 2) : '',
+        clients: inspectAgentClients(connection),
+      };
+    }
+    case 'agentClientInstall': {
+      const connection = agentConnection();
+      const installed = await installAgentClientConfig(args.clientId, connection);
+      return { ...installed, clients: inspectAgentClients(connection) };
+    }
     case 'copyAgentConnection': {
       const connection = agentConnection();
       if (!connection.available) throw Error(connection.message);
       const config = JSON.stringify({ mcpServers: { [connection.serverName]: connection.spec } }, null, 2);
-      const text = args.format === 'setup' ? [
+      const toml = buildCodexTomlBlock(connection.serverName, connection.spec);
+      const text = args.format === 'toml' ? toml : args.format === 'setup' ? [
         '请帮我把这台电脑已安装的 TaskMaster Desktop 接到当前 Agent。下面是这台电脑的本机 MCP 配置。',
         '我授权你添加这一个本机连接。请识别当前 Agent 客户端，使用它支持的本地 MCP 添加命令或用户配置。保持原有配置和其他 MCP 连接。',
         '按原样保留 command、args 和 env，以 stdio 启动服务。如果 taskmaster 已经连接这份安装，使用现有条目。',
@@ -2001,6 +2576,46 @@ async function handleShellRequest(action, args) {
     case 'bitbrowserConfig': return { ...bitConfig };
     case 'bitbrowserSaveConfig': return saveBitBrowserConfig(args);
     case 'bitbrowserHealth': return bitBrowser.healthCheck();
+    case 'bitbrowserAutoDetect': {
+      const detected = detectLocalBitBrowserConfig();
+      if (!detected.found) {
+        throw Error('未在本机默认目录检测到比特浏览器配置文件，请先打开比特客户端或在高级设置手动填写。');
+      }
+      await saveBitBrowserConfig({
+        enabled: true,
+        baseUrl: detected.baseUrl,
+        ...(detected.apiToken && { apiToken: detected.apiToken }),
+      });
+      const health = await bitBrowser.healthCheck();
+      if (health.ok) {
+        bitProfiles = await bitBrowser.listProfiles();
+        emit('state', publicState());
+      }
+      return { ...detected, apiToken: undefined, hasToken: Boolean(detected.apiToken), health, syncedCount: bitProfiles.length };
+    }
+    case 'bitbrowserCleanupIdle': {
+      const activeBitIds = new Set(
+        [...windows.values()]
+          .filter(e => isBitProfileId(e.profileId) && (backgroundOwns(e.id) || Boolean(e.handoff.verification)))
+          .map(e => rawBitId(e.profileId)),
+      );
+      // Also close any idle tracked tabs belonging to non-active BitBrowser profiles before closing windows
+      const result = await bitBrowser.cleanupIdleProfiles({ activeProfileIds: activeBitIds });
+      if (result.closedIds.length) {
+        pushLiveEvent({
+          source: 'desktop',
+          agent: '桌面端',
+          action: 'bitbrowserCleanupIdle',
+          verb: '清理残留窗',
+          detail: `回收 ${result.closedIds.length} 个空闲比特窗口`,
+          outcome: result.keptIds.length ? `保留 ${result.keptIds.length} 个活跃/白名单窗` : '全部清理完成',
+          status: 'ok',
+        });
+      }
+      bitProfiles = await bitBrowser.listProfiles().catch(() => bitProfiles);
+      emit('state', publicState());
+      return result;
+    }
     case 'bitbrowserSync': {
       bitProfiles = await bitBrowser.listProfiles();
       emit('state', publicState());
@@ -2407,6 +3022,24 @@ async function start() {
   bitBrowser.on('profile-closed', () => {
     if (!quitting) emit('state', publicState());
   });
+  bitBrowser.on('lifecycle', info => {
+    if (quitting || !info) return;
+    const fullId = BIT_PREFIX + info.profileId;
+    const pName = findProfileMeta(fullId)?.name || info.profileId;
+    if (info.type === 'launch_queued') {
+      pushLiveEvent({
+        source: 'system', agent: '引擎调度', action: 'bitbrowser_queue',
+        verb: '排队开窗', detail: `比特并发保护（当前 ${info.activeLaunches} 个正在拉起）`,
+        profileId: fullId, profileName: pName, status: 'running',
+      });
+    } else if (info.type === 'orphan_reclaimed') {
+      pushLiveEvent({
+        source: 'system', agent: '引擎自愈', action: 'bitbrowser_reclaim',
+        verb: '自动回收', detail: '开窗超时残留的后台孤儿窗已自动关闭',
+        profileId: fullId, profileName: pName, status: 'warn',
+      });
+    }
+  });
 
   await serveDemo();
   profiles = await loadProfiles(dataPath('profiles.json'));
@@ -2434,13 +3067,29 @@ async function start() {
   }
 
   Menu.setApplicationMenu(null);
+  const windowChromeOpts = process.platform === 'darwin'
+    ? { titleBarStyle: 'hiddenInset', trafficLightPosition: { x: 16, y: 16 } }
+    : process.platform === 'win32'
+      ? { titleBarStyle: 'hidden', titleBarOverlay: { color: '#ffffff', symbolColor: '#1d1d1f', height: 46 } }
+      : {};
   host = new BrowserWindow({
-    width: 1280, height: 840, minWidth: 920, minHeight: 620, show: false, backgroundColor: '#f6f7f9',
+    width: 1280, height: 840, minWidth: 920, minHeight: 620, show: false, backgroundColor: '#ffffff',
     icon: path.join(__dirname, 'app-icon.png'),
+    ...windowChromeOpts,
     webPreferences: {
       preload: path.join(__dirname, 'preload.cjs'),
       sandbox: true, contextIsolation: true, nodeIntegration: false, backgroundThrottling: false,
     },
+  });
+
+  floatingHud = new FloatingMacroHud({
+    getWindowEntry: id => windows.get(id),
+    getProfileName: pid => findProfileMeta(pid)?.name || '',
+    getMacros: () => macroRecorder?.list(),
+    startRecording: winId => handleShellRequest('macroStart', { windowId: winId }),
+    stopRecording: name => handleShellRequest('macroStop', { name }),
+    replayMacro: (id, winId) => handleShellRequest('macroReplay', { id, windowId: winId }),
+    toggleLock: winId => handleShellRequest('toggleHumanLock', { id: winId }),
   });
   host.on('close', event => {
     if (!quitting && tray && !tray.isDestroyed()) {
@@ -2520,6 +3169,7 @@ app.on('before-quit', event => {
   activityLog?.record({ source: 'system', action: 'shutdown', phase: 'started', status: 'started' });
   updateSuspendBlocker();
   tray?.destroy();
+  floatingHud?.close();
 
   const feedStops = [];
   for (const entry of windows.values()) {

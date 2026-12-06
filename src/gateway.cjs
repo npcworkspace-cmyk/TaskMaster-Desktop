@@ -24,7 +24,7 @@ const CLICK_MATCH_ROLES = ['button', 'link', 'disclosuretriangle'];
 const PROFILE_VALUE_LIMIT = 80;
 const COLLECTION_REASON_LIMIT = 400;
 const AGENT_NAME_LIMIT = 64;
-const ACTIONS = new Set(['list', 'profiles', 'open', 'close', 'finishTask', 'disconnectTaskSession', 'service', 'requestCollection', 'waitCollection',
+const ACTIONS = new Set(['list', 'profiles', 'updateProfile', 'open', 'close', 'finishTask', 'disconnectTaskSession', 'service', 'requestCollection', 'waitCollection',
   'observe', 'find', 'wait', 'capture', 'setViewport', 'extract', 'feed', 'pageErrors', 'act', 'batch', 'status', 'requestVerification', 'waitHandoff', 'resumeVerification',
   'crawl', 'fanout', 'crawlRows', 'jobs', 'waitJob', 'jobResult', 'submitJob', 'resumeJob', 'stopJob', 'cancelJob', 'scriptVersions', 'rerunScript', 'diagnostic']);
 
@@ -123,27 +123,89 @@ function validateServiceAction(action, args) {
       (!args.fullPage && typeof args.maxHeight === 'number' && args.maxHeight > MAX_IMAGE_SIDE))) {
     return 'A full-page capture is exclusive with ref, rect and annotate. Heights over 1280 pixels require fullPage.';
   }
-  if (action === 'fanout' && (!nonemptyText(args.id) || args.id.length > 128 ||
-      !Array.isArray(args.urls) || !args.urls.length || args.urls.length > 25)) {
-    return 'fanout requires a window ID and 1–25 HTTP(S) URLs.';
+  if (action === 'fanout') {
+    const multi = Array.isArray(args.profiles);
+    const single = nonemptyText(args.id) && Array.isArray(args.urls);
+    if (multi && single) return 'fanout accepts either (id + urls) or (profiles + url), not both.';
+    if (multi) {
+      if (!args.profiles.length || args.profiles.length > 50 ||
+          args.profiles.some(p => !nonemptyText(p) || p.length > PROFILE_VALUE_LIMIT) ||
+          !nonemptyText(args.url) || args.url.length > 4096) {
+        return 'Multi-profile fanout requires 1–50 profile names/IDs and one HTTP(S) url.';
+      }
+    } else if (!nonemptyText(args.id) || args.id.length > 128 ||
+        !Array.isArray(args.urls) || !args.urls.length || args.urls.length > 25) {
+      return 'fanout requires either (id + 1–25 urls) or (1–50 profiles + url).';
+    }
+    if (args.timeoutMs !== undefined && (!Number.isSafeInteger(args.timeoutMs) || args.timeoutMs < 1000 || args.timeoutMs > 60_000)) {
+      return 'fanout timeoutMs must be an integer from 1000 to 60000.';
+    }
+    if (args.maxChars !== undefined && (!Number.isSafeInteger(args.maxChars) || args.maxChars < 200 || args.maxChars > 65536)) {
+      return 'fanout maxChars must be an integer from 200 to 65536.';
+    }
+  }
+  if (action === 'profiles') {
+    const allowed = ['group', 'provider', 'search', 'openOnly', 'refresh', 'includeNotes', 'limit', 'offset'];
+    if (Object.keys(args).some(key => !allowed.includes(key)) ||
+        (args.group !== undefined && (typeof args.group !== 'string' || args.group.length > 100)) ||
+        (args.provider !== undefined && !['all', 'chrome', 'bitbrowser'].includes(args.provider)) ||
+        (args.search !== undefined && (typeof args.search !== 'string' || args.search.length > 120)) ||
+        (args.openOnly !== undefined && typeof args.openOnly !== 'boolean') ||
+        (args.refresh !== undefined && typeof args.refresh !== 'boolean') ||
+        (args.includeNotes !== undefined && typeof args.includeNotes !== 'boolean') ||
+        (args.limit !== undefined && (!Number.isSafeInteger(args.limit) || args.limit < 1 || args.limit > 500)) ||
+        (args.offset !== undefined && (!Number.isSafeInteger(args.offset) || args.offset < 0 || args.offset > 10000))) {
+      return 'profiles accepts optional group, provider, search, openOnly, refresh, includeNotes, limit (1–500) and offset.';
+    }
+  }
+  if (action === 'updateProfile') {
+    const allowed = ['profile', 'profiles', 'notes', 'group'];
+    const hasSingle = nonemptyText(args.profile) && args.profile.length <= PROFILE_VALUE_LIMIT;
+    const hasBatch = Array.isArray(args.profiles) && args.profiles.length >= 1 && args.profiles.length <= 50 &&
+      args.profiles.every(p => nonemptyText(p) && p.length <= PROFILE_VALUE_LIMIT);
+    const hasNotes = typeof args.notes === 'string' && args.notes.length <= 500;
+    const hasGroup = typeof args.group === 'string' && args.group.length <= 80;
+    if (Object.keys(args).some(key => !allowed.includes(key)) ||
+        (hasSingle && hasBatch) || (!hasSingle && !hasBatch) ||
+        (args.notes !== undefined && !hasNotes) ||
+        (args.group !== undefined && !hasGroup) ||
+        (!hasNotes && !hasGroup)) {
+      return 'updateProfile only updates notes and/or group for one profile or 1–50 profiles (never proxy, fingerprint, or delete).';
+    }
+  }
+  if (action === 'close') {
+    const allowed = ['id', 'profile', 'keepProfileOpen'];
+    const hasId = nonemptyText(args.id) && args.id.length <= 128;
+    const hasProfile = nonemptyText(args.profile) && args.profile.length <= PROFILE_VALUE_LIMIT;
+    if (Object.keys(args).some(key => !allowed.includes(key)) ||
+        (!hasId && !hasProfile) ||
+        (args.id !== undefined && !hasId) ||
+        (args.profile !== undefined && !hasProfile) ||
+        (args.keepProfileOpen !== undefined && typeof args.keepProfileOpen !== 'boolean')) {
+      return 'close expects a tab id and/or a profile name/ID to close.';
+    }
   }
   if (args.diagnostics !== undefined && (typeof args.diagnostics !== 'boolean' || !['act', 'submitJob'].includes(action))) {
     return 'Provide diagnostics as a boolean on act or submitJob';
   }
-  if (['profiles', 'service', 'disconnectTaskSession'].includes(action) && Object.keys(args).length) {
+  if (['service', 'disconnectTaskSession'].includes(action) && Object.keys(args).length) {
     return action + ' does not take any arguments';
   }
   if (action === 'finishTask' && (!validTaskId(args.taskId) || Object.keys(args).some(key => key !== 'taskId'))) {
     return 'finishTask expects only an optional taskId';
   }
-  if (action === 'open' && (Object.keys(args).some(key => !['url', 'profile', 'newProfile', 'taskId', 'ephemeral'].includes(key)) ||
+  if (action === 'open' && (Object.keys(args).some(key => !['url', 'profile', 'newProfile', 'taskId', 'ephemeral', 'timeoutMs'].includes(key)) ||
       !validTaskId(args.taskId) ||
       !optionalText(args.url, 4096) || !optionalText(args.profile, PROFILE_VALUE_LIMIT) ||
       !optionalText(args.newProfile, PROFILE_VALUE_LIMIT) || (args.profile !== undefined && args.newProfile !== undefined) ||
       (args.ephemeral !== undefined && typeof args.ephemeral !== 'boolean') ||
+      (args.timeoutMs !== undefined && (!Number.isSafeInteger(args.timeoutMs) || args.timeoutMs < 3000 || args.timeoutMs > 60_000)) ||
       (args.ephemeral === true && (!args.taskId || args.profile !== undefined || args.newProfile !== undefined)))) {
     if (args.ephemeral === true) return 'A temporary Profile requires taskId and is exclusive with profile and newProfile';
-    return 'open expects at most one existing profile or new profile name and an optional URL';
+    return 'open expects at most one existing profile or new profile name, an optional URL, and an optional timeoutMs (3000–60000)';
+  }
+  if (action === 'act' && args.timeoutMs !== undefined && (!Number.isSafeInteger(args.timeoutMs) || args.timeoutMs < 3000 || args.timeoutMs > 60_000)) {
+    return 'act timeoutMs must be an integer from 3000 to 60000';
   }
   if (['act', 'batch'].includes(action) && !validTaskId(args.taskId)) return 'Use a taskId of up to 80 letters, digits, hyphens or underscores';
   if (action === 'requestCollection' && (Object.keys(args).some(key => !['id', 'reason'].includes(key)) ||

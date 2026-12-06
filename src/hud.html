@@ -1,0 +1,204 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline';">
+  <title>TaskMaster HUD</title>
+  <style>
+    * { box-sizing: border-box; user-select: none; }
+    html, body {
+      margin: 0; padding: 0; width: 100%; height: 100%;
+      background: transparent; overflow: hidden;
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Segoe UI Variable", "Microsoft YaHei UI", sans-serif;
+      font-size: 12.5px; color: #1d1d1f;
+      -webkit-font-smoothing: antialiased;
+    }
+    .hud-wrap { width: 100%; height: 100%; display: flex; flex-direction: column; justify-content: flex-end; align-items: flex-end; padding: 4px; }
+    .pill {
+      display: inline-flex; align-items: center; gap: 7px;
+      height: 34px; padding: 0 11px 0 10px;
+      background: rgba(255, 255, 255, 0.94);
+      border: 1px solid rgba(0, 0, 0, 0.10);
+      border-radius: 99px;
+      box-shadow: 0 6px 20px rgba(0, 0, 0, 0.12), 0 1px 3px rgba(0, 0, 0, 0.06);
+      cursor: pointer; -webkit-app-region: no-drag;
+    }
+    .pill.is-recording {
+      background: rgba(29, 29, 31, 0.94); color: #ffffff; border-color: rgba(255, 255, 255, 0.14);
+    }
+    .dot { width: 8px; height: 8px; border-radius: 50%; background: #0071e3; flex-shrink: 0; }
+    .pill.is-recording .dot { background: #ff3b30; animation: pulse 1s infinite; }
+    .pill.is-locked .dot { background: #ff9500; }
+    @keyframes pulse { 0%, 100% { opacity: 1; transform: scale(1); } 50% { opacity: 0.45; transform: scale(0.86); } }
+    .pill-label { font-weight: 600; white-space: nowrap; }
+    .pill-btn {
+      border: none; background: rgba(255, 59, 48, 0.9); color: #fff;
+      font-size: 11px; font-weight: 600; padding: 2px 8px; border-radius: 99px; cursor: pointer;
+    }
+    .drag-handle { -webkit-app-region: drag; cursor: move; opacity: 0.42; font-size: 12px; padding: 0 2px; }
+
+    .panel {
+      width: 262px;
+      background: rgba(255, 255, 255, 0.97);
+      border: 1px solid rgba(0, 0, 0, 0.09);
+      border-radius: 14px;
+      box-shadow: 0 14px 36px rgba(0, 0, 0, 0.16), 0 2px 6px rgba(0, 0, 0, 0.06);
+      padding: 12px; display: flex; flex-direction: column; gap: 10px;
+    }
+    .panel-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; -webkit-app-region: drag; }
+    .panel-title { font-weight: 600; font-size: 12.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .icon-x {
+      -webkit-app-region: no-drag; border: none; background: rgba(0,0,0,0.05); color: #6e6e73;
+      width: 22px; height: 22px; border-radius: 99px; cursor: pointer; font-size: 13px; display: grid; place-items: center;
+    }
+    .icon-x:hover { background: rgba(0,0,0,0.1); color: #1d1d1f; }
+    .btn-row { display: flex; gap: 6px; }
+    .btn {
+      flex: 1; height: 30px; border-radius: 8px; border: 1px solid rgba(0,0,0,0.1);
+      background: #ffffff; color: #1d1d1f; font-size: 12px; font-weight: 500; cursor: pointer;
+    }
+    .btn:hover { background: #f5f5f7; }
+    .btn-rec { background: #1d1d1f; color: #fff; border-color: transparent; }
+    .btn-rec:hover { background: #333336; }
+    .btn-stop { background: #ff3b30; color: #fff; border-color: transparent; }
+    .btn-lock-on { background: #fff4e5; color: #b25000; border-color: #ffd08a; }
+    .name-input {
+      width: 100%; height: 30px; border-radius: 8px; border: 1px solid rgba(0,0,0,0.14);
+      padding: 0 9px; font-size: 12px; outline: none; background: #fff; color: #1d1d1f;
+    }
+    .name-input:focus { border-color: #0071e3; }
+    .macro-list { display: flex; flex-direction: column; gap: 4px; max-height: 112px; overflow-y: auto; }
+    .macro-item {
+      display: flex; align-items: center; justify-content: space-between; gap: 6px;
+      padding: 5px 8px; border-radius: 8px; background: #f5f5f7;
+    }
+    .macro-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; }
+    .play-btn {
+      border: none; background: #0071e3; color: #fff; font-size: 11px; font-weight: 600;
+      padding: 3px 8px; border-radius: 6px; cursor: pointer; flex-shrink: 0;
+    }
+    .muted { color: #86868b; font-size: 11.5px; text-align: center; padding: 4px 0; }
+    .status-msg { font-size: 11.5px; color: #0071e3; min-height: 15px; }
+    [hidden] { display: none !important; }
+  </style>
+</head>
+<body>
+  <div class="hud-wrap">
+    <div id="pillView" class="pill" title="点击展开宏录制与人工接管锁">
+      <span class="drag-handle" title="拖动悬浮球">⋮⋮</span>
+      <span class="dot"></span>
+      <span id="pillLabel" class="pill-label">宏助手</span>
+      <button id="pillStopBtn" class="pill-btn" type="button" hidden>停止</button>
+    </div>
+
+    <div id="panelView" class="panel" hidden>
+      <div class="panel-head">
+        <span id="panelTitle" class="panel-title">窗口宏助手</span>
+        <div style="display:flex;gap:4px;-webkit-app-region:no-drag">
+          <button id="collapseBtn" class="icon-x" type="button" title="收起">–</button>
+          <button id="closeHudBtn" class="icon-x" type="button" title="关闭悬浮助手">×</button>
+        </div>
+      </div>
+
+      <div id="saveNameWrap" hidden>
+        <input id="macroNameInput" class="name-input" type="text" placeholder="输入宏名称，回车保存…">
+      </div>
+
+      <div class="btn-row">
+        <button id="recBtn" class="btn btn-rec" type="button">● 开始录制</button>
+        <button id="stopBtn" class="btn btn-stop" type="button" hidden>■ 保存宏</button>
+        <button id="lockBtn" class="btn" type="button">人工锁</button>
+      </div>
+
+      <div id="macroList" class="macro-list"></div>
+      <div id="statusMsg" class="status-msg" hidden></div>
+    </div>
+  </div>
+  <script>
+    const hud = window.taskMasterHud;
+    const $ = id => document.getElementById(id);
+    let expanded = false;
+    let state = { profileName: '', recording: false, steps: 0, humanLock: false, macros: [] };
+
+    function render() {
+      $('pillView').hidden = expanded;
+      $('panelView').hidden = !expanded;
+      $('pillView').className = 'pill' + (state.recording ? ' is-recording' : state.humanLock ? ' is-locked' : '');
+      $('pillLabel').textContent = state.recording
+        ? `录制中 · ${state.steps}步`
+        : state.humanLock ? '已人工锁定' : '宏助手';
+      $('pillStopBtn').hidden = !state.recording;
+
+      $('panelTitle').textContent = state.profileName || '窗口宏助手';
+      $('recBtn').hidden = state.recording;
+      $('stopBtn').hidden = !state.recording;
+      $('saveNameWrap').hidden = !state.recording;
+      $('lockBtn').textContent = state.humanLock ? '🔓 解除锁定' : '🔒 人工锁';
+      $('lockBtn').className = 'btn' + (state.humanLock ? ' btn-lock-on' : '');
+
+      const list = $('macroList');
+      if (!state.macros?.length) {
+        list.innerHTML = '<div class="muted">当前站点暂无已录宏</div>';
+      } else {
+        list.innerHTML = state.macros.map(m =>
+          `<div class="macro-item"><span class="macro-name" title="${m.name.replace(/"/g, '&quot;')}">${m.name} (${m.stepsCount}步)</span><button class="play-btn" data-play="${m.id}" type="button">回放</button></div>`
+        ).join('');
+      }
+    }
+
+    function flash(msg) {
+      const el = $('statusMsg');
+      el.textContent = msg;
+      el.hidden = !msg;
+      if (msg) setTimeout(() => { el.hidden = true; }, 2600);
+    }
+
+    function toggleExpand(next) {
+      expanded = next;
+      hud.setExpanded(expanded);
+      render();
+    }
+
+    $('pillView').addEventListener('click', e => {
+      if (e.target === $('pillStopBtn')) return;
+      toggleExpand(true);
+    });
+    $('pillStopBtn').addEventListener('click', e => {
+      e.stopPropagation();
+      toggleExpand(true);
+      $('macroNameInput').focus();
+    });
+    $('collapseBtn').addEventListener('click', () => toggleExpand(false));
+    $('closeHudBtn').addEventListener('click', () => hud.action('closeHud'));
+
+    $('recBtn').addEventListener('click', async () => {
+      const r = await hud.action('startRecording');
+      if (r?.error) flash(r.error);
+      else toggleExpand(false);
+    });
+    async function doStop() {
+      const name = $('macroNameInput').value.trim();
+      const r = await hud.action('stopRecording', { name: name || undefined });
+      $('macroNameInput').value = '';
+      if (r?.error) flash(r.error);
+      else flash(r?.saved ? '已保存宏' : (r?.message || '已停止'));
+    }
+    $('stopBtn').addEventListener('click', () => void doStop());
+    $('macroNameInput').addEventListener('keydown', e => { if (e.key === 'Enter') void doStop(); });
+    $('lockBtn').addEventListener('click', async () => {
+      const r = await hud.action('toggleLock');
+      if (r?.error) flash(r.error);
+    });
+    $('macroList').addEventListener('click', async e => {
+      const btn = e.target.closest('[data-play]');
+      if (!btn) return;
+      const r = await hud.action('replayMacro', { id: btn.dataset.play });
+      if (r?.error) flash(r.error);
+      else flash(`回放完成 ${r?.completed ?? 0}/${r?.total ?? 0}`);
+    });
+
+    hud.onState(next => { state = next || state; render(); });
+    hud.action('getState').then(next => { if (next) { state = next; render(); } });
+  </script>
+</body>
+</html>

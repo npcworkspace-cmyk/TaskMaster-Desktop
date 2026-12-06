@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="zh-CN">
+<html lang="zh-CN" data-theme="light">
 <head>
   <meta charset="utf-8">
   <meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self';">
@@ -9,12 +9,12 @@
 </head>
 <body>
   <div class="app-shell">
-    <!-- Left Navigation Rail -->
+    <!-- Left Apple Frosted Navigation Rail -->
     <aside class="sidebar">
       <div class="sidebar-top">
         <div class="brand-area">
-          <div id="robotBadge" class="robot-badge state-realtime" title="TaskMaster 智能状态">
-            <svg id="robotSvg" class="robot-svg" viewBox="0 0 48 48" width="28" height="28" aria-hidden="true">
+          <div id="robotBadge" class="robot-badge state-realtime" title="TaskMaster 状态">
+            <svg id="robotSvg" class="robot-svg" viewBox="0 0 48 48" width="24" height="24" aria-hidden="true">
               <line class="robot-antenna" x1="24" y1="6" x2="24" y2="12" stroke="currentColor" stroke-width="2.6" stroke-linecap="round"/>
               <circle class="robot-bulb" cx="24" cy="5" r="3" fill="currentColor"/>
               <rect class="robot-head" x="9" y="12" width="30" height="24" rx="8" fill="currentColor" opacity="0.14" stroke="currentColor" stroke-width="2.4"/>
@@ -27,59 +27,38 @@
           </div>
           <div class="brand-text">
             <div class="brand-title">TaskMaster</div>
-            <div id="engineSummary" class="brand-sub">正在检测引擎…</div>
+            <div id="engineSummary" class="brand-sub">检测中…</div>
           </div>
         </div>
 
         <nav class="nav-menu" id="navMenu">
-          <div class="nav-group-label">工作空间</div>
           <button class="nav-item active" data-tab="profiles" type="button">
             <span class="nav-item-main">
-              <svg class="nav-icon" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7"><rect x="3" y="3" width="6" height="6" rx="1.5"/><rect x="11" y="3" width="6" height="6" rx="1.5"/><rect x="3" y="11" width="6" height="6" rx="1.5"/><rect x="11" y="11" width="6" height="6" rx="1.5"/></svg>
+              <svg class="nav-icon" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.65"><rect x="3" y="3" width="6" height="6" rx="1.6"/><rect x="11" y="3" width="6" height="6" rx="1.6"/><rect x="3" y="11" width="6" height="6" rx="1.6"/><rect x="11" y="11" width="6" height="6" rx="1.6"/></svg>
               <span>环境列表</span>
             </span>
             <span id="navProfileCount" class="nav-badge">0</span>
           </button>
+
           <button class="nav-item" data-tab="bitbrowser" type="button">
             <span class="nav-item-main">
-              <svg class="nav-icon" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7"><circle cx="10" cy="10" r="7"/><path d="M3.5 10h13M10 3a11 11 0 0 1 0 14M10 3a11 11 0 0 0 0 14"/></svg>
+              <svg class="nav-icon" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.65"><circle cx="10" cy="10" r="7"/><path d="M3.5 10h13M10 3a11 11 0 0 1 0 14M10 3a11 11 0 0 0 0 14"/></svg>
               <span>比特浏览器</span>
             </span>
             <span id="navBitCount" class="nav-badge" hidden>0</span>
           </button>
 
-          <div class="nav-group-label">环境配置</div>
-          <button class="nav-item" data-tab="proxies" type="button">
+          <button class="nav-item" data-tab="tools" type="button">
             <span class="nav-item-main">
-              <svg class="nav-icon" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M4 10h12M12 6l4 4-4 4M8 14l-4-4 4-4"/></svg>
-              <span>网络代理</span>
-            </span>
-          </button>
-          <button class="nav-item" data-tab="extensions" type="button">
-            <span class="nav-item-main">
-              <svg class="nav-icon" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M11 3.5a2 2 0 1 1 2 2h2.5v4.5a2 2 0 1 1 0 4V17H4v-3.5a2 2 0 1 1 0-4V5.5h5a2 2 0 0 1 2-2Z"/></svg>
-              <span>扩展插件</span>
-            </span>
-          </button>
-          <button class="nav-item" data-tab="passwords" type="button">
-            <span class="nav-item-main">
-              <svg class="nav-icon" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7"><circle cx="7.5" cy="10" r="3.5"/><path d="M11 10h6M15 10v2.5M17 10v2"/></svg>
-              <span>密码迁移</span>
-            </span>
-          </button>
-          <button class="nav-item" data-tab="jobs" type="button">
-            <span class="nav-item-main">
-              <svg class="nav-icon" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7"><circle cx="10" cy="10" r="7"/><path d="M10 6.5V10l2.5 2"/></svg>
-              <span>任务与宏</span>
+              <svg class="nav-icon" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.65"><path d="M11 3.5a2 2 0 1 1 2 2h2.5v4.5a2 2 0 1 1 0 4V17H4v-3.5a2 2 0 1 1 0-4V5.5h5a2 2 0 0 1 2-2Z"/></svg>
+              <span>工具箱</span>
             </span>
             <span id="navJobCount" class="nav-badge" hidden>0</span>
           </button>
 
-          <div class="nav-spacer"></div>
-
           <button class="nav-item" data-tab="settings" type="button">
             <span class="nav-item-main">
-              <svg class="nav-icon" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7"><circle cx="10" cy="10" r="2.7"/><path d="M10 3v2M10 15v2M3 10h2M15 10h2M5 5l1.5 1.5M13.5 13.5L15 15M15 5l-1.5 1.5M6.5 13.5L5 15"/></svg>
+              <svg class="nav-icon" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.65"><circle cx="10" cy="10" r="2.7"/><path d="M10 3v2M10 15v2M3 10h2M15 10h2M5 5l1.5 1.5M13.5 13.5L15 15M15 5l-1.5 1.5M6.5 13.5L5 15"/></svg>
               <span>设置与日志</span>
             </span>
           </button>
@@ -88,22 +67,23 @@
 
       <div class="sidebar-footer">
         <div class="sidebar-agents">
-          <div class="sidebar-section-title">AI Agent 动态</div>
+          <div class="sidebar-foot-head">
+            <span class="sidebar-section-title">AI Agent</span>
+            <button id="themeToggleBtn" class="icon-btn" type="button" title="切换浅色 / 深色外观" aria-label="切换主题">
+              <svg id="themeIconSun" viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5"><circle cx="8" cy="8" r="3"/><path d="M8 1.5v1.6M8 12.9v1.6M1.5 8h1.6M12.9 8h1.6M3.4 3.4l1.1 1.1M11.5 11.5l1.1 1.1M12.6 3.4l-1.1 1.1M4.5 11.5l-1.1 1.1"/></svg>
+              <svg id="themeIconMoon" viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" hidden><path d="M13.2 9.8A5.5 5.5 0 0 1 6.2 2.8a5.5 5.5 0 1 0 7 7Z"/></svg>
+            </button>
+          </div>
           <div id="agentFeed" class="agent-feed">
             <div class="agent-empty">等待本机 Agent 接入</div>
           </div>
         </div>
-        <div class="sidebar-metrics">
-          <span id="chromeChip" class="metric-chip">Chrome 检测中</span>
-          <span id="bitChip" class="metric-chip">比特未启用</span>
-          <span id="memChip" class="metric-chip">内存 --</span>
-        </div>
       </div>
     </aside>
 
-    <!-- Main Workspace Column -->
+    <!-- Pure White Main Workspace -->
     <div class="workspace-main">
-      <!-- Clean Top Header -->
+      <!-- Integrated Frameless Top Header -->
       <header class="topbar">
         <div class="topbar-left">
           <h1 id="pageTitle" class="page-title">环境列表</h1>
@@ -111,17 +91,7 @@
         </div>
 
         <div class="topbar-actions">
-          <div class="window-controls">
-            <button id="tileWindowsBtn" class="btn btn-ghost btn-sm" type="button" title="将运行中的窗口等比例铺排并置顶">
-              <svg class="btn-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="2" y="2" width="5" height="5" rx="1"/><rect x="9" y="2" width="5" height="5" rx="1"/><rect x="2" y="9" width="5" height="5" rx="1"/><rect x="9" y="9" width="5" height="5" rx="1"/></svg>
-              <span>铺排</span>
-            </button>
-            <button id="minimizeWindowsBtn" class="btn btn-ghost btn-sm" type="button" title="一键最小化全部运行窗口">
-              <svg class="btn-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M3 11h10"/></svg>
-              <span>收拢</span>
-            </button>
-          </div>
-          <button id="copyAgentBtn" class="btn btn-secondary btn-sm" type="button" title="复制本机 MCP 配置，一键接入 Claude / Codex / Antigravity / Cursor">
+          <button id="connectAgentBtn" class="btn btn-secondary btn-sm" type="button">
             <svg class="btn-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M6.5 9.5l3-3M5 7L3.5 8.5a2.1 2.1 0 0 0 3 3L8 10M11 9l1.5-1.5a2.1 2.1 0 0 0-3-3L8 6"/></svg>
             <span>连接 Agent</span>
           </button>
@@ -129,17 +99,17 @@
         </div>
       </header>
 
-      <!-- Multi-Window Verification Queue Banner -->
+      <!-- Global Multi-Window Verification Banner -->
       <section id="verificationBanner" class="verify-banner" hidden>
         <div class="verify-banner-head">
           <span class="verify-dot"></span>
-          <strong>待人工验证队列</strong>
-          <span id="verificationCount" class="pill pill-amber">0</span>
+          <strong>等待人工验证</strong>
+          <span id="verificationCount" class="verify-count-badge">0</span>
         </div>
         <div id="verificationList" class="verify-list"></div>
       </section>
 
-      <!-- Scrollable Content Canvas -->
+      <!-- Scrollable Pure White Canvas -->
       <main class="main-panel">
         <div id="toast" class="toast" hidden></div>
 
@@ -163,255 +133,272 @@
               <option value="running">运行中</option>
               <option value="verification">待验证</option>
             </select>
-            <div class="segmented segmented-icons" id="viewToggle">
-              <button class="seg-btn active" data-view="cards" type="button" title="卡片视图">卡片</button>
-              <button class="seg-btn" data-view="table" type="button" title="列表视图（适合大量环境）">列表</button>
+            <div class="segmented" id="viewToggle">
+              <button class="seg-btn active" data-view="cards" type="button">卡片</button>
+              <button class="seg-btn" data-view="table" type="button">列表</button>
             </div>
           </div>
 
           <div id="batchBar" class="batch-bar" hidden>
             <span class="batch-count">已选 <strong id="batchCount">0</strong> 个环境</span>
             <div class="batch-actions">
-              <button id="batchOpenBtn" class="btn btn-sm btn-primary-light" type="button">批量启动</button>
-              <button id="batchCloseBtn" class="btn btn-sm btn-ghost-dark" type="button">批量关闭</button>
-              <button id="batchGroupBtn" class="btn btn-sm btn-ghost-dark" type="button">批量分组</button>
-              <button id="batchDeleteBtn" class="btn btn-sm btn-danger-dark" type="button">删除</button>
-              <button id="batchClearBtn" class="btn btn-sm btn-ghost-dark" type="button">取消</button>
+              <button id="batchOpenBtn" class="btn btn-xs btn-apple-blue" type="button">批量启动</button>
+              <button id="batchCloseBtn" class="btn btn-xs btn-ghost-dark" type="button">批量关闭</button>
+              <button id="batchGroupBtn" class="btn btn-xs btn-ghost-dark" type="button">批量分组</button>
+              <button id="batchDeleteBtn" class="btn btn-xs btn-danger-dark" type="button">删除</button>
+              <button id="batchClearBtn" class="btn btn-xs btn-ghost-dark" type="button">取消</button>
             </div>
           </div>
 
           <div id="profilesContainer" class="profiles-grid"></div>
         </section>
 
-        <!-- TAB 2: PROXIES -->
-        <section id="tab-proxies" class="tab-panel panel-narrow" hidden>
-          <p class="section-intro">为本机 Chrome 环境配置独立代理与免重启动态换 IP；比特浏览器代理继续完全由比特管理。</p>
-          <div class="panel-grid-2">
-            <div class="card">
-              <h3>单环境代理配置</h3>
-              <p class="muted-text">支持 HTTP、HTTPS 及带账密 SOCKS5h（远程 DNS 防泄漏）。</p>
-              <div class="form-row">
-                <label>目标环境</label>
-                <select id="proxyProfileSelect" class="select"></select>
-              </div>
-              <div class="form-row-2">
-                <div class="form-row">
-                  <label>代理模式</label>
-                  <select id="proxyModeSelect" class="select">
-                    <option value="system">跟随系统直连</option>
-                    <option value="fixed">固定静态代理</option>
-                    <option value="extract">动态提取链接</option>
-                  </select>
-                </div>
-                <div class="form-row">
-                  <label>协议</label>
-                  <select id="proxyProtoSelect" class="select">
-                    <option value="http">HTTP</option>
-                    <option value="https">HTTPS</option>
-                    <option value="socks5">SOCKS5 / SOCKS5h</option>
-                  </select>
-                </div>
-              </div>
-              <div class="form-row">
-                <label>代理地址或提取链接</label>
-                <input id="proxySourceInput" class="input" type="text" placeholder="ip:port 或 https://api.provider.com/getip">
-              </div>
-              <div class="form-row-2">
-                <div class="form-row">
-                  <label>用户名（可选）</label>
-                  <input id="proxyUserInput" class="input" type="text" placeholder="username">
-                </div>
-                <div class="form-row">
-                  <label>密码（系统加密保存）</label>
-                  <input id="proxyPassInput" class="input" type="password" placeholder="password">
-                </div>
-              </div>
-              <div class="btn-row">
-                <button id="saveProxyBtn" class="btn btn-primary" type="button">保存并生效</button>
-                <button id="rotateProxyBtn" class="btn btn-ghost" type="button">免重启换 IP</button>
-              </div>
-              <div id="proxyStatusOut" class="status-box"></div>
-            </div>
-
-            <div class="card">
-              <h3>批量粘贴静态代理</h3>
-              <p class="muted-text">每行一条，支持 <code>ip:port</code>、<code>ip:port:user:pass</code> 或完整协议 URL。</p>
-              <textarea id="bulkProxyText" class="textarea" rows="7" placeholder="198.51.100.10:8080:user1:pass1&#10;socks5://user2:pass2@198.51.100.11:1080"></textarea>
-              <div class="btn-row">
-                <button id="parseBulkProxyBtn" class="btn btn-secondary btn-sm" type="button">解析列表</button>
-                <button id="autoMapBulkProxyBtn" class="btn btn-ghost btn-sm" type="button">顺序分配环境</button>
-                <button id="saveBulkProxyBtn" class="btn btn-primary btn-sm" type="button">批量写入</button>
-              </div>
-              <div id="bulkProxyTableWrap" class="table-wrap"></div>
-            </div>
-          </div>
-        </section>
-
-        <!-- TAB 3: BITBROWSER -->
+        <!-- TAB 2: BITBROWSER (Minimalist 1-Card Status + Collapsed Advanced) -->
         <section id="tab-bitbrowser" class="tab-panel panel-narrow" hidden>
-          <p class="section-intro">只读同步你的比特浏览器环境供 AI Agent 调用，绝不修改比特里的 IP、代理、指纹或扩展配置。</p>
-          <div class="card">
-            <div class="card-head-row">
-              <div>
-                <h3>连接配置</h3>
-                <p class="muted-text">默认在 Agent 任务完成后干净关闭窗口；广告投放等常驻分组可加入下方白名单。</p>
+          <div class="card hero-status-card">
+            <div class="hero-status-top">
+              <div class="hero-status-left">
+                <span id="bitStatusDot" class="hero-dot"></span>
+                <div>
+                  <h2 id="bitStatusHeading" class="hero-title">比特浏览器未连接</h2>
+                  <p id="bitStatusSub" class="hero-sub">只读同步窗口供 Agent 调用，绝不修改代理、指纹与扩展</p>
+                </div>
               </div>
-              <label class="switch-label">
-                <input id="bitEnabledCheck" type="checkbox"> 启用比特桥接
+              <label class="apple-switch" title="启用或停用比特桥接">
+                <input id="bitEnabledCheck" type="checkbox">
+                <span class="apple-switch-track"></span>
               </label>
             </div>
-            <div class="form-row-3">
-              <div class="form-row">
-                <label>本地 API 地址</label>
-                <input id="bitUrlInput" class="input" type="text" value="http://127.0.0.1:54345">
-              </div>
-              <div class="form-row">
-                <label>鉴权 Token（加密存储）</label>
-                <input id="bitTokenInput" class="input" type="password" placeholder="留空保持已保存 Token">
-              </div>
-              <div class="form-row">
-                <label>同时运行上限</label>
-                <input id="bitMaxConcurrentInput" class="input" type="number" min="1" max="64" value="8">
-              </div>
-            </div>
-            <div class="form-row">
-              <label>任务后保持打开的分组白名单（逗号分隔）</label>
-              <input id="bitKeepOpenGroupsInput" class="input" type="text" placeholder="例如：Google Ads, Meta Ads">
-            </div>
-            <div class="btn-row">
-              <button id="bitSaveBtn" class="btn btn-primary" type="button">保存配置</button>
-              <button id="bitTestBtn" class="btn btn-ghost" type="button">测试连通</button>
-              <button id="bitSyncBtn" class="btn btn-secondary" type="button">同步全部窗口</button>
-              <button id="bitScanBtn" class="btn btn-ghost" type="button">内核兼容性扫描</button>
-              <button id="bitProbeBtn" class="btn btn-ghost" type="button">真机 10 项探针</button>
-            </div>
-            <div id="bitDiagnosisOut" class="diagnosis-box"></div>
-          </div>
-        </section>
 
-        <!-- TAB 4: EXTENSIONS -->
-        <section id="tab-extensions" class="tab-panel panel-narrow" hidden>
-          <p class="section-intro">为本机 Chrome 环境免重启热装、卸载及同步扩展配置（同步时自动过滤敏感凭据）。</p>
-          <div class="card">
-            <div class="card-head-row">
-              <h3>安装扩展</h3>
-              <div class="btn-row" style="margin:0">
-                <button id="extAddFolderBtn" class="btn btn-primary btn-sm" type="button">+ 选择文件夹</button>
-                <button id="extAddFileBtn" class="btn btn-ghost btn-sm" type="button">+ 导入 ZIP / CRX</button>
-              </div>
+            <div class="hero-actions">
+              <button id="bitAutoDetectBtn" class="btn btn-primary" type="button">一键自动连接比特</button>
+              <button id="bitSyncBtn" class="btn btn-primary" type="button" hidden>刷新同步</button>
+              <button id="bitCleanupIdleBtn" class="btn btn-secondary" type="button" hidden>清理残留窗口</button>
             </div>
-            <div class="form-row-inline">
-              <input id="extStoreInput" class="input" type="text" placeholder="粘贴 Chrome 网上应用店链接或扩展 ID…">
-              <button id="extStoreInstallBtn" class="btn btn-secondary" type="button">从商店安装</button>
-            </div>
-            <div id="extensionsList" class="ext-list"></div>
-          </div>
-        </section>
 
-        <!-- TAB 5: PASSWORD CSV MIGRATION -->
-        <section id="tab-passwords" class="tab-panel panel-narrow" hidden>
-          <p class="section-intro">按网站安全迁移 Chrome / Edge / 1Password 导出的密码，纯内存解析不展示明文，导入后一键彻底擦除临时文件。</p>
-          <div class="card">
-            <div class="stepper-bar">
-              <button id="csvChooseBtn" class="btn btn-primary" type="button">1. 选择密码 CSV</button>
-              <select id="csvTargetProfile" class="select"></select>
-              <button id="csvExportBtn" class="btn btn-secondary" type="button" disabled>2. 打开 Chrome 导入勾选站点</button>
-              <button id="csvWipeBtn" class="btn btn-danger" type="button" disabled>3. 完成并擦除临时文件</button>
-            </div>
-            <div id="csvMetaBar" class="muted-text"></div>
-            <div class="form-row-inline" id="csvFilterBar" hidden>
-              <input id="csvSiteSearch" class="input" type="search" placeholder="筛选网站域名（例如 google.com, reddit.com）…">
-              <button id="csvSelectAllBtn" class="btn btn-ghost btn-sm" type="button">全选可见</button>
-              <button id="csvClearAllBtn" class="btn btn-ghost btn-sm" type="button">清空勾选</button>
-            </div>
-            <div id="csvSitesList" class="csv-sites-grid"></div>
-          </div>
-        </section>
-
-        <!-- TAB 6: JOBS & MACRO RECORDER -->
-        <section id="tab-jobs" class="tab-panel panel-narrow" hidden>
-          <p class="section-intro">管理后台批量采集任务与可复用断点，或针对固定重复流程录制本地快捷宏。</p>
-          <div class="card">
-            <div class="card-head-row">
-              <div>
-                <h3>后台采集任务</h3>
-                <p class="muted-text">支持中断后从断点续跑，任务状态保存在本机。</p>
-              </div>
-              <button id="cleanupJobsBtn" class="btn btn-ghost btn-sm" type="button">清理已完成临时文件</button>
-            </div>
-            <div id="jobsList" class="jobs-list"></div>
-          </div>
-
-          <div class="card" id="macroCard">
-            <div class="card-head-row">
-              <div>
-                <h3>本地快捷宏录制</h3>
-                <p class="muted-text">默认关闭；按指定运行窗口手动录制，自动跳过密码与验证码，本地零模型成本回放。</p>
-              </div>
-              <div class="btn-row" id="macroControls" style="margin:0">
-                <select id="macroWindowSelect" class="select"></select>
-                <button id="macroStartBtn" class="btn btn-secondary btn-sm" type="button">开始录制</button>
-                <button id="macroStopBtn" class="btn btn-danger btn-sm" type="button" hidden>停止并保存</button>
-              </div>
-            </div>
-            <div id="macrosList" class="jobs-list"></div>
-          </div>
-        </section>
-
-        <!-- TAB 7: SETTINGS & LOGS -->
-        <section id="tab-settings" class="tab-panel panel-narrow" hidden>
-          <p class="section-intro">配置本机浏览器引擎、连接 AI Agent 客户端，以及查看本地操作审计日志。</p>
-          <div class="panel-grid-2">
-            <div class="settings-col">
-              <div class="card card-accent">
-                <h3>一键接入 AI Agent（MCP）</h3>
-                <p class="muted-text">支持 Claude Code、Claude Desktop、Codex、Antigravity、Cursor、WorkBuddy、Kimi Code CLI 等本机客户端。</p>
-                <div class="btn-row">
-                  <button id="copyMcpPromptBtn" class="btn btn-primary" type="button">复制一键接入提示词</button>
-                  <button id="copyMcpJsonBtn" class="btn btn-ghost" type="button">仅复制 JSON</button>
-                  <button id="openGuideBtn" class="btn btn-ghost" type="button">接入文档</button>
-                </div>
-              </div>
-
-              <div class="card">
-                <h3>引擎与启动偏好</h3>
-                <div class="form-row">
-                  <label>本机 Chrome 路径（留空自动发现）</label>
-                  <div class="form-row-inline" style="margin-bottom:0">
-                    <input id="chromePathInput" class="input" type="text" placeholder="自动检测 Google Chrome / Edge">
-                    <button id="chooseChromeBtn" class="btn btn-ghost" type="button">浏览</button>
+            <details id="bitAdvancedBox" class="disclosure">
+              <summary>连接配置与内核诊断</summary>
+              <div class="disclosure-body">
+                <div class="form-row-3">
+                  <div class="form-row">
+                    <label>本地 API 地址</label>
+                    <input id="bitUrlInput" class="input" type="text" value="http://127.0.0.1:54345">
+                  </div>
+                  <div class="form-row">
+                    <label>鉴权 Token（加密存储）</label>
+                    <input id="bitTokenInput" class="input" type="password" placeholder="留空保持已保存 Token">
+                  </div>
+                  <div class="form-row">
+                    <label>同时运行上限</label>
+                    <input id="bitMaxConcurrentInput" class="input" type="number" min="1" max="64" value="8">
                   </div>
                 </div>
                 <div class="form-row">
-                  <label>默认窗口启动方式</label>
-                  <select id="defaultLaunchModeSelect" class="select">
-                    <option value="behind">背面静默打开（不抢当前焦点，推荐）</option>
-                    <option value="foreground">前台直接弹出</option>
-                    <option value="headless">无头后台运行</option>
-                  </select>
-                </div>
-                <div class="form-row">
-                  <label class="switch-label">
-                    <input id="copilotOverlayCheck" type="checkbox"> 操作时显示页面伴随高亮提示
-                  </label>
+                  <label>任务后保持打开的分组白名单（逗号分隔）</label>
+                  <input id="bitKeepOpenGroupsInput" class="input" type="text" placeholder="例如：Google Ads, Meta Ads">
                 </div>
                 <div class="btn-row">
-                  <button id="saveSettingsBtn" class="btn btn-primary" type="button">保存设置</button>
-                  <button id="exportConfigBtn" class="btn btn-ghost" type="button">导出配置</button>
-                  <button id="importConfigBtn" class="btn btn-ghost" type="button">导入配置</button>
+                  <button id="bitSaveBtn" class="btn btn-primary btn-sm" type="button">保存配置</button>
+                  <button id="bitAutoDetectSubBtn" class="btn btn-secondary btn-sm" type="button">重新读取本机配置</button>
+                  <button id="bitTestBtn" class="btn btn-ghost btn-sm" type="button">测试连通</button>
+                  <button id="bitScanBtn" class="btn btn-ghost btn-sm" type="button">内核扫描</button>
+                  <button id="bitProbeBtn" class="btn btn-ghost btn-sm" type="button">真机 10 项探针</button>
+                </div>
+                <div id="bitDiagnosisOut" class="status-box"></div>
+              </div>
+            </details>
+          </div>
+        </section>
+
+        <!-- TAB 3: TOOLBOX (Proxies / Extensions / Passwords / Jobs & Macros) -->
+        <section id="tab-tools" class="tab-panel panel-narrow" hidden>
+          <div class="subtab-bar">
+            <div class="segmented" id="toolSubtabs">
+              <button class="seg-btn active" data-subtab="proxies" type="button">网络代理</button>
+              <button class="seg-btn" data-subtab="extensions" type="button">扩展插件</button>
+              <button class="seg-btn" data-subtab="passwords" type="button">密码迁移</button>
+              <button class="seg-btn" data-subtab="jobs" type="button">任务与宏</button>
+            </div>
+          </div>
+
+          <!-- Sub-panel 3.1: Proxies (preserves #tab-proxies ID for smoke tests) -->
+          <div id="tab-proxies" class="subtab-panel">
+            <div class="panel-grid-2">
+              <div class="card">
+                <h3>单环境代理</h3>
+                <p class="muted-text">适用于本机 Chrome 环境，支持 HTTP / HTTPS / SOCKS5h。</p>
+                <div class="form-row">
+                  <label>目标环境</label>
+                  <select id="proxyProfileSelect" class="select"></select>
+                </div>
+                <div class="form-row-2">
+                  <div class="form-row">
+                    <label>代理模式</label>
+                    <select id="proxyModeSelect" class="select">
+                      <option value="system">跟随系统直连</option>
+                      <option value="fixed">固定静态代理</option>
+                      <option value="extract">动态提取链接</option>
+                    </select>
+                  </div>
+                  <div class="form-row">
+                    <label>协议</label>
+                    <select id="proxyProtoSelect" class="select">
+                      <option value="http">HTTP</option>
+                      <option value="https">HTTPS</option>
+                      <option value="socks5">SOCKS5 / SOCKS5h</option>
+                    </select>
+                  </div>
+                </div>
+                <div class="form-row">
+                  <label>代理地址或提取链接</label>
+                  <input id="proxySourceInput" class="input" type="text" placeholder="ip:port 或 https://api.provider.com/getip">
+                </div>
+                <div class="form-row-2">
+                  <div class="form-row">
+                    <label>用户名（可选）</label>
+                    <input id="proxyUserInput" class="input" type="text" placeholder="username">
+                  </div>
+                  <div class="form-row">
+                    <label>密码（系统加密保存）</label>
+                    <input id="proxyPassInput" class="input" type="password" placeholder="password">
+                  </div>
+                </div>
+                <div class="btn-row">
+                  <button id="saveProxyBtn" class="btn btn-primary btn-sm" type="button">保存并生效</button>
+                  <button id="rotateProxyBtn" class="btn btn-secondary btn-sm" type="button">免重启换 IP</button>
+                </div>
+                <div id="proxyStatusOut" class="status-box"></div>
+              </div>
+
+              <div class="card">
+                <h3>批量静态代理</h3>
+                <p class="muted-text">每行一条，支持 <code>ip:port</code>、<code>ip:port:user:pass</code> 或完整 URL。</p>
+                <textarea id="bulkProxyText" class="textarea" rows="7" placeholder="198.51.100.10:8080:user1:pass1&#10;socks5://user2:pass2@198.51.100.11:1080"></textarea>
+                <div class="btn-row">
+                  <button id="parseBulkProxyBtn" class="btn btn-secondary btn-sm" type="button">解析</button>
+                  <button id="autoMapBulkProxyBtn" class="btn btn-ghost btn-sm" type="button">顺序分配</button>
+                  <button id="saveBulkProxyBtn" class="btn btn-primary btn-sm" type="button">批量写入</button>
+                </div>
+                <div id="bulkProxyTableWrap" class="table-wrap"></div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Sub-panel 3.2: Extensions -->
+          <div id="tab-extensions" class="subtab-panel" hidden>
+            <div class="card">
+              <div class="card-head-row">
+                <div>
+                  <h3>Chrome 扩展库</h3>
+                  <p class="muted-text">为本机 Chrome 环境统一管理与热装扩展。</p>
+                </div>
+                <div class="btn-row" style="margin:0">
+                  <button id="extAddFolderBtn" class="btn btn-primary btn-sm" type="button">+ 文件夹</button>
+                  <button id="extAddFileBtn" class="btn btn-secondary btn-sm" type="button">+ ZIP / CRX</button>
                 </div>
               </div>
+              <div class="form-row-inline">
+                <input id="extStoreInput" class="input" type="text" placeholder="粘贴 Chrome 应用店链接或扩展 ID…">
+                <button id="extStoreInstallBtn" class="btn btn-secondary btn-sm" type="button">从商店安装</button>
+              </div>
+              <div id="extensionsList" class="ext-list"></div>
+            </div>
+          </div>
+
+          <!-- Sub-panel 3.3: Password Migration -->
+          <div id="tab-passwords" class="subtab-panel" hidden>
+            <div class="card">
+              <h3>密码按站迁移</h3>
+              <p class="muted-text">纯内存解析 Chrome / Edge / 1Password 导出的 CSV，不显示明文，导入后零字节擦除。</p>
+              <div class="stepper-bar">
+                <button id="csvChooseBtn" class="btn btn-primary btn-sm" type="button">1. 选择 CSV</button>
+                <select id="csvTargetProfile" class="select select-compact"></select>
+                <button id="csvExportBtn" class="btn btn-secondary btn-sm" type="button" disabled>2. 打开导入</button>
+                <button id="csvWipeBtn" class="btn btn-danger btn-sm" type="button" disabled>3. 立即擦除</button>
+              </div>
+              <div id="csvMetaBar" class="muted-text"></div>
+              <div class="form-row-inline" id="csvFilterBar" hidden>
+                <input id="csvSiteSearch" class="input" type="search" placeholder="筛选域名…">
+                <button id="csvSelectAllBtn" class="btn btn-ghost btn-sm" type="button">全选</button>
+                <button id="csvClearAllBtn" class="btn btn-ghost btn-sm" type="button">清空</button>
+              </div>
+              <div id="csvSitesList" class="csv-sites-grid"></div>
+            </div>
+          </div>
+
+          <!-- Sub-panel 3.4: Jobs & Saved Macros -->
+          <div id="tab-jobs" class="subtab-panel" hidden>
+            <div class="card">
+              <div class="card-head-row">
+                <div>
+                  <h3>后台采集任务</h3>
+                  <p class="muted-text">中断后支持从断点续跑。</p>
+                </div>
+                <button id="cleanupJobsBtn" class="btn btn-ghost btn-sm" type="button">清理临时文件</button>
+              </div>
+              <div id="jobsList" class="jobs-list"></div>
+            </div>
+
+            <div class="card">
+              <div class="card-head-row">
+                <div>
+                  <h3>已存快捷宏</h3>
+                  <p class="muted-text">在任意运行中环境的 <code>···</code> 菜单点「悬浮宏助手」，可直接在浏览器窗口角落零切换录制与回放。</p>
+                </div>
+              </div>
+              <div id="macrosList" class="jobs-list"></div>
+            </div>
+          </div>
+        </section>
+
+        <!-- TAB 4: SETTINGS & LOGS (Minimalist: Agent One-Click + Clean Logs) -->
+        <section id="tab-settings" class="tab-panel panel-narrow" hidden>
+          <div class="panel-grid-2">
+            <div class="settings-col">
+              <div class="card">
+                <div class="card-head-row">
+                  <div>
+                    <h3>一键连接 AI Agent</h3>
+                    <p class="muted-text">自动检测本机客户端并安全备份写入，不改动其他 MCP 配置。</p>
+                  </div>
+                  <button id="refreshClientsBtn" class="btn btn-ghost btn-xs" type="button">重新检测</button>
+                </div>
+                <div id="settingsAgentClients" class="client-list"></div>
+                <div class="btn-row" style="margin-top:14px">
+                  <button id="copyMcpTomlBtn" class="btn btn-secondary btn-xs" type="button">复制 Codex TOML</button>
+                  <button id="copyMcpJsonBtn" class="btn btn-ghost btn-xs" type="button">复制 JSON</button>
+                  <button id="openGuideBtn" class="btn btn-ghost btn-xs" type="button">接入文档</button>
+                </div>
+              </div>
+
+              <details class="card disclosure-card">
+                <summary>备份与高级选项</summary>
+                <div class="disclosure-body">
+                  <div class="form-row">
+                    <label>自定义 Chrome 路径（留空自动检测）</label>
+                    <div class="form-row-inline" style="margin-bottom:0">
+                      <input id="chromePathInput" class="input" type="text" placeholder="自动检测本机 Google Chrome / Edge">
+                      <button id="chooseChromeBtn" class="btn btn-secondary btn-sm" type="button">浏览</button>
+                      <button id="saveChromePathBtn" class="btn btn-primary btn-sm" type="button">应用</button>
+                    </div>
+                  </div>
+                  <div class="btn-row">
+                    <button id="exportConfigBtn" class="btn btn-secondary btn-sm" type="button">导出配置</button>
+                    <button id="importConfigBtn" class="btn btn-ghost btn-sm" type="button">导入配置</button>
+                  </div>
+                </div>
+              </details>
             </div>
 
             <div class="card logs-card">
               <div class="card-head-row">
                 <div>
-                  <h3>操作日志</h3>
-                  <p class="muted-text">仅保存在本机，自动隐藏密码与敏感参数。</p>
+                  <h3>历史操作日志</h3>
+                  <p class="muted-text">仅保存在本机，自动过滤敏感参数与冗余过程行。</p>
                 </div>
                 <div class="btn-row" style="margin:0">
-                  <button id="refreshLogsBtn" class="btn btn-ghost btn-sm" type="button">刷新</button>
-                  <button id="openLogsFolderBtn" class="btn btn-ghost btn-sm" type="button">打开目录</button>
+                  <button id="refreshLogsBtn" class="btn btn-ghost btn-xs" type="button">刷新</button>
+                  <button id="openLogsFolderBtn" class="btn btn-ghost btn-xs" type="button">目录</button>
                 </div>
               </div>
               <div id="activityLogsList" class="logs-list"></div>
@@ -419,10 +406,68 @@
           </div>
         </section>
       </main>
+
+      <!-- Bottom Collapsible Real-Time Action Broadcast Drawer -->
+      <section id="liveDrawer" class="live-drawer">
+        <div id="liveDrawerBar" class="live-bar" role="button" tabindex="0">
+          <div class="live-bar-left">
+            <span id="livePulseDot" class="live-dot is-idle"></span>
+            <span id="liveHeadline" class="live-headline">实时播报就绪 · 等待 Agent 操作</span>
+            <span id="liveProgressPill" class="live-progress-pill" hidden></span>
+          </div>
+          <div class="live-bar-right">
+            <span id="liveErrorCount" class="live-err-badge" hidden>0 异常</span>
+            <button id="liveToggleBtn" class="btn btn-ghost btn-xs" type="button">展开</button>
+          </div>
+        </div>
+
+        <div id="liveDrawerBody" class="live-body" hidden>
+          <div class="live-controls">
+            <div class="segmented segmented-xs" id="liveFilterGroup">
+              <button class="seg-btn active" data-lfilter="all" type="button">全部</button>
+              <button class="seg-btn" data-lfilter="issues" type="button">仅看异常与卡点</button>
+            </div>
+            <div class="live-controls-right">
+              <label class="mini-check">
+                <input id="liveAutoExpandCheck" type="checkbox" checked> 任务开始自动展开
+              </label>
+              <button id="liveClearBtn" class="btn btn-ghost btn-xs" type="button">清空</button>
+            </div>
+          </div>
+          <div id="liveStreamList" class="live-stream">
+            <div class="live-empty">Agent 开始操控浏览器后，这里会实时高亮打印每一步核心动作、目标环境与执行结果</div>
+          </div>
+        </div>
+      </section>
     </div>
   </div>
 
-  <!-- Modal: Create / Edit Profile -->
+  <!-- Modal: Connect Agent (1-Click Auto Installer) -->
+  <dialog id="agentModal" class="modal">
+    <div class="modal-body">
+      <div class="modal-head">
+        <div>
+          <h3>一键连接 AI Agent</h3>
+          <p class="muted-text" style="margin:0">自动识别本机已安装的客户端，一键安全备份并写入 MCP 配置。</p>
+        </div>
+        <button id="agentModalCloseBtn" class="icon-btn" type="button" aria-label="关闭">×</button>
+      </div>
+      <div id="modalAgentClients" class="client-list" style="margin-top:16px"></div>
+      <details class="disclosure" style="margin-top:14px">
+        <summary>手动复制配置（TOML / JSON / 提示词）</summary>
+        <div class="disclosure-body">
+          <div class="btn-row" style="margin:0 0 10px">
+            <button id="modalCopyTomlBtn" class="btn btn-secondary btn-xs" type="button">复制 Codex TOML</button>
+            <button id="modalCopyJsonBtn" class="btn btn-secondary btn-xs" type="button">复制标准 JSON</button>
+            <button id="modalCopyPromptBtn" class="btn btn-ghost btn-xs" type="button">复制提示词</button>
+          </div>
+          <pre id="modalConfigPreview" class="code-preview"></pre>
+        </div>
+      </details>
+    </div>
+  </dialog>
+
+  <!-- Modal: Create / Edit Profile (Zero-Overflow Grid + 6 Soft Apple Swatches) -->
   <dialog id="profileModal" class="modal">
     <form id="profileForm" method="dialog" class="modal-body">
       <h3 id="profileModalTitle">新建环境</h3>
@@ -438,27 +483,26 @@
         </div>
         <div class="form-row">
           <label>标识颜色</label>
-          <input id="pmColor" class="input color-input" type="color" value="#2563eb">
+          <input id="pmColor" type="hidden" value="#0071e3">
+          <div id="pmColorSwatches" class="color-swatches" role="radiogroup" aria-label="标识颜色">
+            <button class="swatch active" type="button" data-color="#0071e3" style="background:#0071e3" title="苹果蓝"></button>
+            <button class="swatch" type="button" data-color="#34c759" style="background:#34c759" title="翠绿"></button>
+            <button class="swatch" type="button" data-color="#af52de" style="background:#af52de" title="紫罗兰"></button>
+            <button class="swatch" type="button" data-color="#ff9500" style="background:#ff9500" title="琥珀"></button>
+            <button class="swatch" type="button" data-color="#ff3b30" style="background:#ff3b30" title="珊瑚红"></button>
+            <button class="swatch" type="button" data-color="#8e8e93" style="background:#8e8e93" title="石墨灰"></button>
+          </div>
         </div>
       </div>
       <div class="form-row">
-        <label>账号备注（Agent 可读取，防选错号）</label>
+        <label>备注（Agent 可读取，防选错号）</label>
         <textarea id="pmNotes" class="textarea" rows="2" maxlength="500" placeholder="例：US 广告主账户，仅用于独立站投放"></textarea>
       </div>
 
-      <details class="collapse-box">
-        <summary>高级启动选项（语言、时区、默认页、省流）</summary>
-        <div class="collapse-body">
-          <div class="form-row-3">
-            <div class="form-row">
-              <label>启动方式</label>
-              <select id="pmLaunchMode" class="select">
-                <option value="">跟随全局默认</option>
-                <option value="behind">背面静默</option>
-                <option value="foreground">前台弹出</option>
-                <option value="headless">无头后台</option>
-              </select>
-            </div>
+      <details class="disclosure">
+        <summary>高级选项（语言、时区、默认页、静音/省流）</summary>
+        <div class="disclosure-body">
+          <div class="form-row-2">
             <div class="form-row">
               <label>界面语言</label>
               <input id="pmLang" class="input" type="text" placeholder="en-US / zh-CN">
@@ -473,8 +517,8 @@
             <input id="pmStartupUrl" class="input" type="url" placeholder="https://ads.google.com">
           </div>
           <div class="form-row-2">
-            <label class="switch-label"><input id="pmMuted" type="checkbox"> 启动自动静音</label>
-            <label class="switch-label"><input id="pmAssetDiet" type="checkbox"> 省流省内存模式</label>
+            <label class="mini-check"><input id="pmMuted" type="checkbox"> 启动自动静音</label>
+            <label class="mini-check"><input id="pmAssetDiet" type="checkbox"> 省流省内存模式</label>
           </div>
         </div>
       </details>
@@ -484,33 +528,6 @@
         <button class="btn btn-primary" type="submit">保存</button>
       </div>
     </form>
-  </dialog>
-
-  <!-- Modal: Session Watchdog & Clear Single Site -->
-  <dialog id="siteToolsModal" class="modal">
-    <div class="modal-body">
-      <h3 id="siteToolsTitle">登录态巡检与单站清理</h3>
-      <input id="stProfileId" type="hidden">
-      <div class="form-row">
-        <label>仅清理单个网站的缓存与 Cookie（不影响其他登录态）</label>
-        <div class="form-row-inline" style="margin-bottom:0">
-          <input id="stClearOrigin" class="input" type="text" placeholder="https://ads.google.com">
-          <button id="stClearBtn" class="btn btn-danger btn-sm" type="button">清理此站</button>
-        </div>
-      </div>
-      <hr class="divider">
-      <div class="form-row">
-        <label>巡检网址（每行一个，基于运行中窗口只读检测）</label>
-        <textarea id="stCheckUrls" class="textarea" rows="3" placeholder="https://ads.google.com&#10;https://business.facebook.com&#10;https://www.reddit.com"></textarea>
-      </div>
-      <div class="btn-row">
-        <button id="stCheckBtn" class="btn btn-secondary btn-sm" type="button">开始巡检</button>
-      </div>
-      <div id="stResultOut" class="status-box"></div>
-      <div class="modal-footer">
-        <button id="stCloseBtn" class="btn btn-ghost" type="button">关闭</button>
-      </div>
-    </div>
   </dialog>
 
   <script src="desktop.js"></script>

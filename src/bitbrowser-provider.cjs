@@ -1,6 +1,9 @@
 'use strict';
 
 const { EventEmitter } = require('node:events');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
 const { setTimeout: delay } = require('node:timers/promises');
 const { CdpBrowserConnection } = require('./chrome-runtime.cjs');
 
@@ -9,7 +12,39 @@ const DEFAULT_MIN_INTERVAL_MS = 280;
 const DEFAULT_CLOSE_COOLDOWN_MS = 2500;
 const DEFAULT_OPEN_TIMEOUT_MS = 45_000;
 const DEFAULT_MAX_CONCURRENT = 8;
+const DEFAULT_MAX_CONCURRENT_LAUNCHES = 2;
 const STALE_TAB_WARNING_THRESHOLD = 10;
+
+// Auto-discover local BitBrowser port & authToken from its standard user config file.
+function detectLocalBitBrowserConfig({ env = process.env, platform = process.platform, homedir = os.homedir() } = {}) {
+  const candidates = [];
+  if (platform === 'win32') {
+    if (env.APPDATA) candidates.push(path.join(env.APPDATA, 'BitBrowser', 'config.json'));
+    if (env.LOCALAPPDATA) candidates.push(path.join(env.LOCALAPPDATA, 'BitBrowser', 'config.json'));
+  } else if (platform === 'darwin') {
+    candidates.push(path.join(homedir, 'Library', 'Application Support', 'BitBrowser', 'config.json'));
+  } else {
+    candidates.push(path.join(homedir, '.config', 'BitBrowser', 'config.json'));
+  }
+  for (const configPath of candidates) {
+    try {
+      if (!fs.existsSync(configPath)) continue;
+      const raw = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+      const baseUrl = normalizeBaseUrl(raw.localServerAddress || DEFAULT_BASE_URL);
+      const apiToken = typeof raw.authToken === 'string' ? raw.authToken.trim() : '';
+      return {
+        found: true,
+        configPath,
+        baseUrl,
+        enableAuth: raw.enableAuth !== false,
+        apiToken,
+      };
+    } catch {
+      // Ignore unreadable/malformed candidate and keep trying
+    }
+  }
+  return { found: false, baseUrl: DEFAULT_BASE_URL, enableAuth: false, apiToken: '' };
+}
 
 // Built-in startup / IP check pages BitBrowser commonly opens automatically (#1).
 const BITBROWSER_BUILTIN_PATTERNS = [
@@ -75,6 +110,7 @@ class BitBrowserProvider extends EventEmitter {
     closeCooldownMs = DEFAULT_CLOSE_COOLDOWN_MS,
     openTimeoutMs = DEFAULT_OPEN_TIMEOUT_MS,
     maxConcurrentWindows = DEFAULT_MAX_CONCURRENT,
+    maxConcurrentLaunches = DEFAULT_MAX_CONCURRENT_LAUNCHES,
     fetchImpl = fetch,
     connectCdp = (wsUrl, opts) => CdpBrowserConnection.connect(wsUrl, opts),
   } = {}) {
@@ -86,11 +122,14 @@ class BitBrowserProvider extends EventEmitter {
     this.closeCooldownMs = closeCooldownMs;
     this.openTimeoutMs = openTimeoutMs;
     this.maxConcurrentWindows = maxConcurrentWindows;
+    this.maxConcurrentLaunches = Math.max(1, Math.min(4, maxConcurrentLaunches));
     this.fetchImpl = fetchImpl;
     this.connectCdp = connectCdp;
 
     this.queue = Promise.resolve();
     this.lastApiCallAt = 0;
+    this.activeLaunches = 0;
+    this.launchWaiters = [];
 
     this.connections = new Map();     // bitProfileId -> { profileId, wsUrl, conn, openedByUser, agentTargetIds, startedAt, closed }
     this.opening = new Map();         // bitProfileId -> Promise
@@ -98,6 +137,41 @@ class BitBrowserProvider extends EventEmitter {
     this.keepOpenIds = new Set();     // profileIds configured as keepOpenAfterTask (#3)
     this.keepOpenGroups = new Set();  // group names configured as keepOpenAfterTask (#3)
     this.profileMeta = new Map();     // bitProfileId -> latest read-only metadata
+    this.orphanTimers = new Set();
+  }
+
+  async withLaunchSlot(bitProfileId, fn) {
+    if (this.activeLaunches >= this.maxConcurrentLaunches) {
+      this.emit('lifecycle', { type: 'launch_queued', profileId: bitProfileId, activeLaunches: this.activeLaunches });
+      await new Promise(resolve => this.launchWaiters.push(resolve));
+    }
+    this.activeLaunches++;
+    try {
+      return await fn();
+    } finally {
+      this.activeLaunches--;
+      const next = this.launchWaiters.shift();
+      if (next) next();
+    }
+  }
+
+  scheduleOrphanReclaim(bitProfileId) {
+    // If /browser/open timed out client-side, BitBrowser may still finish launching seconds later.
+    // Check twice in the background and cleanly close it if it materialized without an active connection.
+    for (const waitMs of [3500, 9000]) {
+      const timer = setTimeout(async () => {
+        this.orphanTimers.delete(timer);
+        if (this.getConnection(bitProfileId) || this.opening.has(bitProfileId)) return;
+        const alive = await this.checkAlivePid(bitProfileId).catch(() => false);
+        if (!alive || this.getConnection(bitProfileId) || this.opening.has(bitProfileId)) return;
+        try {
+          await this.closeProfileViaApi(bitProfileId);
+          this.emit('lifecycle', { type: 'orphan_reclaimed', profileId: bitProfileId });
+        } catch {}
+      }, waitMs);
+      timer.unref?.();
+      this.orphanTimers.add(timer);
+    }
   }
 
   configure({ baseUrl, apiToken, maxConcurrentWindows, keepOpenIds, keepOpenGroups } = {}) {
@@ -207,21 +281,83 @@ class BitBrowserProvider extends EventEmitter {
     }
   }
 
-  // Read-only paginated list of ALL BitBrowser profiles (never mutates IP/fingerprint/proxy).
-  async listProfiles({ pageSize = 100, maxPages = 50 } = {}) {
-    const profiles = [];
-    let aliveMap = {};
+  async listAlivePids() {
     try {
       const alive = await this.apiRequest('/browser/pids/all', {}, { timeoutMs: 5000, maxRetries: 0 });
-      if (alive && typeof alive === 'object') aliveMap = alive;
+      if (alive && typeof alive === 'object') return alive;
     } catch {
       try {
         const alive = await this.apiRequest('/browser/pids/alive', {}, { timeoutMs: 5000, maxRetries: 0 });
-        if (alive && typeof alive === 'object') aliveMap = alive;
-      } catch {
-        // Optional endpoint on older BitBrowser builds.
+        if (alive && typeof alive === 'object') return alive;
+      } catch {}
+    }
+    return {};
+  }
+
+  async listGroups({ pageSize = 100 } = {}) {
+    const data = await this.apiRequest('/group/list', { page: 0, pageSize }, { timeoutMs: 8000 });
+    const rows = Array.isArray(data?.list) ? data.list : Array.isArray(data) ? data : [];
+    return rows
+      .filter(row => row?.id)
+      .map(row => ({
+        id: String(row.id),
+        name: String(row.groupName || row.name || '').trim(),
+      }));
+  }
+
+  // Strictly metadata-only update (ONLY remark and/or groupId). NEVER touches proxy, IP, fingerprint, or extensions.
+  async updateProfileMeta(bitIds, { remark, groupName, groupId } = {}) {
+    const ids = [...new Set((Array.isArray(bitIds) ? bitIds : [bitIds]).map(v => String(v || '').trim()).filter(Boolean))];
+    if (!ids.length) throw new Error('请指定至少一个比特环境 ID。');
+    let resolvedGroupId = typeof groupId === 'string' && groupId.trim() ? groupId.trim() : undefined;
+    let resolvedGroupName = typeof groupName === 'string' && groupName.trim() ? groupName.trim() : undefined;
+
+    if (!resolvedGroupId && resolvedGroupName) {
+      const groups = await this.listGroups();
+      const lower = resolvedGroupName.toLowerCase();
+      const matched = groups.find(g => g.name.toLowerCase() === lower);
+      if (!matched) {
+        const available = groups.map(g => g.name).filter(Boolean).slice(0, 12).join('、');
+        throw Object.assign(
+          new Error(`找不到比特分组「${resolvedGroupName}」${available ? `（已有分组：${available}）` : ''}。`),
+          { code: 'bitbrowser_group_not_found' },
+        );
+      }
+      resolvedGroupId = matched.id;
+      resolvedGroupName = matched.name;
+    }
+
+    const body = { ids };
+    if (typeof remark === 'string') body.remark = remark.slice(0, 500);
+    if (resolvedGroupId) body.groupId = resolvedGroupId;
+    if (body.remark === undefined && body.groupId === undefined) {
+      throw new Error('请至少提供备注（notes）或分组（group）其中一项。');
+    }
+
+    await this.apiRequest('/browser/update/partial', body, { timeoutMs: 12_000 });
+
+    for (const id of ids) {
+      const prev = this.profileMeta.get(id);
+      if (prev) {
+        if (body.remark !== undefined) prev.notes = body.remark.slice(0, 200);
+        if (resolvedGroupName) {
+          prev.group = resolvedGroupName;
+          prev.keepOpenAfterTask = this.shouldKeepOpen(id, resolvedGroupName);
+        }
       }
     }
+    return {
+      updated: ids.length,
+      ids,
+      ...(body.remark !== undefined && { notes: body.remark }),
+      ...(resolvedGroupName && { group: resolvedGroupName, groupId: resolvedGroupId }),
+    };
+  }
+
+  // Read-only paginated list of ALL BitBrowser profiles (never mutates IP/fingerprint/proxy).
+  async listProfiles({ pageSize = 100, maxPages = 50 } = {}) {
+    const profiles = [];
+    const aliveMap = await this.listAlivePids();
 
     for (let page = 0; page < maxPages; page++) {
       const data = await this.apiRequest('/browser/list', { page, pageSize });
@@ -303,11 +439,24 @@ class BitBrowserProvider extends EventEmitter {
     // Respect close cloud-sync cooldown (#27) so we never reopen before BitBrowser finishes syncing cookies.
     await this.waitForCloseCooldown(bitProfileId);
 
-    // Enforce soft concurrency ceiling (#29) to prevent exhausting host RAM or BitBrowser plan quota.
-    const activeCount = this.listConnectedProfileIds().length;
+    // Enforce soft concurrency ceiling (#29) with real-time dead-connection reconciliation.
+    let activeCount = this.listConnectedProfileIds().length;
+    if (activeCount >= this.maxConcurrentWindows) {
+      const aliveMap = await this.listAlivePids();
+      if (Object.keys(aliveMap).length) {
+        for (const [id, entry] of [...this.connections.entries()]) {
+          if (!aliveMap[id]) {
+            entry.closed = true;
+            this.connections.delete(id);
+            entry.conn.disconnect();
+          }
+        }
+      }
+      activeCount = this.listConnectedProfileIds().length;
+    }
     if (activeCount >= this.maxConcurrentWindows) {
       throw Object.assign(
-        new Error(`比特浏览器同时运行窗口已达软上限（${this.maxConcurrentWindows}），请先结束部分任务释放窗口。`),
+        new Error(`比特浏览器同时运行窗口已达软上限（${this.maxConcurrentWindows}），请先结束部分任务或调用 browser_close(profile) 释放窗口。`),
         { code: 'bitbrowser_concurrency_limit', activeCount, limit: this.maxConcurrentWindows },
       );
     }
@@ -320,15 +469,34 @@ class BitBrowserProvider extends EventEmitter {
     if (Array.isArray(args) && args.length) openBody.args = args;
     if (typeof loadExtensions === 'boolean') openBody.loadExtensions = loadExtensions;
 
-    const opened = await this.apiRequest('/browser/open', openBody, { timeoutMs: this.openTimeoutMs });
+    // Serialize launches through bounded semaphore (max 2 simultaneous /browser/open) to prevent queue storms.
+    const opened = await this.withLaunchSlot(bitProfileId, async () => {
+      try {
+        return await this.apiRequest('/browser/open', openBody, { timeoutMs: this.openTimeoutMs });
+      } catch (error) {
+        if (!openedByUser && error?.code === 'bitbrowser_timeout') {
+          this.scheduleOrphanReclaim(bitProfileId);
+        }
+        throw error;
+      }
+    });
+
     const rawWs = opened?.ws || (opened?.http ? await this.resolveWsFromHttp(opened.http) : '');
     if (!rawWs) {
+      if (!openedByUser) await this.closeProfileViaApi(bitProfileId).catch(() => {});
       throw Object.assign(new Error('比特浏览器未返回有效的 CDP WebSocket 地址。'), { code: 'bitbrowser_no_ws' });
     }
     const wsUrl = assertLoopbackUrl(rawWs, ['ws:', 'wss:'], 'CDP WebSocket 地址');
 
     // Connect with 3x short backoff retry to avoid ECONNREFUSED right after launch (#28).
-    const conn = await this.connectCdp(wsUrl);
+    let conn;
+    try {
+      conn = await this.connectCdp(wsUrl);
+    } catch (error) {
+      // Prevent orphan leak if /browser/open succeeded but CDP WebSocket connect failed.
+      if (!openedByUser) await this.closeProfileViaApi(bitProfileId).catch(() => {});
+      throw error;
+    }
     const existingTargets = await conn.listPageTargets().catch(() => []);
     const nonBuiltinCount = existingTargets.filter(t => !isBitBuiltinUrl(t.url)).length;
     const staleTabsWarning = nonBuiltinCount >= STALE_TAB_WARNING_THRESHOLD ? nonBuiltinCount : 0;
@@ -435,8 +603,37 @@ class BitBrowserProvider extends EventEmitter {
     return { action: 'closed_via_api' };
   }
 
+  // Cleanly close all idle/orphan BitBrowser windows (skipping active, user-opened, and keepOpen whitelist).
+  async cleanupIdleProfiles({ activeProfileIds = new Set(), includeUntracked = true } = {}) {
+    const aliveMap = await this.listAlivePids();
+    const candidates = new Set(this.listConnectedProfileIds());
+    if (includeUntracked) {
+      for (const id of Object.keys(aliveMap)) {
+        if (aliveMap[id]) candidates.add(id);
+      }
+    }
+    const closedIds = [];
+    const keptIds = [];
+    for (const id of candidates) {
+      const entry = this.connections.get(id);
+      if (activeProfileIds.has(id) || entry?.openedByUser || this.shouldKeepOpen(id)) {
+        keptIds.push(id);
+        continue;
+      }
+      try {
+        await this.closeProfileViaApi(id);
+        closedIds.push(id);
+      } catch {
+        keptIds.push(id);
+      }
+    }
+    return { closedIds, keptIds };
+  }
+
   // On TaskMaster Desktop app quit (#3): ONLY detach CDP WebSockets; NEVER kill user's BitBrowser windows.
   detachAll() {
+    for (const timer of this.orphanTimers) clearTimeout(timer);
+    this.orphanTimers.clear();
     for (const [id, entry] of [...this.connections.entries()]) {
       entry.closed = true;
       this.connections.delete(id);
@@ -449,6 +646,7 @@ module.exports = {
   BitBrowserProvider,
   DEFAULT_BASE_URL,
   assertLoopbackUrl,
+  detectLocalBitBrowserConfig,
   isBitBuiltinUrl,
   normalizeBaseUrl,
   parseCoreMajor,

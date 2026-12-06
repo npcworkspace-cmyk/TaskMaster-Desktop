@@ -3062,7 +3062,7 @@ class BrowserEngine {
         } else if (type === 'navigate') {
           const destination = originUrl(url);
           attempted = true;
-          await loadWithinDeadline(this.contents, destination);
+          await loadWithinDeadline(this.contents, destination, options.timeoutMs);
           verified = true;
         } else if (type === 'back') {
           if (!this.contents.navigationHistory.canGoBack()) throw contextError('no_history', 'No previous page is available.');

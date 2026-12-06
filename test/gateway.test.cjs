@@ -563,7 +563,7 @@ test('MCP toolsets advertise and accept only their own tools, with a full defaul
     load('interactive', 'browser_submit_job'), load('crawl', 'browser_act'), load('full'), load(),
   ]);
   const prefix = names => names.split(' ').map(name => `browser_${name}`);
-  const service = 'list profiles open close finish_task service request_collection wait_collection';
+  const service = 'list profiles update_profile open close finish_task service request_collection wait_collection';
   const handoff = ' status request_verification wait_handoff resume_verification';
   assert.deepEqual(interactive.names, prefix(service + ' observe find wait capture set_viewport diagnostic page_errors extract feed act batch' + handoff + ' jobs'));
   assert.deepEqual(crawl.names, prefix(service + ' diagnostic feed' + handoff + ' crawl fanout crawl_rows jobs wait_job resume_job stop_job cancel_job'));

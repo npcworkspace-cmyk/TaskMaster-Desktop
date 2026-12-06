@@ -145,15 +145,35 @@ const tools = [
   tool('browser_list', 'list', 'List windows as an array, 20 by default. To see more, increase offset by the number returned and stop after a short page. mode is realtime or collection. batchEnabled aliases collectionEnabled.', {
     profile: { ...string, description: 'Filter by Profile ID or name' }, offset: integer(0, 10000), limit: { ...integer(1, 100), default: 20 },
   }, [], true),
-  tool('browser_profiles', 'profiles', 'List Profiles, the default Profile, each mode (realtime or collection) and occupancy with the Agent name. Check ownedByCaller before reusing an occupied Profile.', {}, [], true),
-  tool('browser_open', 'open', 'Open a tab owned by this MCP connection. Use a unique taskId for each task. A persistent Profile is reserved for one Agent until its tasks finish. A profile_busy error names its Agent and suggests idle alternatives. Check that the user authorized the alternative login before switching.', {
+  tool('browser_profiles', 'profiles', 'List Profiles with optional group/provider/search/openOnly filters, live BitBrowser refresh, pagination, and occupancy. Large lists (>30) omit notes by default unless includeNotes:true.', {
+    group: { type: 'string', maxLength: 100, description: 'Filter by group name' },
+    provider: { enum: ['all', 'chrome', 'bitbrowser'], description: 'Filter by engine provider' },
+    search: { type: 'string', maxLength: 120, description: 'Search by name, seq, group, ID, or notes' },
+    openOnly: { type: 'boolean', description: 'Only return currently running profiles' },
+    refresh: { type: 'boolean', description: 'Re-sync fresh BitBrowser list and live PIDs before returning' },
+    includeNotes: { type: 'boolean', description: 'Include profile notes (omitted by default when >30 matches)' },
+    limit: integer(1, 500),
+    offset: integer(0, 10000),
+  }, [], true),
+  tool('browser_update_profile', 'updateProfile', 'Update ONLY notes/remark and/or group for one or 1–50 Profiles (never touches proxy, IP, fingerprint, extensions, or deletion). Refreshes local cache automatically.', {
+    profile: { type: 'string', minLength: 1, maxLength: PROFILE_VALUE_LIMIT, description: 'Single profile name or ID' },
+    profiles: { type: 'array', minItems: 1, maxItems: 50, items: { type: 'string', minLength: 1, maxLength: PROFILE_VALUE_LIMIT }, description: 'Batch of 1–50 profile names or IDs' },
+    notes: { type: 'string', maxLength: 500, description: 'New remark/notes text' },
+    group: { type: 'string', maxLength: 80, description: 'Target group name' },
+  }),
+  tool('browser_open', 'open', 'Open a tab owned by this MCP connection. Use a unique taskId for each task. A persistent Profile is reserved for one Agent until its tasks finish. Pass timeoutMs (e.g. 10000) to fail fast on slow proxies.', {
     url: string,
     profile: { type: 'string', minLength: 1, maxLength: PROFILE_VALUE_LIMIT, description: 'Existing profile name or ID' },
     newProfile: { type: 'string', minLength: 1, maxLength: PROFILE_VALUE_LIMIT, description: 'Name of a new persistent Profile.' },
     ephemeral: { type: 'boolean', description: 'Use a task-local in-memory Profile. Requires taskId, and omit profile and newProfile. Finish the task to release it.' },
+    timeoutMs: { ...integer(3000, 60000), description: 'Optional page load timeout in ms (default 24000; use 10000 to fail fast on dead proxies).' },
     taskId,
   }),
-  tool('browser_close', 'close', 'Close one finished tab by ID. Active jobs, resumable checkpoints, verification, downloads and pages that ask to keep unsaved changes are protected.', { id }, ['id']),
+  tool('browser_close', 'close', 'Close one finished tab by id (auto-closes an agent-launched BitBrowser window when its last tab closes unless keepProfileOpen:true), or force-close an orphan BitBrowser window directly by profile.', {
+    id,
+    profile: { type: 'string', minLength: 1, maxLength: PROFILE_VALUE_LIMIT, description: 'Optional profile name or ID (e.g. bit:<id>) to close directly and release concurrency.' },
+    keepProfileOpen: { type: 'boolean', description: 'Keep the underlying BitBrowser window open after closing its last tab.' },
+  }),
   tool('browser_finish_task', 'finishTask',
     'Finish this task, release its Profile reservation and close its tabs before replying. Pass the same taskId used on open. Omitting taskId closes only ungrouped tabs owned by this connection. Check skipped for protected tabs and for beforeunload, close_busy, or close_timeout.',
     { taskId }),
@@ -220,6 +240,7 @@ const tools = [
     id, ...actionProperties, geometry, receiptOnly, diagnostics,
     taskId: { ...taskId, description: 'Task for any new tab opened by this action. Include it when using a tab that the user already opened. The original tab stays in its current task or remains unassigned.' },
     type: { enum: [...actionProperties.type.enum, ...coordinateTypes, ...currentFocusActions, 'setChecked', 'upload', 'uploadChooser', 'dropFiles', 'scrollIntoView', 'scrollContainer', 'pasteContent', 'readSelection'] },
+    timeoutMs: { ...integer(3000, 60000), description: 'Optional navigation timeout in ms for type:navigate (default 24000).' },
     modifiers: { type: 'array', maxItems: 4, items: { enum: ['Alt', 'Control', 'Ctrl', 'Meta', 'Shift'] } },
     content: { type: 'string', maxLength: 100000, description: 'For pasteContent (plain text, sanitized HTML, or TSV without touching OS clipboard).' },
     format: { enum: ['text', 'html', 'tsv'] },
@@ -283,13 +304,16 @@ const tools = [
   tool('browser_crawl', 'crawl', 'Start a bounded public-page crawl in a Profile in 批量采集. Default HTTP extracts page text and links or returns the JSON/text body. Use browser render for JavaScript. Neither renderer inherits Profile login. Use extract/feed on a signed-in tab.', {
     id, project: crawlProject,
   }, ['id', 'project']),
-  tool('browser_fanout', 'fanout', 'Extract 1-25 URLs in parallel inside the same logged-in Profile using controlled-concurrency temporary tabs (auto-closed after extraction). Strictly isolated to crawl/full toolsets.', {
+  tool('browser_fanout', 'fanout', 'Batch extract in parallel: either 1–25 urls in one logged-in window (id + urls), OR 1–50 profiles visiting one url with queued launches and guaranteed auto-close (profiles + url). Isolated to crawl/full toolsets.', {
     id,
     urls: { type: 'array', minItems: 1, maxItems: 25, items: string },
+    profiles: { type: 'array', minItems: 1, maxItems: 50, items: { type: 'string', minLength: 1, maxLength: PROFILE_VALUE_LIMIT }, description: 'Multi-profile sweep: 1–50 profile IDs/names.' },
+    url: { ...string, description: 'Target HTTP(S) URL for multi-profile sweep.' },
     concurrency: integer(1, 4),
     mode: { enum: ['article', 'table', 'rows'] },
     selector: string, fields, readySelector: string, timeoutMs: integer(1000, 60000),
-  }, ['id', 'urls']),
+    maxChars: integer(200, 65536),
+  }),
   tool('browser_crawl_rows', 'crawlRows', 'Read a bounded NDJSON page. Rows report requestedUrl, url, status, attempts, elapsedMs, strategy, fallbackReason when the policy changed, and title/text/links for HTML, data for JSON, text for plain text, or error. Set includeLinks:false or maxTextChars to reduce the reply. Saved results are unchanged. Continue with next as after. done becomes true when the job ends and all rows are read.', {
     id, jobId: string, after: integer(0, 5000), limit: integer(1, 100),
     includeLinks: { type: 'boolean', description: 'Defaults to true. Set false to omit each row’s links.' },
@@ -321,9 +345,9 @@ const tools = [
 ];
 
 const toolsets = {
-  interactive: new Set(['list', 'profiles', 'open', 'close', 'finishTask', 'service', 'requestCollection', 'waitCollection',
+  interactive: new Set(['list', 'profiles', 'updateProfile', 'open', 'close', 'finishTask', 'service', 'requestCollection', 'waitCollection',
     'observe', 'find', 'wait', 'capture', 'setViewport', 'diagnostic', 'extract', 'feed', 'pageErrors', 'act', 'batch', 'status', 'jobs', 'requestVerification', 'waitHandoff', 'resumeVerification']),
-  crawl: new Set(['list', 'profiles', 'open', 'close', 'finishTask', 'service', 'requestCollection', 'waitCollection',
+  crawl: new Set(['list', 'profiles', 'updateProfile', 'open', 'close', 'finishTask', 'service', 'requestCollection', 'waitCollection',
     'feed', 'status', 'crawl', 'fanout', 'crawlRows', 'jobs', 'waitJob', 'diagnostic', 'resumeJob', 'stopJob', 'cancelJob', 'requestVerification', 'waitHandoff', 'resumeVerification']),
   full: null,
 };
@@ -357,18 +381,24 @@ function mcpContent(action, data) {
 }
 
 function makeClient(endpointFile, { launch, identity: defaultIdentity } = {}) {
-  const connection = new http.Agent({ keepAlive: true });
-  const resolveEndpoint = createEndpointResolver({ endpointFile, agent: connection, launch });
+  let connection = new http.Agent({ keepAlive: true });
+  let resolveEndpoint = createEndpointResolver({ endpointFile, agent: connection, launch });
   let connectedEndpoint;
 
-  async function send(action, args, identity = defaultIdentity, { connectedOnly = false, signal } = {}) {
-    signal?.throwIfAborted();
-    const body = JSON.stringify({ action, args });
-    if (Buffer.byteLength(body) > MAX_REQUEST) throw Error('Command exceeds the input limit');
-    const endpoint = connectedOnly ? connectedEndpoint : await resolveEndpoint();
-    signal?.throwIfAborted();
-    if (!endpoint) throw Error('There is no active TaskMaster Desktop connection');
-    connectedEndpoint = endpoint;
+  function resetTransport() {
+    connectedEndpoint = undefined;
+    try { connection.destroy(); } catch {}
+    connection = new http.Agent({ keepAlive: true });
+    resolveEndpoint = createEndpointResolver({ endpointFile, agent: connection, launch });
+  }
+
+  function timeoutFor(action) {
+    if (action === 'fanout') return 600_000;
+    if (action === 'open' || action === 'close' || action === 'finishTask') return 90_000;
+    return 60_000;
+  }
+
+  function postOnce(endpoint, body, identity, action, signal) {
     return new Promise((resolve, reject) => {
       const request = http.request({
         host: HOST,
@@ -404,12 +434,46 @@ function makeClient(endpointFile, { launch, identity: defaultIdentity } = {}) {
           }
         });
       });
-      request.setTimeout(60_000, () => request.destroy(Error('Timed out waiting for TaskMaster Desktop')));
+      request.setTimeout(timeoutFor(action), () => request.destroy(Error('Timed out waiting for TaskMaster Desktop')));
       request.on('error', error => {
-        reject(error.code === 'ECONNREFUSED' ? Error('TaskMaster Desktop is not reachable') : error);
+        const wrapped = error.code === 'ECONNREFUSED'
+          ? Object.assign(Error('TaskMaster Desktop is not reachable'), { code: 'ECONNREFUSED', transportError: true })
+          : Object.assign(error, { transportError: ['ECONNRESET', 'EPIPE', 'ENOTFOUND', 'UND_ERR_SOCKET'].includes(error.code) });
+        reject(wrapped);
       });
       request.end(body);
     });
+  }
+
+  const SAFE_REPLAY_ACTIONS = new Set(['list', 'profiles', 'service', 'status', 'observe', 'find', 'extract', 'jobs', 'crawlRows', 'diagnostic']);
+
+  async function send(action, args, identity = defaultIdentity, { connectedOnly = false, signal } = {}) {
+    signal?.throwIfAborted();
+    const body = JSON.stringify({ action, args });
+    if (Buffer.byteLength(body) > MAX_REQUEST) throw Error('Command exceeds the input limit');
+
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const endpoint = connectedOnly ? connectedEndpoint : await resolveEndpoint();
+      signal?.throwIfAborted();
+      if (!endpoint) throw Error('There is no active TaskMaster Desktop connection');
+      connectedEndpoint = endpoint;
+      try {
+        return await postOnce(endpoint, body, identity, action, signal);
+      } catch (error) {
+        const beforeHandler = error?.code === 'ECONNREFUSED' || error?.httpStatus === 401 || error?.httpStatus === 403;
+        const midFlightDrop = !beforeHandler && error?.transportError === true;
+        if (midFlightDrop && !SAFE_REPLAY_ACTIONS.has(action)) {
+          // Never replay a mutation whose bytes already reached the server; just reset transport for the NEXT call.
+          resetTransport();
+          throw error;
+        }
+        const retryable = !connectedOnly && !signal?.aborted && attempt === 0 && (beforeHandler || midFlightDrop);
+        if (!retryable) throw error;
+        // Desktop likely restarted with a fresh port/token; reset keep-alive sockets and reconnect transparently.
+        resetTransport();
+        await delay(200, undefined, { ref: false });
+      }
+    }
   }
 
   return { send, close: () => connection.destroy() };

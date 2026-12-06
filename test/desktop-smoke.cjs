@@ -227,20 +227,25 @@ async function smoke({ host, dispatch, createWindow, shellRequest, demoBase, gat
       await shellRequest('bitbrowserSync', {});
       const bitTaskId = 'mcp-bit-' + randomUUID().slice(0, 8);
 
-      // Verify MCP stdio `interactive` has strictly 24 tools and excludes browser_fanout
+      // Verify MCP stdio `interactive` has strictly 25 tools (<=25 budget) and excludes browser_fanout
       const interactiveList = await runMcpStdio(gateway.endpointFile, 'interactive', [{ method: 'tools/list' }]);
       assert.equal(interactiveList.code, 0, interactiveList.stderr);
       const interactiveTools = interactiveList.lines.find(m => m.id === 2).result.tools;
-      assert.equal(interactiveTools.length, 24);
+      assert.equal(interactiveTools.length, 25);
       assert.equal(interactiveTools.some(t => t.name === 'browser_fanout'), false);
 
       // Drive the REAL BitBrowser window end-to-end through REAL MCP stdio (`--toolset full`)!
       const mcpClient = makeClient(gateway.endpointFile, { identity: { id: 'mcp-' + randomUUID(), name: 'LiveBitMCP' } });
       try {
-        const profs = await mcpClient.send('profiles', {});
-        assert.ok(profs.profiles.some(p => p.id === fullBitProfileId), 'MCP browser_profiles must list synced BitBrowser profile');
+        // v1.1.0: Filtered + live-refreshed browser_profiles (fast & compact)
+        const filteredProfs = await mcpClient.send('profiles', { search: 'TM-Desktop-MCP-LiveSmoke', refresh: true, includeNotes: true });
+        assert.ok(filteredProfs.profiles.some(p => p.id === fullBitProfileId), 'Filtered browser_profiles must find temp BitBrowser profile');
 
-        const opened = await mcpClient.send('open', { profile: fullBitProfileId, url: demoBase, taskId: bitTaskId });
+        // v1.1.0: Controlled metadata-only update (remark ONLY, never proxy/fingerprint)
+        const tagged = await mcpClient.send('updateProfile', { profile: fullBitProfileId, notes: 'v1.1.0-live-tag-ok' });
+        assert.equal(tagged.updated, 1);
+
+        const opened = await mcpClient.send('open', { profile: fullBitProfileId, url: demoBase, taskId: bitTaskId, timeoutMs: 15000 });
         assert.equal(opened.provider, 'bitbrowser');
         assert.equal(opened.profileId, fullBitProfileId);
 
@@ -260,15 +265,28 @@ async function smoke({ host, dispatch, createWindow, shellRequest, demoBase, gat
         });
         assert.equal(bitFan.succeeded, 2);
 
-        const bitDone = await mcpClient.send('finishTask', { taskId: bitTaskId });
-        assert.equal(bitDone.closed, 1);
-        assert.ok(Array.isArray(bitDone.bitBrowserAutoClosed) && bitDone.bitBrowserAutoClosed.includes(fullBitProfileId),
-          `Expected bitBrowserAutoClosed to include ${fullBitProfileId}, got ${JSON.stringify(bitDone)}`);
+        // v1.1.0: browser_close on last tab MUST auto-close BitBrowser window (zero orphan leak!)
+        const closedRes = await mcpClient.send('close', { id: opened.id });
+        assert.equal(closedRes.bitBrowserClosed, true, `Expected browser_close to auto-close BitBrowser window: ${JSON.stringify(closedRes)}`);
+        const aliveAfterClose = await bitBrowser.checkAlivePid(tempBitId);
+        assert.equal(aliveAfterClose, false, 'BitBrowser window MUST be closed after closing its last tab');
 
-        const aliveAfterFinish = await bitBrowser.checkAlivePid(tempBitId);
-        assert.equal(aliveAfterFinish, false, 'BitBrowser temp window MUST be completely closed after browser_finish_task');
+        // v1.1.0: Multi-profile browser_fanout sweep on real BitBrowser + guaranteed auto-close
+        const multiFan = await mcpClient.send('fanout', {
+          profiles: [fullBitProfileId],
+          url: demoBase + 'sample/rendered?row=1',
+          concurrency: 1,
+          mode: 'article',
+          readySelector: '#generated',
+          timeoutMs: 15000,
+        });
+        assert.equal(multiFan.succeeded, 1);
+        const aliveAfterMultiFan = await bitBrowser.checkAlivePid(tempBitId);
+        assert.equal(aliveAfterMultiFan, false, 'BitBrowser window MUST be auto-closed after multi-profile fanout');
 
-        // Verify Manager UI also renders the 314 synced BitBrowser profiles without console errors!
+        await mcpClient.send('finishTask', { taskId: bitTaskId });
+
+        // Verify Manager UI renders synced BitBrowser profiles + live events without console errors!
         await new Promise(r => setTimeout(r, 200));
         assert.equal(uiErrors.length, 0, `Manager UI had console errors: ${uiErrors.join('; ')}`);
 
@@ -278,8 +296,11 @@ async function smoke({ host, dispatch, createWindow, shellRequest, demoBase, gat
           mcpInteractiveTools: interactiveTools.length,
           bitSomMarks: bitSom.marks.length,
           bitFanoutSucceeded: bitFan.succeeded,
-          bitAutoClosed: bitDone.bitBrowserAutoClosed.length,
-          aliveAfterFinish,
+          multiProfileFanoutSucceeded: multiFan.succeeded,
+          closeAutoClosedBit: closedRes.bitBrowserClosed,
+          aliveAfterClose,
+          aliveAfterMultiFan,
+          taggedUpdated: tagged.updated,
         };
       } finally {
         mcpClient.close();

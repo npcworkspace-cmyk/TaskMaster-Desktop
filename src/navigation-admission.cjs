@@ -63,17 +63,18 @@ function createNavigationAdmission(limit = 6) {
   };
 }
 
-async function loadWithinDeadline(page, destination) {
+async function loadWithinDeadline(page, destination, timeoutMs = 24_000) {
+  const limit = Number.isFinite(timeoutMs) ? Math.max(3_000, Math.min(60_000, Math.floor(timeoutMs))) : 24_000;
   let timer;
   const deadline = new Promise((_, reject) => {
     timer = setTimeout(() => {
-      reject(Object.assign(Error('页面加载超时。'), { code: 'navigation_timeout' }));
+      reject(Object.assign(Error(`页面加载超时（${Math.round(limit / 1000)}s）。`), { code: 'navigation_timeout', timeoutMs: limit }));
       try {
         if (!page.isDestroyed?.()) page.stop?.();
       } catch {}
-    }, 24_000);
+    }, limit);
   });
-  try { return await Promise.race([page.loadURL(destination), deadline]); }
+  try { return await Promise.race([page.loadURL(destination, { timeoutMs: limit }), deadline]); }
   finally { clearTimeout(timer); }
 }
 

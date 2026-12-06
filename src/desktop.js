@@ -4,10 +4,19 @@
   const api = window.taskMaster;
   const $ = id => document.getElementById(id);
 
+  const TAB_TITLES = {
+    profiles: '环境列表',
+    bitbrowser: '比特浏览器',
+    tools: '工具箱',
+    settings: '设置与日志',
+  };
+
   const state = {
     data: null,
     agents: [],
+    agentClientsInfo: null,
     activeTab: 'profiles',
+    activeSubtab: 'proxies',
     providerFilter: 'all',
     groupFilter: '',
     statusFilter: 'all',
@@ -18,12 +27,17 @@
     csvSession: null,
     csvSelectedDomains: new Set(),
     macros: [],
-    activeRecordingWindowId: null,
+    liveEvents: [],
+    liveExpanded: false,
+    liveFilter: 'all',
+    liveAutoExpand: true,
+    theme: 'light',
   };
 
   let toastTimer;
   function showToast(message, isError = false) {
     const el = $('toast');
+    if (!el) return;
     el.textContent = String(message || '');
     el.className = 'toast' + (isError ? ' is-error' : '');
     el.hidden = false;
@@ -37,6 +51,12 @@
       .replace(/>/g, '&gt;').replace(/"/g, '&quot;');
   }
 
+  function formatDuration(ms) {
+    if (!Number.isFinite(ms)) return '';
+    if (ms < 1000) return `${Math.round(ms)}ms`;
+    return `${(ms / 1000).toFixed(1)}s`;
+  }
+
   async function req(action, args = {}) {
     try {
       return await api.request(action, args);
@@ -46,66 +66,52 @@
     }
   }
 
-  const TAB_TITLES = {
-    profiles: '环境列表',
-    bitbrowser: '比特浏览器',
-    proxies: '网络代理',
-    extensions: '扩展插件',
-    passwords: '密码迁移',
-    jobs: '任务与宏',
-    settings: '设置与日志',
-  };
+  // --- Pure White Light / Dark Theme ---
+  function applyTheme(next, persist = true) {
+    state.theme = next === 'dark' ? 'dark' : 'light';
+    document.documentElement.setAttribute('data-theme', state.theme);
+    $('themeIconSun').hidden = state.theme === 'dark';
+    $('themeIconMoon').hidden = state.theme !== 'dark';
+    if (persist) {
+      try { localStorage.setItem('tm_theme', state.theme); } catch {}
+    }
+    void api.request('themeSet', { theme: state.theme }).catch(() => {});
+  }
 
-  // --- Robot 3-state indicator & clean workspace status ---
+  // --- Robot 3-state & Clean Workspace Header ---
   function updateRobotAndHeader() {
     const d = state.data;
     if (!d) return;
+    if (d.platform) {
+      document.body.classList.toggle('platform-win32', d.platform === 'win32');
+      document.body.classList.toggle('platform-darwin', d.platform === 'darwin');
+    }
+
     const wins = d.windows || [];
     const profiles = d.profiles || [];
     const verifying = wins.filter(w => Boolean(w.verification));
     const collecting = profiles.some(p => p.mode === 'collection' && p.open);
     const runningProfiles = profiles.filter(p => p.open).length;
+
     const robot = $('robotBadge');
     robot.classList.remove('state-realtime', 'state-collection', 'state-verification');
     if (verifying.length) {
       robot.classList.add('state-verification');
-      robot.title = `有 ${verifying.length} 个窗口正在等待人工验证`;
+      robot.title = `有 ${verifying.length} 个窗口等待人工验证`;
     } else if (collecting) {
       robot.classList.add('state-collection');
       robot.title = '批量采集模式运行中';
     } else {
       robot.classList.add('state-realtime');
-      robot.title = '智能模式就绪';
+      robot.title = '就绪';
     }
 
     const ch = d.chrome || {};
-    const chromeChip = $('chromeChip');
     const shortVer = String(ch.selected?.version || '').split('.')[0];
-    if (ch.available && ch.selected) {
-      chromeChip.textContent = shortVer ? `Chrome ${shortVer}` : 'Chrome 就绪';
-      chromeChip.className = 'metric-chip is-ok';
-      $('engineSummary').textContent = shortVer ? `Chrome ${shortVer} · 就绪` : '本机引擎就绪';
-    } else {
-      chromeChip.textContent = '未装 Chrome';
-      chromeChip.className = 'metric-chip is-warn';
-      $('engineSummary').textContent = '纯比特模式';
-    }
+    $('engineSummary').textContent = ch.available && ch.selected
+      ? (shortVer ? `Chrome ${shortVer} · 就绪` : 'Chrome 就绪')
+      : '纯比特模式';
 
-    const bit = d.bitbrowser || {};
-    const bitChip = $('bitChip');
-    if (bit.enabled) {
-      bitChip.textContent = `比特 ${bit.syncedCount || 0}`;
-      bitChip.className = 'metric-chip is-purple';
-    } else {
-      bitChip.textContent = '比特未启用';
-      bitChip.className = 'metric-chip';
-    }
-
-    if (d.memory) {
-      $('memChip').textContent = `内存 ${Math.round(d.memory.freeMB / 1024 * 10) / 10}G`;
-    }
-
-    // Topbar running summary badge
     const runPill = $('runningSummaryPill');
     if (runningProfiles > 0) {
       runPill.textContent = `运行中 ${runningProfiles}`;
@@ -114,7 +120,7 @@
       runPill.hidden = true;
     }
 
-    // Nav counts
+    // 4-item Nav Badges
     $('navProfileCount').textContent = String(profiles.length);
     const bitCount = profiles.filter(p => p.provider === 'bitbrowser').length;
     $('navBitCount').textContent = String(bitCount);
@@ -123,7 +129,7 @@
     $('navJobCount').textContent = String(activeJobs);
     $('navJobCount').hidden = activeJobs === 0;
 
-    // Multi-Window Verification Queue (#13)
+    // Global Multi-Window Verification Banner
     const banner = $('verificationBanner');
     banner.hidden = verifying.length === 0;
     $('verificationCount').textContent = String(verifying.length);
@@ -134,8 +140,8 @@
       item.className = 'verify-item';
       item.innerHTML = `
         <span><strong>${escapeHtml(win.profileName || win.title)}</strong> · ${escapeHtml(win.verification?.reason || '需要人工验证')}</span>
-        <button class="btn btn-xs btn-secondary" data-vfocus="${escapeHtml(win.id)}" type="button">置顶查看</button>
-        <button class="btn btn-xs btn-primary" data-vdone="${escapeHtml(win.id)}" type="button">已完成验证</button>
+        <button class="btn btn-xs btn-amber" data-vfocus="${escapeHtml(win.id)}" type="button">拉到前台验证</button>
+        <button class="btn btn-xs btn-secondary" data-vdone="${escapeHtml(win.id)}" type="button">已完成</button>
       `;
       vList.appendChild(item);
     }
@@ -147,10 +153,10 @@
       feed.innerHTML = '<div class="agent-empty">等待本机 Agent 接入</div>';
       return;
     }
-    feed.innerHTML = state.agents.slice(0, 5).map(a => `
+    feed.innerHTML = state.agents.slice(0, 4).map(a => `
       <div class="agent-row">
         <strong>${escapeHtml(a.name || 'Agent')}</strong>
-        <span>${escapeHtml(a.action || '空闲')} ${a.profileName ? '· ' + escapeHtml(a.profileName) : ''}</span>
+        <span>${escapeHtml(a.action || '空闲')}${a.profileName ? ' · ' + escapeHtml(a.profileName) : ''}</span>
       </div>
     `).join('');
   }
@@ -192,32 +198,55 @@
     sel.value = groups.includes(prev) ? prev : '';
   }
 
+  function syncBatchBar() {
+    const hasSelection = state.selectedIds.size > 0;
+    $('batchBar').hidden = !hasSelection;
+    $('batchCount').textContent = String(state.selectedIds.size);
+    if (!hasSelection) return;
+    const allProfiles = state.data?.profiles || [];
+    const hasLocal = [...state.selectedIds].some(id => allProfiles.find(p => p.id === id)?.provider !== 'bitbrowser');
+    $('batchGroupBtn').hidden = !hasLocal;
+    $('batchDeleteBtn').hidden = !hasLocal;
+  }
+
   function buildMoreMenuHtml(p, { isBit, firstWin, occupied }) {
     const items = [];
     if (!isBit) {
       items.push(`<button class="more-menu-item" data-pedit="${escapeHtml(p.id)}" type="button">编辑环境</button>`);
     }
-    items.push(
-      `<button class="more-menu-item" data-pmode="${escapeHtml(p.id)}" data-nextmode="${p.mode === 'collection' ? 'realtime' : 'collection'}" type="button">${p.mode === 'collection' ? '切换为实时模式' : '切换为采集模式'}</button>`
-    );
-    if (firstWin) {
-      items.push(`<button class="more-menu-item" data-plock="${escapeHtml(firstWin.id)}" type="button">${firstWin.humanLock ? '解除人工接管锁' : '开启人工接管锁'}</button>`);
-    }
-    if (p.open) {
-      items.push(`<button class="more-menu-item" data-psitetools="${escapeHtml(p.id)}" type="button">登录态巡检与清站</button>`);
-    }
-    if (!isBit) {
-      items.push(`<button class="more-menu-item" data-protate="${escapeHtml(p.id)}" type="button">热换动态 IP</button>`);
-      items.push(`<button class="more-menu-item" data-pclone="${escapeHtml(p.id)}" type="button">纯净克隆环境</button>`);
+    if (p.open && firstWin) {
+      items.push(`<button class="more-menu-item" data-phud="${escapeHtml(firstWin.id)}" type="button">悬浮宏助手</button>`);
     }
     if (isBit) {
-      items.push(`<button class="more-menu-item" data-bkeep="${escapeHtml(p.id)}" data-keepval="${p.keepOpenAfterTask ? '0' : '1'}" type="button">${p.keepOpenAfterTask ? '取消任务后常驻' : '设为任务后常驻'}</button>`);
-      items.push(`<button class="more-menu-item" data-battach="${escapeHtml(p.id)}" type="button">热挂载已有标签页</button>`);
+      items.push(`<button class="more-menu-item" data-bkeep="${escapeHtml(p.id)}" data-keepval="${p.keepOpenAfterTask ? '0' : '1'}" type="button">${p.keepOpenAfterTask ? '取消任务后常驻' : '任务后保持打开'}</button>`);
+      if (p.open) {
+        items.push(`<button class="more-menu-item" data-battach="${escapeHtml(p.id)}" type="button">接管已有标签</button>`);
+      }
     }
+    if (!isBit && p.proxyMode === 'extract') {
+      items.push(`<button class="more-menu-item" data-protate="${escapeHtml(p.id)}" type="button">热换动态 IP</button>`);
+    }
+    if (firstWin) {
+      items.push(`<button class="more-menu-item" data-plock="${escapeHtml(firstWin.id)}" type="button">${firstWin.humanLock ? '解除人工锁定' : '开启人工接管锁'}</button>`);
+    }
+    items.push(
+      `<button class="more-menu-item" data-pmode="${escapeHtml(p.id)}" data-nextmode="${p.mode === 'collection' ? 'realtime' : 'collection'}" type="button">${p.mode === 'collection' ? '退出批量采集模式' : '允许后台批量采集'}</button>`
+    );
+
+    const dangerItems = [];
     if (occupied) {
-      items.push('<div class="more-menu-sep"></div>');
-      items.push(`<button class="more-menu-item is-danger" data-prelease="${escapeHtml(p.id)}" type="button">释放 Agent 占用</button>`);
+      dangerItems.push(`<button class="more-menu-item is-danger" data-prelease="${escapeHtml(p.id)}" type="button">释放 Agent 占用</button>`);
     }
+    if (isBit && p.open) {
+      dangerItems.push(`<button class="more-menu-item is-danger" data-pclose="${escapeHtml(p.id)}" type="button">强制关闭窗口</button>`);
+    }
+    if (!isBit) {
+      dangerItems.push(`<button class="more-menu-item is-danger" data-pdelete="${escapeHtml(p.id)}" type="button">删除环境</button>`);
+    }
+    if (dangerItems.length) {
+      items.push('<div class="more-menu-sep"></div>', ...dangerItems);
+    }
+
     return `
       <details class="card-more">
         <summary title="更多操作" aria-label="更多操作">···</summary>
@@ -231,17 +260,14 @@
     const wins = state.data?.windows || [];
     const container = $('profilesContainer');
     const hasSelection = state.selectedIds.size > 0;
-
-    // Batch bar
-    $('batchBar').hidden = !hasSelection;
-    $('batchCount').textContent = String(state.selectedIds.size);
+    syncBatchBar();
 
     if (!list.length) {
       container.className = '';
       container.innerHTML = `
         <div class="empty-state">
           <strong>暂无匹配的浏览器环境</strong>
-          <span>点击右上角「+ 新建环境」，或在左侧「比特浏览器」一键同步已有窗口</span>
+          <span>点击右上角「+ 新建环境」，或在左侧「比特浏览器」一键自动连接</span>
         </div>`;
       return;
     }
@@ -264,44 +290,51 @@
             ${list.map(p => {
               const pWins = wins.filter(w => w.profileId === p.id);
               const firstWin = pWins[0];
-              const verifying = pWins.some(w => Boolean(w.verification));
+              const verifyWin = pWins.find(w => Boolean(w.verification));
               const isBit = p.provider === 'bitbrowser';
               const occupied = p.occupancy?.state === 'occupied';
-              const dotColor = p.color || (isBit ? '#7c3aed' : '#2563eb');
+              const dotColor = p.color || (isBit ? '#af52de' : '#0071e3');
               const checked = state.selectedIds.has(p.id) ? 'checked' : '';
-              const statusBadge = verifying
-                ? '<span class="card-status is-verify">待验证</span>'
+              const statusText = verifyWin
+                ? `<span class="meta-tag-amber">待验证 · ${escapeHtml((verifyWin.verification?.reason || '人机验证').slice(0, 22))}</span>`
                 : p.open
                   ? `<span class="card-status is-live">运行中${(p.tabCount || pWins.length || 1) > 1 ? ' · ' + (p.tabCount || pWins.length) + '页' : ''}</span>`
-                  : '<span class="muted-text" style="margin:0">未启动</span>';
+                  : '<span class="card-status">未启动</span>';
+              const extraMeta = [
+                p.proxyExit?.ip ? `${p.proxyExit.ip}` : '',
+                isBit && p.keepOpenAfterTask ? '常驻' : '',
+                p.mode === 'collection' ? '采集' : '',
+              ].filter(Boolean).join(' · ');
+
               return `
-                <tr>
+                <tr class="${verifyWin ? 'row-verifying' : ''}">
                   <td><input class="card-checkbox" style="opacity:1" type="checkbox" data-select-pid="${escapeHtml(p.id)}" ${checked}></td>
                   <td>
                     <div class="table-name-cell">
                       <span class="card-dot" style="background:${escapeHtml(dotColor)}"></span>
                       <strong>${escapeHtml(p.name)}</strong>
-                      ${p.group ? `<span class="pill pill-muted">${escapeHtml(p.group)}</span>` : ''}
+                      ${p.group ? `<span class="table-group-sub">${escapeHtml(p.group)}</span>` : ''}
                     </div>
                   </td>
-                  <td>${isBit ? `<span class="card-status is-bit">比特 ${escapeHtml(p.coreVersion || '')}</span>` : '<span class="card-status is-idle">Chrome</span>'}</td>
+                  <td><span class="card-status is-engine">${isBit ? `比特 ${escapeHtml(p.coreVersion || '')}` : 'Chrome'}</span></td>
                   <td>
-                    <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
-                      ${statusBadge}
-                      ${p.proxyExit?.ip ? `<span class="pill pill-blue">${escapeHtml(p.proxyExit.ip)}</span>` : ''}
-                      ${p.mode === 'collection' ? '<span class="pill pill-amber">采集</span>' : ''}
-                      ${isBit && p.keepOpenAfterTask ? '<span class="pill pill-amber">常驻</span>' : ''}
-                      ${occupied ? `<span class="pill pill-red">占用：${escapeHtml(p.occupancy.agentName)}</span>` : ''}
-                      ${firstWin?.humanLock ? '<span class="pill pill-red">人工锁</span>' : ''}
+                    <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+                      ${statusText}
+                      ${extraMeta ? `<span class="table-group-sub">${escapeHtml(extraMeta)}</span>` : ''}
+                      ${occupied ? `<span class="meta-alert">占用：${escapeHtml(p.occupancy.agentName)}</span>` : ''}
+                      ${firstWin?.humanLock ? '<span class="meta-alert">人工锁</span>' : ''}
                     </div>
                   </td>
                   <td class="table-notes-cell" title="${escapeHtml(p.notes || '')}">${escapeHtml(p.notes || '—')}</td>
                   <td class="col-right">
                     <div class="table-actions-cell">
-                      ${p.open
-                        ? `<button class="btn btn-xs btn-secondary" data-pfocus="${escapeHtml(p.id)}" type="button">置顶</button>
-                           <button class="btn btn-xs btn-ghost" data-pclose="${escapeHtml(p.id)}" type="button">关闭</button>`
-                        : `<button class="btn btn-xs btn-primary" data-popen="${escapeHtml(p.id)}" type="button">启动</button>`}
+                      ${verifyWin
+                        ? `<button class="btn btn-xs btn-amber" data-vfocus="${escapeHtml(verifyWin.id)}" type="button">去验证</button>
+                           <button class="btn btn-xs btn-secondary" data-vdone="${escapeHtml(verifyWin.id)}" type="button">已完成</button>`
+                        : p.open
+                          ? `<button class="btn btn-xs btn-secondary" data-pfocus="${escapeHtml(p.id)}" type="button">置顶</button>
+                             <button class="btn btn-xs btn-ghost" data-pclose="${escapeHtml(p.id)}" type="button">关闭</button>`
+                          : `<button class="btn btn-xs btn-primary" data-popen="${escapeHtml(p.id)}" type="button">启动</button>`}
                       ${buildMoreMenuHtml(p, { isBit, firstWin, occupied })}
                     </div>
                   </td>
@@ -316,37 +349,45 @@
     container.innerHTML = list.map(p => {
       const pWins = wins.filter(w => w.profileId === p.id);
       const firstWin = pWins[0];
-      const verifying = pWins.some(w => Boolean(w.verification));
+      const verifyWin = pWins.find(w => Boolean(w.verification));
       const isBit = p.provider === 'bitbrowser';
-      const dotColor = p.color || (isBit ? '#7c3aed' : '#2563eb');
+      const dotColor = p.color || (isBit ? '#af52de' : '#0071e3');
       const isSelected = state.selectedIds.has(p.id);
       const checked = isSelected ? 'checked' : '';
       const occupied = p.occupancy?.state === 'occupied';
       const tabCount = p.tabCount || pWins.length || 1;
 
-      const rightStatus = verifying
-        ? '<span class="card-status is-verify">待验证</span>'
-        : p.open
-          ? `<span class="card-status is-live">运行中${tabCount > 1 ? ' · ' + tabCount + '页' : ''}</span>`
-          : isBit
-            ? `<span class="card-status is-bit">比特 ${escapeHtml(p.coreVersion || '')}</span>`
-            : '<span class="card-status is-idle">Chrome</span>';
+      const rightStatus = p.open
+        ? `<span class="card-status is-live">运行中${tabCount > 1 ? ' · ' + tabCount + '页' : ''}</span>`
+        : `<span class="card-status is-engine">${isBit ? `比特 ${escapeHtml(p.coreVersion || '')}` : 'Chrome'}</span>`;
 
-      const metaPills = [];
-      if (p.open && isBit) metaPills.push(`<span class="pill pill-purple">比特 ${escapeHtml(p.coreVersion || '')}</span>`);
-      if (p.group) metaPills.push(`<span class="pill pill-muted">${escapeHtml(p.group)}</span>`);
-      if (p.proxyExit?.ip) {
-        metaPills.push(`<span class="pill pill-blue" title="已验证出口 IP">${escapeHtml(p.proxyExit.ip)}${p.proxyExit.countryCode ? ' ' + escapeHtml(p.proxyExit.countryCode) : ''}</span>`);
-      }
-      if (p.mode === 'collection') metaPills.push('<span class="pill pill-amber">采集模式</span>');
-      if (isBit && p.keepOpenAfterTask) metaPills.push('<span class="pill pill-amber">常驻</span>');
-      if (occupied) metaPills.push(`<span class="pill pill-red">占用：${escapeHtml(p.occupancy.agentName)}</span>`);
-      if (firstWin?.humanLock) metaPills.push('<span class="pill pill-red">人工锁</span>');
+      // Calm monochrome middot metadata line (no rainbow pill clutter!)
+      const subtleBits = [];
+      if (p.open && isBit) subtleBits.push(`比特 ${p.coreVersion || ''}`.trim());
+      if (p.group) subtleBits.push(p.group);
+      if (p.proxyExit?.ip) subtleBits.push(`${p.proxyExit.ip}${p.proxyExit.countryCode ? ' ' + p.proxyExit.countryCode : ''}`);
+      if (isBit && p.keepOpenAfterTask) subtleBits.push('常驻');
+      if (p.mode === 'collection') subtleBits.push('批量采集');
 
       const notesText = (p.notes || '').trim();
+      const verifyOverlayHtml = verifyWin ? `
+        <div class="card-verify-overlay">
+          <div>
+            <div class="verify-overlay-head">
+              <span class="verify-dot"></span>
+              <span>需要人工验证 · ${escapeHtml(p.name)}</span>
+            </div>
+            <div class="verify-overlay-reason">${escapeHtml(verifyWin.verification?.reason || '网页触发了验证码，请点开窗口完成验证')}</div>
+          </div>
+          <div class="verify-overlay-actions">
+            <button class="btn btn-xs btn-amber" data-vfocus="${escapeHtml(verifyWin.id)}" type="button">拉到前台验证</button>
+            <button class="btn btn-xs btn-secondary" data-vdone="${escapeHtml(verifyWin.id)}" type="button">已完成</button>
+          </div>
+        </div>` : '';
 
       return `
-        <article class="profile-card ${p.open ? 'is-running' : ''} ${verifying ? 'is-verifying' : ''} ${isSelected ? 'is-selected' : ''}">
+        <article class="profile-card ${p.open ? 'is-running' : ''} ${verifyWin ? 'is-verifying' : ''} ${isSelected ? 'is-selected' : ''}">
+          ${verifyOverlayHtml}
           <div class="card-top">
             <div class="card-title-wrap">
               <input class="card-checkbox" type="checkbox" data-select-pid="${escapeHtml(p.id)}" ${checked}>
@@ -356,7 +397,13 @@
             ${rightStatus}
           </div>
 
-          ${metaPills.length ? `<div class="card-meta">${metaPills.join('')}</div>` : ''}
+          ${(subtleBits.length || occupied || firstWin?.humanLock) ? `
+            <div class="card-meta-line">
+              ${subtleBits.length ? `<span>${escapeHtml(subtleBits.join(' · '))}</span>` : ''}
+              ${occupied ? `<span class="meta-alert">占用：${escapeHtml(p.occupancy.agentName)}</span>` : ''}
+              ${firstWin?.humanLock ? '<span class="meta-alert">人工锁</span>' : ''}
+            </div>` : ''}
+
           ${notesText ? `<div class="card-notes" title="${escapeHtml(notesText)}">${escapeHtml(notesText)}</div>` : ''}
 
           <div class="card-footer">
@@ -372,7 +419,48 @@
     }).join('');
   }
 
-  // --- Proxy Center ---
+  // --- Minimalist 1-Card BitBrowser Status ---
+  function syncBitForm() {
+    const b = state.data?.bitbrowser;
+    if (!b) return;
+    $('bitEnabledCheck').checked = Boolean(b.enabled);
+    $('bitUrlInput').value = b.baseUrl || 'http://127.0.0.1:54345';
+    $('bitMaxConcurrentInput').value = String(b.maxConcurrentWindows || 8);
+    $('bitKeepOpenGroupsInput').value = (b.keepOpenGroups || []).join(', ');
+    $('bitTokenInput').placeholder = b.hasToken ? '已安全加密保存（留空不变）' : '留空或由一键识别自动读取';
+
+    const bitRunning = (state.data?.profiles || []).filter(p => p.provider === 'bitbrowser' && p.open).length;
+    const connected = Boolean(b.enabled && (b.syncedCount > 0 || b.hasToken));
+    $('bitStatusDot').className = 'hero-dot' + (connected ? ' is-connected' : '');
+    $('bitStatusHeading').textContent = connected ? '比特浏览器已连接' : '比特浏览器未连接';
+    $('bitStatusSub').textContent = connected
+      ? `已同步 ${b.syncedCount || 0} 个环境 · 运行中 ${bitRunning} 个（只读托管，不改代理与指纹）`
+      : '点击下方按钮自动读取本机比特端口与 Token，一键接入';
+
+    $('bitAutoDetectBtn').hidden = connected;
+    $('bitSyncBtn').hidden = !connected;
+    $('bitCleanupIdleBtn').hidden = !connected;
+  }
+
+  function renderKernelDiagnosis(report) {
+    const box = $('bitDiagnosisOut');
+    const recs = (report.recommendations || []).map(r => `<li>${escapeHtml(r)}</li>`).join('');
+    const distRows = (report.distribution || []).map(g => `
+      <tr>
+        <td><strong>${escapeHtml(g.versionLabel)}</strong></td>
+        <td>${escapeHtml(g.label || g.tier)}</td>
+        <td>${g.count} 个窗口</td>
+        <td class="muted-text">${escapeHtml(g.sampleProfileName || '')}</td>
+      </tr>
+    `).join('');
+    box.innerHTML = `
+      <div><strong>扫描完成：</strong>已安装 <strong>${(report.installedKernels || []).length}</strong> 个内核 · 同步 <strong>${report.totalProfiles || 0}</strong> 个窗口</div>
+      ${distRows ? `<table class="data-table" style="margin:8px 0"><thead><tr><th>内核</th><th>级别</th><th>数量</th><th>代表窗口</th></tr></thead><tbody>${distRows}</tbody></table>` : ''}
+      ${recs ? `<ul style="margin:6px 0 0 18px;padding:0">${recs}</ul>` : ''}
+    `;
+  }
+
+  // --- Toolbox: Proxies / Extensions / Passwords / Jobs & Macros ---
   function localChromeProfiles() {
     return (state.data?.profiles || []).filter(p => p.provider === 'chrome');
   }
@@ -382,18 +470,11 @@
     const opts = locals.map(p => `<option value="${escapeHtml(p.id)}">${escapeHtml(p.name)}${p.group ? ' [' + escapeHtml(p.group) + ']' : ''}</option>`).join('');
     for (const selId of ['proxyProfileSelect', 'csvTargetProfile']) {
       const sel = $(selId);
+      if (!sel) continue;
       const prev = sel.value;
-      sel.innerHTML = opts || '<option value="">无可用本机 Profile</option>';
+      sel.innerHTML = opts || '<option value="">无本机 Chrome 环境</option>';
       if (locals.some(p => p.id === prev)) sel.value = prev;
     }
-
-    const mSel = $('macroWindowSelect');
-    const runningWins = state.data?.windows || [];
-    const prevW = mSel.value;
-    mSel.innerHTML = runningWins.length
-      ? runningWins.map(w => `<option value="${escapeHtml(w.id)}">${escapeHtml(w.profileName || '')} - ${escapeHtml((w.title || w.url || '').slice(0, 32))}</option>`).join('')
-      : '<option value="">请先启动一个窗口</option>';
-    if (runningWins.some(w => w.id === prevW)) mSel.value = prevW;
   }
 
   async function loadSelectedProxy() {
@@ -406,10 +487,10 @@
       $('proxySourceInput').value = st.source || '';
       $('proxyUserInput').value = st.username || '';
       $('proxyPassInput').value = '';
-      const restartNote = st.restartRequired ? ' · 需重启 Profile 生效' : '';
+      const restartNote = st.restartRequired ? ' · 需重启生效' : '';
       $('proxyStatusOut').textContent = st.egress?.ip
-        ? `当前已验证出口 IP：${st.egress.ip} ${st.egress.country || ''}${restartNote}`
-        : `当前模式：${st.mode} (${st.egressStatus || '未检测'})${restartNote}`;
+        ? `当前出口 IP：${st.egress.ip} ${st.egress.country || ''}${restartNote}`
+        : `当前模式：${st.mode}${restartNote}`;
     } catch {}
   }
 
@@ -419,15 +500,13 @@
     const locals = localChromeProfiles();
     wrap.innerHTML = `
       <table class="data-table">
-        <thead>
-          <tr><th>#</th><th>代理节点</th><th>状态</th><th>目标 Profile</th></tr>
-        </thead>
+        <thead><tr><th>#</th><th>代理节点</th><th>状态</th><th>目标环境</th></tr></thead>
         <tbody>
           ${state.bulkProxyRows.map((row, idx) => `
             <tr>
               <td>${idx + 1}</td>
               <td><code>${escapeHtml(row.valid ? `${row.protocol}://${row.username ? row.username + ':***@' : ''}${row.source}` : row.raw)}</code></td>
-              <td>${row.valid ? '<span class="pill pill-green">有效</span>' : `<span class="pill pill-red">${escapeHtml(row.error || '格式错误')}</span>`}</td>
+              <td>${row.valid ? '<span style="color:var(--green);font-weight:600">有效</span>' : `<span style="color:var(--red)">${escapeHtml(row.error || '格式错误')}</span>`}</td>
               <td>
                 <select class="select" data-bulk-target="${idx}" ${row.valid ? '' : 'disabled'}>
                   <option value="">-- 不分配 --</option>
@@ -440,38 +519,6 @@
       </table>`;
   }
 
-  // --- BitBrowser Config & Kernel Diagnosis ---
-  function syncBitForm() {
-    const b = state.data?.bitbrowser;
-    if (!b) return;
-    $('bitEnabledCheck').checked = Boolean(b.enabled);
-    $('bitUrlInput').value = b.baseUrl || 'http://127.0.0.1:54345';
-    $('bitMaxConcurrentInput').value = String(b.maxConcurrentWindows || 8);
-    $('bitKeepOpenGroupsInput').value = (b.keepOpenGroups || []).join(', ');
-    $('bitTokenInput').placeholder = b.hasToken ? '已安全加密保存（留空保持不变）' : '请输入比特 Local API x-api-key';
-  }
-
-  function renderKernelDiagnosis(report) {
-    const box = $('bitDiagnosisOut');
-    const recs = (report.recommendations || []).map(r => `<li>${escapeHtml(r)}</li>`).join('');
-    const distRows = (report.distribution || []).map(g => `
-      <tr>
-        <td><strong>${escapeHtml(g.versionLabel)}</strong></td>
-        <td><span class="pill ${g.tier === 'golden' ? 'pill-green' : g.tier === 'compatible' ? 'pill-amber' : 'pill-red'}">${escapeHtml(g.label || g.tier)}</span></td>
-        <td>${g.count} 个窗口</td>
-        <td class="muted-text">${escapeHtml(g.sampleProfileName || '')}</td>
-      </tr>
-    `).join('');
-    const installed = (report.installedKernels || []).map(k => `<span class="pill ${k.tier === 'golden' ? 'pill-green' : k.tier === 'compatible' ? 'pill-amber' : 'pill-red'}">${escapeHtml(k.version)}</span>`).join(' ');
-    box.innerHTML = `
-      <div><strong>扫描结果：</strong>发现本机已安装 <strong>${(report.installedKernels || []).length}</strong> 个比特内核 · 同步到 <strong>${report.totalProfiles || 0}</strong> 个比特窗口</div>
-      <div style="margin:6px 0">${installed || '<span class="muted-text">未在默认目录扫描到比特内核</span>'}</div>
-      ${distRows ? `<table class="data-table" style="margin:8px 0"><thead><tr><th>内核版本</th><th>兼容级别</th><th>使用窗口数</th><th>代表窗口</th></tr></thead><tbody>${distRows}</tbody></table>` : ''}
-      ${recs ? `<ul style="margin:6px 0 0 18px;padding:0">${recs}</ul>` : ''}
-    `;
-  }
-
-  // --- Extensions ---
   async function renderExtensions() {
     try {
       const lib = await api.request('library');
@@ -479,25 +526,24 @@
       const wrap = $('extensionsList');
       const exts = lib.extensions || [];
       if (!exts.length) {
-        wrap.innerHTML = '<div class="muted-text">尚未安装扩展。可点击上方按钮安装本地文件夹、CRX/ZIP 或商店扩展。</div>';
+        wrap.innerHTML = '<div class="muted-text" style="margin:8px 0 0">尚未安装本机 Chrome 扩展。</div>';
         return;
       }
       wrap.innerHTML = exts.map(ext => `
         <div class="list-row">
           <div>
-            <strong>${escapeHtml(ext.name)}</strong> <span class="pill pill-muted">v${escapeHtml(ext.version || '')}</span>
-            <div class="muted-text">已分配到 ${(ext.profiles || []).length} 个本机 Profile</div>
+            <strong>${escapeHtml(ext.name)}</strong> <span class="muted-text">v${escapeHtml(ext.version || '')}</span>
+            <div class="muted-text" style="margin:2px 0 0">已分配到 ${(ext.profiles || []).length} 个本机环境</div>
           </div>
           <div class="btn-row" style="margin:0">
-            <button class="btn btn-xs btn-secondary" data-ext-all="${escapeHtml(ext.id)}" type="button">分配全部本机 Profile (${locals.length})</button>
-            <button class="btn btn-xs btn-danger" data-ext-del="${escapeHtml(ext.id)}" type="button">全局卸载</button>
+            <button class="btn btn-xs btn-secondary" data-ext-all="${escapeHtml(ext.id)}" type="button">分配全部 (${locals.length})</button>
+            <button class="btn btn-xs btn-danger" data-ext-del="${escapeHtml(ext.id)}" type="button">卸载</button>
           </div>
         </div>
       `).join('');
     } catch {}
   }
 
-  // --- Password CSV Sites ---
   function renderCsvSites() {
     const sess = state.csvSession;
     const grid = $('csvSitesList');
@@ -510,13 +556,13 @@
       return;
     }
     $('csvFilterBar').hidden = false;
-    $('csvMetaBar').textContent = `已解析「${sess.sourceName}」：共 ${sess.siteCount} 个网站 / ${sess.totalCount} 条账号 · 当前勾选 ${state.csvSelectedDomains.size} 个网站`;
+    $('csvMetaBar').textContent = `已解析「${sess.sourceName}」：${sess.siteCount} 个网站 / ${sess.totalCount} 条 · 已勾选 ${state.csvSelectedDomains.size} 个网站`;
     $('csvExportBtn').disabled = state.csvSelectedDomains.size === 0;
     const q = $('csvSiteSearch').value.trim().toLowerCase();
     const visible = sess.sites.filter(s => !q || s.domain.toLowerCase().includes(q));
     grid.innerHTML = visible.map(site => `
       <label class="csv-site-item">
-        <input type="checkbox" data-csv-domain="${escapeHtml(site.domain)}" ${state.csvSelectedDomains.has(site.domain) ? 'checked' : ''}>
+        <input class="card-checkbox" type="checkbox" data-csv-domain="${escapeHtml(site.domain)}" ${state.csvSelectedDomains.has(site.domain) ? 'checked' : ''}>
         <div style="min-width:0">
           <div style="font-weight:600;overflow:hidden;text-overflow:ellipsis">${escapeHtml(site.domain)}</div>
           <div class="muted-text" style="margin:0">${site.count} 个账号</div>
@@ -525,24 +571,20 @@
     `).join('');
   }
 
-  // --- Jobs & Macros ---
   function renderJobs() {
     const jobs = state.data?.jobs || [];
     const wrap = $('jobsList');
     if (!jobs.length) {
-      wrap.innerHTML = '<div class="muted-text">暂无后台任务或采集记录。</div>';
+      wrap.innerHTML = '<div class="muted-text" style="margin:0">暂无后台采集任务。</div>';
       return;
     }
     wrap.innerHTML = jobs.slice(0, 30).map(j => `
       <div class="list-row">
         <div>
           <strong>${escapeHtml(j.purpose || j.kind || '后台任务')}</strong>
-          <span class="pill ${j.status === 'completed' ? 'pill-green' : j.status === 'running' ? 'pill-blue' : 'pill-amber'}">${escapeHtml(j.status)}</span>
-          <div class="muted-text">进度：${j.progress?.done ?? 0}/${j.progress?.total ?? 0} · ${escapeHtml(j.updatedAt || '')}</div>
+          <span class="table-group-sub" style="margin-left:8px">${escapeHtml(j.status)} · ${j.progress?.done ?? 0}/${j.progress?.total ?? 0}</span>
         </div>
-        <div class="btn-row" style="margin:0">
-          ${['queued', 'running'].includes(j.status) ? `<button class="btn btn-xs btn-danger" data-job-stop="${escapeHtml(j.id)}" type="button">停止</button>` : ''}
-        </div>
+        ${['queued', 'running'].includes(j.status) ? `<button class="btn btn-xs btn-danger" data-job-stop="${escapeHtml(j.id)}" type="button">停止</button>` : ''}
       </div>
     `).join('');
   }
@@ -551,48 +593,177 @@
     try {
       const res = await api.request('macroList');
       state.macros = res?.macros || [];
-      state.activeRecordingWindowId = res?.recordingWindowId || null;
-      $('macroStartBtn').hidden = Boolean(state.activeRecordingWindowId);
-      $('macroStopBtn').hidden = !state.activeRecordingWindowId;
       const wrap = $('macrosList');
       if (!state.macros.length) {
-        wrap.innerHTML = '<div class="muted-text">尚未录制宏。选择一个运行中的窗口点击「开始录制」即可记录操作（自动忽略密码框）。</div>';
+        wrap.innerHTML = '<div class="muted-text" style="margin:0">暂无已录制的快捷宏。</div>';
         return;
       }
       wrap.innerHTML = state.macros.map(m => `
         <div class="list-row">
           <div>
             <strong>${escapeHtml(m.name)}</strong>
-            <span class="pill pill-muted">${m.steps?.length || 0} 步</span>
-            <div class="muted-text">${escapeHtml(m.startUrl || '')}</div>
+            <span class="table-group-sub" style="margin-left:8px">${m.steps?.length || 0} 步 · ${escapeHtml(m.startUrl || '')}</span>
           </div>
-          <div class="btn-row" style="margin:0">
-            <button class="btn btn-xs btn-primary" data-macro-play="${escapeHtml(m.id)}" type="button">在所选窗口回放</button>
-            <button class="btn btn-xs btn-danger" data-macro-del="${escapeHtml(m.id)}" type="button">删除</button>
-          </div>
+          <button class="btn btn-xs btn-danger" data-macro-del="${escapeHtml(m.id)}" type="button">删除</button>
         </div>
       `).join('');
-    } catch {
-      $('macrosList').innerHTML = '<div class="muted-text">宏录制引擎加载中...</div>';
-    }
+    } catch {}
   }
 
-  // --- Settings & Logs ---
+  // --- AI Agent One-Click Client Installer (Settings + Connect Modal) ---
+  function renderAgentClientList(targetEl, info) {
+    if (!targetEl) return;
+    if (!info || !Array.isArray(info.clients)) {
+      targetEl.innerHTML = '<div class="muted-text">正在检测本机客户端…</div>';
+      return;
+    }
+    const sorted = [...info.clients].sort((a, b) => Number(b.installed) - Number(a.installed));
+    targetEl.innerHTML = sorted.map(c => {
+      const badgeCls = c.status === 'connected' ? 'is-ok' : c.status === 'outdated' ? 'is-outdated' : 'is-none';
+      const badgeText = c.status === 'connected' ? '已连接' : c.status === 'outdated' ? '需更新' : c.installed ? '未配置' : '未检测到';
+      const btnText = c.status === 'connected' ? '重新写入' : '一键写入';
+      const btnCls = c.status === 'connected' ? 'btn-ghost' : c.installed ? 'btn-primary' : 'btn-secondary';
+      return `
+        <div class="client-row">
+          <div class="client-meta">
+            <div class="client-name">
+              <span>${escapeHtml(c.name)}</span>
+              <span class="client-badge ${badgeCls}">${badgeText}</span>
+            </div>
+            <div class="client-path" title="${escapeHtml(c.configPath)}">${escapeHtml(c.configPath)}</div>
+          </div>
+          <button class="btn btn-xs ${btnCls}" data-install-client="${escapeHtml(c.id)}" ${info.available ? '' : 'disabled'} type="button">${btnText}</button>
+        </div>`;
+    }).join('');
+  }
+
+  async function refreshAgentClients() {
+    try {
+      const info = await api.request('agentClients');
+      state.agentClientsInfo = info;
+      renderAgentClientList($('settingsAgentClients'), info);
+      renderAgentClientList($('modalAgentClients'), info);
+      if ($('modalConfigPreview')) {
+        $('modalConfigPreview').textContent = info.available
+          ? `# Codex (~/.codex/config.toml)\n${info.toml}\n\n# Claude / Cursor / Antigravity (JSON)\n${info.json}`
+          : (info.message || '请从已安装的桌面版打开以自动生成路径');
+      }
+    } catch {}
+  }
+
+  // --- Settings & Clean Deduplicated Logs ---
   function syncSettingsForm() {
     const s = state.data?.settings || {};
-    $('chromePathInput').value = s.customChromePath || '';
-    $('defaultLaunchModeSelect').value = s.defaultLaunchMode || 'behind';
-    $('copilotOverlayCheck').checked = Boolean(s.copilotOverlay);
+    if ($('chromePathInput')) $('chromePathInput').value = s.customChromePath || '';
   }
 
   async function loadLogs() {
     try {
-      const res = await api.request('activityLogRecent', { limit: 80 });
-      const entries = res?.entries || [];
+      const res = await api.request('activityLogRecent', { limit: 120 });
+      // Filter out noisy duplicate 'started' rows — show only completed/failed/event outcomes!
+      const entries = (res?.entries || []).filter(e => e.phase !== 'started' && e.status !== 'started').slice(0, 60);
       $('activityLogsList').innerHTML = entries.length
-        ? entries.map(e => `<div class="log-entry">[${escapeHtml((e.at || '').slice(11, 19))}] <strong>${escapeHtml(e.source)}</strong> ${escapeHtml(e.action)} (${escapeHtml(e.status || e.phase || '')}) ${escapeHtml(e.detail || e.message || '')}</div>`).join('')
-        : '<div class="muted-text">暂无日志记录</div>';
+        ? entries.map(e => {
+            const isErr = e.status === 'failed' || e.status === 'error';
+            const statusMark = isErr ? '<span class="log-err">失败</span>' : '<span class="log-ok">完成</span>';
+            const target = e.profile ? `[${escapeHtml(e.profile)}] ` : '';
+            const detail = escapeHtml(e.message || e.detail || '');
+            return `<div class="log-entry"><span class="log-time">${escapeHtml((e.at || '').slice(11, 19))}</span>${statusMark}<span><strong>${escapeHtml(e.agent || e.source)}</strong> ${target}${escapeHtml(e.action)} ${detail}</span></div>`;
+          }).join('')
+        : '<div class="muted-text" style="margin:8px 0">暂无操作记录</div>';
     } catch {}
+  }
+
+  // --- Bottom Real-Time Action Broadcast Drawer ---
+  function statusBadgeForLive(ev) {
+    const dur = ev.elapsedMs !== undefined ? ` ${formatDuration(ev.elapsedMs)}` : '';
+    if (ev.status === 'running') return { cls: 'is-running', text: '◌ 进行中' };
+    if (ev.status === 'error') return { cls: 'is-error', text: `✕ 失败${dur}` };
+    if (ev.status === 'warn') return { cls: 'is-warn', text: `⚠ 待处理${dur}` };
+    return { cls: 'is-ok', text: `✓ 成功${dur}` };
+  }
+
+  function renderLiveDrawer() {
+    const latest = state.liveEvents.at(-1);
+    const issues = state.liveEvents.filter(e => e.status === 'error' || e.status === 'warn');
+
+    const dot = $('livePulseDot');
+    const headline = $('liveHeadline');
+    const progPill = $('liveProgressPill');
+    const errBadge = $('liveErrorCount');
+
+    if (!latest) {
+      dot.className = 'live-dot is-idle';
+      headline.textContent = '实时播报就绪 · 等待 Agent 操作';
+      progPill.hidden = true;
+    } else {
+      dot.className = `live-dot is-${latest.status || 'ok'}`;
+      const who = latest.agent ? `[${escapeHtml(latest.agent)}] ` : '';
+      const prof = latest.profileName ? `${escapeHtml(latest.profileName)}` : '';
+      const detailPart = latest.detail && latest.detail !== latest.profileName ? escapeHtml(latest.detail) : '';
+      const mid = [prof, detailPart].filter(Boolean).join(' · ');
+      const out = latest.outcome ? ` — ${escapeHtml(latest.outcome)}` : '';
+      headline.innerHTML = `${who}<strong>${escapeHtml(latest.verb)}</strong>${mid ? ' · ' + mid : ''}${out}`;
+      if (latest.progress?.total) {
+        progPill.textContent = `${latest.progress.done}/${latest.progress.total}`;
+        progPill.hidden = false;
+      } else {
+        progPill.hidden = true;
+      }
+    }
+
+    errBadge.hidden = issues.length === 0;
+    errBadge.textContent = `${issues.length} 异常`;
+    $('liveDrawerBody').hidden = !state.liveExpanded;
+    $('liveToggleBtn').textContent = state.liveExpanded ? '收起' : '展开';
+
+    const listEl = $('liveStreamList');
+    const rows = state.liveFilter === 'issues' ? issues : state.liveEvents;
+    if (!rows.length) {
+      listEl.innerHTML = state.liveFilter === 'issues'
+        ? '<div class="live-empty">当前没有异常或卡点记录</div>'
+        : '<div class="live-empty">Agent 开始操控浏览器后，这里会实时高亮打印每一步核心动作、目标环境与执行结果</div>';
+      return;
+    }
+
+    const wasNearBottom = listEl.scrollHeight - listEl.scrollTop - listEl.clientHeight < 36;
+    listEl.innerHTML = rows.map(ev => {
+      const badge = statusBadgeForLive(ev);
+      const timeStr = (ev.updatedAt || ev.at || '').slice(11, 19);
+      const profCell = ev.profileName
+        ? `<button class="live-profile-btn" data-live-focus="${escapeHtml(ev.profileId || '')}" title="置顶此窗口" type="button">${escapeHtml(ev.profileName)}</button>`
+        : '<span class="live-profile-muted">—</span>';
+      return `
+        <div class="live-row is-${escapeHtml(ev.status || 'ok')}">
+          <span class="live-time">${escapeHtml(timeStr)}</span>
+          <span class="live-agent" title="${escapeHtml(ev.agent)}">${escapeHtml(ev.agent || ev.source || 'Agent')}</span>
+          ${profCell}
+          <div class="live-action-cell" title="${escapeHtml(`${ev.verb} ${ev.detail} ${ev.outcome}`)}">
+            <span class="live-verb">${escapeHtml(ev.verb)}</span>
+            <span>${escapeHtml(ev.detail)}</span>
+            ${ev.outcome ? `<span class="live-outcome-sub">· ${escapeHtml(ev.outcome)}</span>` : ''}
+          </div>
+          <span class="live-result-pill ${badge.cls}">${escapeHtml(badge.text)}</span>
+        </div>`;
+    }).join('');
+
+    if (wasNearBottom) {
+      listEl.scrollTop = listEl.scrollHeight;
+    }
+  }
+
+  function upsertLiveEvent(ev) {
+    if (!ev) return;
+    const idx = ev.opId ? state.liveEvents.findIndex(item => item.opId === ev.opId) : -1;
+    if (idx >= 0) state.liveEvents[idx] = { ...state.liveEvents[idx], ...ev };
+    else {
+      state.liveEvents.push(ev);
+      if (state.liveEvents.length > 200) state.liveEvents.splice(0, state.liveEvents.length - 200);
+    }
+    if (state.liveAutoExpand && !state.liveExpanded && (ev.status === 'running' || ev.status === 'error' || ev.status === 'warn')) {
+      state.liveExpanded = true;
+    }
+    renderLiveDrawer();
   }
 
   function renderAll() {
@@ -605,7 +776,7 @@
     syncSettingsForm();
   }
 
-  // --- Event Listeners ---
+  // --- Navigation & Global Events ---
   $('navMenu').addEventListener('click', e => {
     const btn = e.target.closest('[data-tab]');
     if (!btn) return;
@@ -613,13 +784,63 @@
     $('pageTitle').textContent = TAB_TITLES[state.activeTab] || 'TaskMaster';
     document.querySelectorAll('.nav-item').forEach(el => el.classList.toggle('active', el === btn));
     document.querySelectorAll('.tab-panel').forEach(p => { p.hidden = p.id !== `tab-${state.activeTab}`; });
-    if (state.activeTab === 'proxies') void loadSelectedProxy();
-    if (state.activeTab === 'extensions') void renderExtensions();
-    if (state.activeTab === 'jobs') void renderMacros();
-    if (state.activeTab === 'settings') void loadLogs();
+    if (state.activeTab === 'tools') {
+      if (state.activeSubtab === 'proxies') void loadSelectedProxy();
+      if (state.activeSubtab === 'extensions') void renderExtensions();
+      if (state.activeSubtab === 'jobs') void renderMacros();
+    }
+    if (state.activeTab === 'settings') {
+      void refreshAgentClients();
+      void loadLogs();
+    }
   });
 
-  // Popover menu single-open, smart flip direction & outside-click dismissal
+  $('toolSubtabs').addEventListener('click', e => {
+    const btn = e.target.closest('[data-subtab]');
+    if (!btn) return;
+    state.activeSubtab = btn.dataset.subtab;
+    $('toolSubtabs').querySelectorAll('.seg-btn').forEach(b => b.classList.toggle('active', b === btn));
+    document.querySelectorAll('.subtab-panel').forEach(p => { p.hidden = p.id !== `tab-${state.activeSubtab}`; });
+    if (state.activeSubtab === 'proxies') void loadSelectedProxy();
+    if (state.activeSubtab === 'extensions') void renderExtensions();
+    if (state.activeSubtab === 'jobs') void renderMacros();
+  });
+
+  $('themeToggleBtn').addEventListener('click', () => {
+    applyTheme(state.theme === 'dark' ? 'light' : 'dark');
+  });
+
+  // Connect Agent Modal
+  $('connectAgentBtn').addEventListener('click', () => {
+    void refreshAgentClients();
+    $('agentModal').showModal();
+  });
+  $('agentModalCloseBtn').addEventListener('click', () => $('agentModal').close());
+  $('refreshClientsBtn').addEventListener('click', () => void refreshAgentClients());
+
+  async function handleClientInstallClick(e) {
+    const btn = e.target.closest('[data-install-client]');
+    if (!btn) return;
+    btn.disabled = true;
+    try {
+      const r = await req('agentClientInstall', { clientId: btn.dataset.installClient });
+      showToast(`已写入 ${r.name} 配置（已自动备份原文件），重启或新开会话即生效`);
+      await refreshAgentClients();
+    } finally {
+      btn.disabled = false;
+    }
+  }
+  $('settingsAgentClients').addEventListener('click', handleClientInstallClick);
+  $('modalAgentClients').addEventListener('click', handleClientInstallClick);
+
+  $('modalCopyTomlBtn').addEventListener('click', async () => { await req('copyAgentConnection', { format: 'toml' }); showToast('已复制 Codex TOML 配置'); });
+  $('modalCopyJsonBtn').addEventListener('click', async () => { await req('copyAgentConnection', { format: 'json' }); showToast('已复制标准 JSON 配置'); });
+  $('modalCopyPromptBtn').addEventListener('click', async () => { await req('copyAgentConnection', { format: 'setup' }); showToast('已复制一键接入提示词'); });
+  $('copyMcpTomlBtn').addEventListener('click', async () => { await req('copyAgentConnection', { format: 'toml' }); showToast('已复制 Codex TOML 配置'); });
+  $('copyMcpJsonBtn').addEventListener('click', async () => { await req('copyAgentConnection', { format: 'json' }); showToast('已复制标准 JSON 配置'); });
+  $('openGuideBtn').addEventListener('click', () => void req('openAgentGuide'));
+
+  // Popover single-open & smart direction
   function closeAllMoreMenus(except = null) {
     document.querySelectorAll('details.card-more[open]').forEach(d => {
       if (d !== except) {
@@ -629,8 +850,7 @@
     });
   }
   document.addEventListener('click', e => {
-    const currentMenu = e.target.closest('details.card-more');
-    if (!currentMenu) closeAllMoreMenus();
+    if (!e.target.closest('details.card-more')) closeAllMoreMenus();
   });
   $('profilesContainer').addEventListener('toggle', e => {
     const details = e.target;
@@ -640,9 +860,10 @@
       closeAllMoreMenus(details);
       const rect = details.getBoundingClientRect();
       const menuEl = details.querySelector('.more-menu');
-      const menuHeight = (menuEl && menuEl.offsetHeight) || 210;
-      const spaceBelow = window.innerHeight - rect.bottom - 12;
-      const spaceAbove = rect.top - 72;
+      const menuHeight = (menuEl && menuEl.offsetHeight) || 190;
+      const drawerHeight = state.liveExpanded ? 252 : 38;
+      const spaceBelow = window.innerHeight - drawerHeight - rect.bottom - 10;
+      const spaceAbove = rect.top - 64;
       details.classList.toggle('is-up', spaceBelow < menuHeight && spaceAbove > spaceBelow);
       card?.classList.add('has-open-menu');
     } else {
@@ -650,6 +871,7 @@
     }
   }, true);
 
+  // Filters & View toggle
   $('providerFilter').addEventListener('click', e => {
     const btn = e.target.closest('[data-provider]');
     if (!btn) return;
@@ -657,7 +879,6 @@
     $('providerFilter').querySelectorAll('.seg-btn').forEach(b => b.classList.toggle('active', b === btn));
     renderProfiles();
   });
-
   $('viewToggle').addEventListener('click', e => {
     const btn = e.target.closest('[data-view]');
     if (!btn) return;
@@ -665,25 +886,11 @@
     $('viewToggle').querySelectorAll('.seg-btn').forEach(b => b.classList.toggle('active', b === btn));
     renderProfiles();
   });
-
   $('profileSearch').addEventListener('input', e => { state.search = e.target.value; renderProfiles(); });
   $('groupFilter').addEventListener('change', e => { state.groupFilter = e.target.value; renderProfiles(); });
   $('statusFilter').addEventListener('change', e => { state.statusFilter = e.target.value; renderProfiles(); });
 
-  $('tileWindowsBtn').addEventListener('click', async () => {
-    const r = await req('tileRunningWindows', { bringToFront: true });
-    showToast(r.tiled ? `已将 ${r.tiled} 个运行中的 Chrome 窗口等比例铺排并拉到前台` : '当前没有运行中的可见 Chrome 窗口');
-  });
-  $('minimizeWindowsBtn').addEventListener('click', async () => {
-    const r = await req('minimizeRunningWindows');
-    showToast(`已收拢 ${r.minimized || 0} 个运行窗口`);
-  });
-  $('copyAgentBtn').addEventListener('click', async () => {
-    await req('copyAgentConnection', { format: 'setup' });
-    showToast('已复制 MCP 一键接入配置到剪贴板');
-  });
-
-  // Verification banner actions
+  // Global Verification Banner actions
   $('verificationList').addEventListener('click', async e => {
     const focusBtn = e.target.closest('[data-vfocus]');
     if (focusBtn) return void req('focusRunningWindow', { windowId: focusBtn.dataset.vfocus });
@@ -694,7 +901,7 @@
     }
   });
 
-  // Profile card & table actions
+  // Profile Card & Table Actions (including inline verification overlay buttons)
   $('profilesContainer').addEventListener('change', e => {
     const cb = e.target.closest('[data-select-pid]');
     if (!cb) return;
@@ -702,8 +909,7 @@
     else state.selectedIds.delete(cb.dataset.selectPid);
     cb.closest('.profile-card')?.classList.toggle('is-selected', cb.checked);
     $('profilesContainer').classList.toggle('has-selection', state.selectedIds.size > 0);
-    $('batchBar').hidden = state.selectedIds.size === 0;
-    $('batchCount').textContent = String(state.selectedIds.size);
+    syncBatchBar();
   });
 
   $('profilesContainer').addEventListener('click', async e => {
@@ -714,51 +920,58 @@
       menu.removeAttribute('open');
       menu.closest('.profile-card')?.classList.remove('has-open-menu');
     }
-    if (btn.dataset.popen) {
+
+    if (btn.dataset.vfocus) {
+      await req('focusRunningWindow', { windowId: btn.dataset.vfocus });
+    } else if (btn.dataset.vdone) {
+      await req('manual', { id: btn.dataset.vdone });
+      showToast('已交还验证结果给 Agent');
+    } else if (btn.dataset.popen) {
       await req('profileOpen', { id: btn.dataset.popen });
       showToast('已启动窗口');
     } else if (btn.dataset.pfocus) {
       await req('focusRunningWindow', { profileId: btn.dataset.pfocus });
     } else if (btn.dataset.pclose) {
       await req('profileClose', { id: btn.dataset.pclose });
-      showToast('已安全关闭窗口');
+      showToast('已关闭窗口');
+    } else if (btn.dataset.phud) {
+      await req('hudAttach', { windowId: btn.dataset.phud });
+      showToast('已在该浏览器窗口角落开启悬浮宏助手');
     } else if (btn.dataset.pmode) {
       await req('profileMode', { id: btn.dataset.pmode, mode: btn.dataset.nextmode });
     } else if (btn.dataset.plock) {
       const r = await req('toggleHumanLock', { id: btn.dataset.plock });
-      showToast(r.humanLock ? '已开启人工接管锁（Agent 写入已暂停）' : '已解除人工接管锁');
+      showToast(r.humanLock ? '已开启人工接管锁' : '已解除人工接管锁');
     } else if (btn.dataset.prelease) {
       await req('releaseProfileLease', { profileId: btn.dataset.prelease });
-      showToast('已释放 Profile 占用锁');
+      showToast('已释放 Agent 占用');
     } else if (btn.dataset.protate) {
       const r = await req('profileProxyRotate', { id: btn.dataset.protate });
-      showToast(r.exit?.ip ? `热换 IP 成功：${r.exit.ip}` : '已触发动态 IP 轮换');
-    } else if (btn.dataset.pclone) {
-      await req('profileCloneClean', { sourceId: btn.dataset.pclone });
-      showToast('已纯净克隆 Profile（不含 Cookie）');
+      showToast(r.exit?.ip ? `换 IP 成功：${r.exit.ip}` : '已触发动态 IP 轮换');
     } else if (btn.dataset.pedit) {
       openProfileModal(btn.dataset.pedit);
-    } else if (btn.dataset.psitetools) {
-      $('stProfileId').value = btn.dataset.psitetools;
-      $('stResultOut').textContent = '';
-      $('siteToolsModal').showModal();
+    } else if (btn.dataset.pdelete) {
+      if (!window.confirm('确定删除这个本机 Chrome 环境吗？')) return;
+      await req('profileDelete', { id: btn.dataset.pdelete });
+      state.selectedIds.delete(btn.dataset.pdelete);
+      showToast('已删除环境');
     } else if (btn.dataset.bkeep) {
       await req('bitbrowserSetKeepOpen', { bitId: btn.dataset.bkeep, keepOpen: btn.dataset.keepval === '1' });
-      showToast('已更新比特常驻白名单');
+      showToast('已更新比特常驻设置');
     } else if (btn.dataset.battach) {
       const r = await req('bitbrowserAttachExisting', { id: btn.dataset.battach });
-      showToast(`已热挂载 ${r.attached?.length || 0} 个已有业务标签`);
+      showToast(`已接管 ${r.attached?.length || 0} 个已有标签`);
     }
   });
 
   // Batch toolbar
   $('batchOpenBtn').addEventListener('click', async () => {
     const r = await req('profileBatchAction', { op: 'open', ids: [...state.selectedIds] });
-    showToast(`批量启动完成：成功 ${r.results.filter(x => x.ok).length}/${r.results.length}`);
+    showToast(`批量启动：成功 ${r.results.filter(x => x.ok).length}/${r.results.length}`);
   });
   $('batchCloseBtn').addEventListener('click', async () => {
     const r = await req('profileBatchAction', { op: 'close', ids: [...state.selectedIds] });
-    showToast(`批量关闭完成：成功 ${r.results.filter(x => x.ok).length}/${r.results.length}`);
+    showToast(`批量关闭：成功 ${r.results.filter(x => x.ok).length}/${r.results.length}`);
   });
   $('batchGroupBtn').addEventListener('click', async () => {
     const group = window.prompt('输入目标分组名（留空清除分组）：');
@@ -767,31 +980,51 @@
     showToast('批量分组已更新');
   });
   $('batchDeleteBtn').addEventListener('click', async () => {
-    if (!window.confirm(`确定删除选中的 ${state.selectedIds.size} 个本机 Profile 吗？（比特窗口不会被删除）`)) return;
+    if (!window.confirm(`确定删除选中的本机环境吗？（比特环境不会被删除）`)) return;
     const r = await req('profileBatchAction', { op: 'delete', ids: [...state.selectedIds] });
     state.selectedIds.clear();
-    showToast(`已删除 ${r.results.filter(x => x.ok).length} 个 Profile`);
+    showToast(`已删除 ${r.results.filter(x => x.ok).length} 个环境`);
   });
   $('batchClearBtn').addEventListener('click', () => { state.selectedIds.clear(); renderProfiles(); });
 
-  // Create / Edit Profile Modal
+  // Create / Edit Profile Modal with 6 Soft Apple Swatches
+  function setSwatchColor(hex) {
+    const normalized = String(hex || '#0071e3').toLowerCase();
+    $('pmColor').value = normalized;
+    const swatches = [...$('pmColorSwatches').querySelectorAll('.swatch')];
+    let matched = false;
+    for (const sw of swatches) {
+      const isMatch = sw.dataset.color.toLowerCase() === normalized;
+      sw.classList.toggle('active', isMatch);
+      if (isMatch) matched = true;
+    }
+    if (!matched && swatches[0]) {
+      swatches[0].classList.add('active');
+      $('pmColor').value = swatches[0].dataset.color;
+    }
+  }
+  $('pmColorSwatches').addEventListener('click', e => {
+    const sw = e.target.closest('.swatch');
+    if (!sw) return;
+    setSwatchColor(sw.dataset.color);
+  });
+
   function openProfileModal(profileId = '') {
     const p = profileId ? (state.data?.profiles || []).find(x => x.id === profileId) : null;
     $('profileModalTitle').textContent = p ? '编辑环境' : '新建环境';
     $('pmId').value = p?.id || '';
     $('pmName').value = p?.name || '';
     $('pmGroup').value = p?.group || '';
-    $('pmColor').value = p?.color || '#2563eb';
+    setSwatchColor(p?.color || '#0071e3');
     $('pmNotes').value = p?.notes || '';
-    $('pmLaunchMode').value = p?.launchMode || '';
     $('pmLang').value = p?.lang || '';
     $('pmTimezone').value = p?.timezone || '';
     $('pmMuted').checked = Boolean(p?.muted);
     $('pmAssetDiet').checked = Boolean(p?.assetDiet);
     $('pmStartupUrl').value = p?.startupUrls?.[0] || '';
-    const advBox = $('profileModal').querySelector('details.collapse-box');
+    const advBox = $('profileModal').querySelector('details.disclosure');
     if (advBox) {
-      advBox.open = Boolean(p && (p.launchMode || p.lang || p.timezone || p.muted || p.assetDiet || (p.startupUrls && p.startupUrls.length)));
+      advBox.open = Boolean(p && (p.lang || p.timezone || p.muted || p.assetDiet || (p.startupUrls && p.startupUrls.length)));
     }
     $('profileModal').showModal();
   }
@@ -806,7 +1039,6 @@
       group: $('pmGroup').value.trim(),
       color: $('pmColor').value,
       notes: $('pmNotes').value.trim(),
-      launchMode: $('pmLaunchMode').value || undefined,
       lang: $('pmLang').value.trim(),
       timezone: $('pmTimezone').value.trim(),
       muted: $('pmMuted').checked,
@@ -816,48 +1048,85 @@
     if (id) {
       await req('profileRename', { id, name });
       await req('profileMetaUpdate', { id, patch });
-      showToast('已更新 Profile 设置');
+      showToast('已更新环境');
     } else {
       await req('profileCreate', { name, patch });
-      showToast('已创建新 Profile');
+      showToast('已新建环境');
     }
     $('profileModal').close();
   });
 
-  // Site Tools Modal
-  $('stCloseBtn').addEventListener('click', () => $('siteToolsModal').close());
-  $('stClearBtn').addEventListener('click', async () => {
-    const r = await req('clearSiteData', { profileId: $('stProfileId').value, origin: $('stClearOrigin').value });
-    $('stResultOut').textContent = `已精准清理 ${r.origin} 的 Cookie 与站点存储`;
+  // BitBrowser 1-Card Handlers
+  async function runBitAutoDetect() {
+    const r = await req('bitbrowserAutoDetect');
+    showToast(r.health?.ok ? `已自动连接并同步 ${r.syncedCount} 个比特环境` : `已读取配置（${r.baseUrl}），请确认比特客户端已启动`);
+  }
+  $('bitAutoDetectBtn').addEventListener('click', runBitAutoDetect);
+  $('bitAutoDetectSubBtn').addEventListener('click', runBitAutoDetect);
+  $('bitEnabledCheck').addEventListener('change', async e => {
+    await req('bitbrowserSaveConfig', { enabled: e.target.checked });
+    showToast(e.target.checked ? '已启用比特桥接' : '已停用比特桥接');
   });
-  $('stCheckBtn').addEventListener('click', async () => {
-    const urls = $('stCheckUrls').value.split(/\r?\n/).map(s => s.trim()).filter(Boolean);
-    const list = await req('sessionWatchdogCheck', { profileId: $('stProfileId').value, urls });
-    $('stResultOut').innerHTML = list.map(x => `<div><strong>${escapeHtml(x.host)}</strong>：${escapeHtml(x.status)} (${x.cookieCount} cookies)</div>`).join('');
+  $('bitSyncBtn').addEventListener('click', async () => {
+    const r = await req('bitbrowserSync');
+    showToast(`已同步 ${r.count} 个比特环境`);
+  });
+  $('bitCleanupIdleBtn').addEventListener('click', async () => {
+    const r = await req('bitbrowserCleanupIdle');
+    showToast(r.closedIds.length ? `已清理 ${r.closedIds.length} 个残留比特窗口` : '当前没有残留空闲窗口');
+  });
+  $('bitSaveBtn').addEventListener('click', async () => {
+    const groups = $('bitKeepOpenGroupsInput').value.split(/[,，]/).map(s => s.trim()).filter(Boolean);
+    const payload = {
+      enabled: $('bitEnabledCheck').checked,
+      baseUrl: $('bitUrlInput').value.trim(),
+      maxConcurrentWindows: Number.parseInt($('bitMaxConcurrentInput').value, 10) || 8,
+      keepOpenGroups: groups,
+    };
+    const tok = $('bitTokenInput').value.trim();
+    if (tok) payload.apiToken = tok;
+    await req('bitbrowserSaveConfig', payload);
+    $('bitTokenInput').value = '';
+    showToast('比特配置已加密保存');
+  });
+  $('bitTestBtn').addEventListener('click', async () => {
+    const h = await req('bitbrowserHealth');
+    $('bitDiagnosisOut').textContent = h.ok ? `连通成功（${h.latencyMs}ms · 共 ${h.totalProfiles} 个窗口）` : `连接失败：${h.error}`;
+  });
+  $('bitScanBtn').addEventListener('click', async () => {
+    const r = await req('bitbrowserScanKernels');
+    renderKernelDiagnosis(r);
+  });
+  $('bitProbeBtn').addEventListener('click', async () => {
+    $('bitDiagnosisOut').textContent = '正在执行按唯一内核去重的 10 项真机探针，请稍候…';
+    const r = await req('bitbrowserProbeKernels');
+    $('bitDiagnosisOut').innerHTML = `<strong>真机探针完成（${r.probedCores} 个内核）：</strong>` +
+      (r.results || []).map(item => `
+        <div style="margin-top:5px">
+          <strong>Chromium ${escapeHtml(item.core)}</strong>（${escapeHtml(item.sampleProfileName)}）：
+          <span style="color:${item.ok ? 'var(--green)' : 'var(--red)'};font-weight:600">${item.ok ? `${item.passed}/${item.total} 通过` : (item.error || '异常')}</span>
+        </div>
+      `).join('');
   });
 
-  // Proxy Center handlers
+  // Toolbox Handlers
   $('proxyProfileSelect').addEventListener('change', () => void loadSelectedProxy());
   $('saveProxyBtn').addEventListener('click', async () => {
-    const id = $('proxyProfileSelect').value;
     const saved = await req('profileProxySave', {
-      id,
+      id: $('proxyProfileSelect').value,
       mode: $('proxyModeSelect').value,
       protocol: $('proxyProtoSelect').value,
       source: $('proxySourceInput').value.trim(),
       username: $('proxyUserInput').value.trim(),
       password: $('proxyPassInput').value,
     });
-    showToast(saved?.restartRequired ? '代理模式已切换，请重启该 Profile 使其生效' : '代理配置已保存');
+    showToast(saved?.restartRequired ? '代理已保存，请重启该环境生效' : '代理已保存');
     void loadSelectedProxy();
   });
   $('rotateProxyBtn').addEventListener('click', async () => {
-    const id = $('proxyProfileSelect').value;
-    const r = await req('profileProxyRotate', { id });
-    $('proxyStatusOut').textContent = r.exit?.ip
-      ? `热换成功 · 新出口 IP：${r.exit.ip} ${r.exit.country || ''}`
-      : '已轮换动态代理（将在启动或下次请求生效）';
-    showToast('动态 IP 热换完成');
+    const r = await req('profileProxyRotate', { id: $('proxyProfileSelect').value });
+    $('proxyStatusOut').textContent = r.exit?.ip ? `换 IP 成功：${r.exit.ip} ${r.exit.country || ''}` : '已触发动态 IP 轮换';
+    showToast('动态 IP 轮换完成');
   });
   $('parseBulkProxyBtn').addEventListener('click', async () => {
     const parsed = await req('proxyParseLines', { text: $('bulkProxyText').value });
@@ -878,78 +1147,25 @@
   });
   $('bulkProxyTableWrap').addEventListener('change', e => {
     const sel = e.target.closest('[data-bulk-target]');
-    if (!sel) return;
-    state.bulkProxyRows[Number(sel.dataset.bulkTarget)].targetProfileId = sel.value;
+    if (sel) state.bulkProxyRows[Number(sel.dataset.bulkTarget)].targetProfileId = sel.value;
   });
   $('saveBulkProxyBtn').addEventListener('click', async () => {
     const entries = state.bulkProxyRows
       .filter(r => r.valid && r.targetProfileId)
       .map(r => ({ profileId: r.targetProfileId, protocol: r.protocol, source: r.source, username: r.username, password: r.password }));
-    if (!entries.length) return showToast('请先解析并为至少一行选择目标 Profile', true);
+    if (!entries.length) return showToast('请先解析并分配目标环境', true);
     const r = await req('proxyBatchSave', { entries });
-    const count = Number.isInteger(r?.count) ? r.count : entries.length;
-    const restartCount = Array.isArray(r?.restartRequiredIds) ? r.restartRequiredIds.length : 0;
-    showToast(restartCount
-      ? `批量保存成功：${count} 个 Profile 代理已更新（其中 ${restartCount} 个运行中 Profile 需重启生效）`
-      : `批量保存成功：${count} 个 Profile 代理已更新`);
+    showToast(`已写入 ${Number.isInteger(r?.count) ? r.count : entries.length} 个环境代理`);
   });
 
-  // BitBrowser handlers
-  $('bitSaveBtn').addEventListener('click', async () => {
-    const groups = $('bitKeepOpenGroupsInput').value.split(/[,，]/).map(s => s.trim()).filter(Boolean);
-    const payload = {
-      enabled: $('bitEnabledCheck').checked,
-      baseUrl: $('bitUrlInput').value.trim(),
-      maxConcurrentWindows: Number.parseInt($('bitMaxConcurrentInput').value, 10) || 8,
-      keepOpenGroups: groups,
-    };
-    const tok = $('bitTokenInput').value.trim();
-    if (tok) payload.apiToken = tok;
-    await req('bitbrowserSaveConfig', payload);
-    $('bitTokenInput').value = '';
-    showToast('比特桥接配置已加密保存');
-  });
-  $('bitTestBtn').addEventListener('click', async () => {
-    const h = await req('bitbrowserHealth');
-    $('bitDiagnosisOut').textContent = h.ok
-      ? `连通成功！延迟 ${h.latencyMs}ms · 检测到比特窗口总数：${h.totalProfiles}`
-      : `连接失败：${h.error}`;
-  });
-  $('bitSyncBtn').addEventListener('click', async () => {
-    const r = await req('bitbrowserSync');
-    showToast(`已同步 ${r.count} 个比特窗口（只读模式）`);
-  });
-  $('bitScanBtn').addEventListener('click', async () => {
-    const r = await req('bitbrowserScanKernels');
-    renderKernelDiagnosis(r);
-  });
-  $('bitProbeBtn').addEventListener('click', async () => {
-    $('bitDiagnosisOut').textContent = '正在按唯一内核去重执行 10 项真机 CDP 兼容探针，请稍候...';
-    const r = await req('bitbrowserProbeKernels');
-    $('bitDiagnosisOut').innerHTML = `<strong>10 项真机兼容探针完成（实测 ${r.probedCores} 个唯一内核）：</strong>` +
-      (r.results || []).map(item => `
-        <div style="margin-top:6px">
-          <strong>Chromium ${escapeHtml(item.core)}</strong>（代表窗口：${escapeHtml(item.sampleProfileName)}）：
-          <span class="pill ${item.ok ? 'pill-green' : 'pill-red'}">${item.ok ? `${item.passed}/${item.total} 通过` : (item.error || '部分异常')}</span>
-        </div>
-      `).join('');
-  });
-
-  // Extensions handlers
-  $('extAddFolderBtn').addEventListener('click', async () => {
-    const r = await req('chooseLibraryFile', { folder: true });
-    if (r) { showToast('扩展已导入'); void renderExtensions(); }
-  });
-  $('extAddFileBtn').addEventListener('click', async () => {
-    const r = await req('chooseLibraryFile', { folder: false });
-    if (r) { showToast('扩展包已导入'); void renderExtensions(); }
-  });
+  $('extAddFolderBtn').addEventListener('click', async () => { const r = await req('chooseLibraryFile', { folder: true }); if (r) { showToast('扩展已导入'); void renderExtensions(); } });
+  $('extAddFileBtn').addEventListener('click', async () => { const r = await req('chooseLibraryFile', { folder: false }); if (r) { showToast('扩展包已导入'); void renderExtensions(); } });
   $('extStoreInstallBtn').addEventListener('click', async () => {
     const val = $('extStoreInput').value.trim();
     if (!val) return;
     await req('libraryStoreInstall', { input: val });
     $('extStoreInput').value = '';
-    showToast('已从商店安装扩展');
+    showToast('已从商店安装');
     void renderExtensions();
   });
   $('extensionsList').addEventListener('click', async e => {
@@ -957,18 +1173,17 @@
     if (allBtn) {
       const ids = localChromeProfiles().map(p => p.id);
       await req('libraryBatchAssign', { extensionIds: [allBtn.dataset.extAll], profileIds: ids });
-      showToast(`已批量分配并热装至 ${ids.length} 个本机 Chrome Profile`);
+      showToast(`已分配到 ${ids.length} 个本机环境`);
       return void renderExtensions();
     }
     const delBtn = e.target.closest('[data-ext-del]');
     if (delBtn) {
       await req('libraryRemoveExtension', { id: delBtn.dataset.extDel });
-      showToast('已全局卸载扩展');
+      showToast('已卸载扩展');
       return void renderExtensions();
     }
   });
 
-  // Password CSV handlers
   $('csvChooseBtn').addEventListener('click', async () => {
     const res = await req('passwordCsvChoose');
     if (!res) return;
@@ -999,7 +1214,7 @@
       profileId: $('csvTargetProfile').value,
       domains: [...state.csvSelectedDomains],
     });
-    showToast(`已生成 ${r.exportedCount} 条精简 CSV 并打开 Chrome 密码导入页，导入后请点「立即擦除」`);
+    showToast(`已导出 ${r.exportedCount} 条并打开 Chrome 导入页，完成后请点「立即擦除」`);
   });
   $('csvWipeBtn').addEventListener('click', async () => {
     if (!state.csvSession) return;
@@ -1007,82 +1222,71 @@
     state.csvSession = null;
     state.csvSelectedDomains.clear();
     renderCsvSites();
-    showToast(`已零字节覆写擦除 ${r.wiped} 个临时 CSV 文件`);
+    showToast(`已零字节擦除 ${r.wiped} 个临时文件`);
   });
 
-  // Jobs & Macros handlers
   $('cleanupJobsBtn').addEventListener('click', async () => {
     const r = await req('cleanup', { includeResults: false });
     showToast(`已清理 ${r.temporary} 个临时文件`);
   });
   $('jobsList').addEventListener('click', async e => {
     const stopBtn = e.target.closest('[data-job-stop]');
-    if (stopBtn) {
-      await req('stopJob', { jobId: stopBtn.dataset.jobStop });
-      showToast('已请求停止任务');
-    }
-  });
-  $('macroStartBtn').addEventListener('click', async () => {
-    const winId = $('macroWindowSelect').value;
-    if (!winId) return showToast('请先选择一个运行中的窗口', true);
-    await req('macroStart', { windowId: winId });
-    showToast('已开始录制该窗口操作（自动跳过密码框）');
-    void renderMacros();
-  });
-  $('macroStopBtn').addEventListener('click', async () => {
-    const name = window.prompt('为录制的宏起个名字：', `运营宏 ${new Date().toLocaleTimeString()}`);
-    await req('macroStop', { name: name || undefined });
-    showToast('宏已保存并卸载全部录制钩子');
-    void renderMacros();
+    if (stopBtn) { await req('stopJob', { jobId: stopBtn.dataset.jobStop }); showToast('已请求停止任务'); }
   });
   $('macrosList').addEventListener('click', async e => {
-    const playBtn = e.target.closest('[data-macro-play]');
-    if (playBtn) {
-      const winId = $('macroWindowSelect').value;
-      if (!winId) return showToast('请先选择一个运行中的目标窗口', true);
-      const r = await req('macroReplay', { id: playBtn.dataset.macroPlay, windowId: winId });
-      showToast(r.ok ? `宏回放成功（完成 ${r.completed}/${r.total} 步）` : `宏在第 ${r.completed + 1} 步中止：${r.error}`, !r.ok);
-    }
     const delBtn = e.target.closest('[data-macro-del]');
-    if (delBtn) {
-      await req('macroDelete', { id: delBtn.dataset.macroDel });
-      showToast('已删除宏');
-      void renderMacros();
-    }
+    if (delBtn) { await req('macroDelete', { id: delBtn.dataset.macroDel }); showToast('已删除宏'); void renderMacros(); }
   });
 
-  // Settings & Logs handlers
+  // Settings & Backup Handlers
   $('chooseChromeBtn').addEventListener('click', async () => {
     const r = await req('chooseChromeExecutable');
-    if (r) showToast('已更新自定义 Chrome 路径');
+    if (r) showToast('已更新 Chrome 路径');
   });
-  $('saveSettingsBtn').addEventListener('click', async () => {
-    await req('settingsSave', {
-      customChromePath: $('chromePathInput').value.trim(),
-      defaultLaunchMode: $('defaultLaunchModeSelect').value,
-      copilotOverlay: $('copilotOverlayCheck').checked,
-    });
-    showToast('设置已保存');
+  $('saveChromePathBtn').addEventListener('click', async () => {
+    await req('settingsSave', { customChromePath: $('chromePathInput').value.trim() });
+    showToast('已更新 Chrome 路径');
   });
   $('exportConfigBtn').addEventListener('click', async () => {
     const r = await req('exportConfig');
-    if (r?.saved) showToast(`已导出 ${r.profileCount} 个 Profile 非敏感配置`);
+    if (r?.saved) showToast(`已导出 ${r.profileCount} 个环境配置`);
   });
   $('importConfigBtn').addEventListener('click', async () => {
     const r = await req('importConfig');
-    if (r) showToast(`已导入 ${r.importedProfiles} 个 Profile 配置`);
+    if (r) showToast(`已导入 ${r.importedProfiles} 个环境配置`);
   });
-  $('copyMcpPromptBtn').addEventListener('click', async () => {
-    await req('copyAgentConnection', { format: 'setup' });
-    showToast('已复制一键接入提示词');
-  });
-  $('copyMcpJsonBtn').addEventListener('click', async () => {
-    await req('copyAgentConnection', { format: 'json' });
-    showToast('已复制 MCP JSON 配置');
-  });
-  $('openGuideBtn').addEventListener('click', () => void req('openAgentGuide'));
   $('refreshLogsBtn').addEventListener('click', () => void loadLogs());
   $('openLogsFolderBtn').addEventListener('click', () => void req('activityLogFolder'));
+
+  // Bottom Live Action Stream Drawer Handlers
+  function toggleLiveDrawer() {
+    state.liveExpanded = !state.liveExpanded;
+    renderLiveDrawer();
+  }
+  $('liveDrawerBar').addEventListener('click', e => {
+    if (e.target.closest('#liveToggleBtn')) return;
+    toggleLiveDrawer();
+  });
+  $('liveToggleBtn').addEventListener('click', toggleLiveDrawer);
+  $('liveFilterGroup').addEventListener('click', e => {
+    const btn = e.target.closest('[data-lfilter]');
+    if (!btn) return;
+    state.liveFilter = btn.dataset.lfilter;
+    $('liveFilterGroup').querySelectorAll('.seg-btn').forEach(b => b.classList.toggle('active', b === btn));
+    renderLiveDrawer();
+  });
+  $('liveAutoExpandCheck').addEventListener('change', e => { state.liveAutoExpand = e.target.checked; });
+  $('liveClearBtn').addEventListener('click', async () => {
+    state.liveEvents = [];
+    renderLiveDrawer();
+    await api.request('liveFeedClear').catch(() => {});
+  });
+  $('liveStreamList').addEventListener('click', e => {
+    const btn = e.target.closest('[data-live-focus]');
+    if (btn && btn.dataset.liveFocus) {
+      void req('focusRunningWindow', { profileId: btn.dataset.liveFocus });
+    }
+  });
 
   // Live IPC subscription
   api.subscribe(({ topic, data }) => {
@@ -1105,6 +1309,8 @@
     } else if (topic === 'agents') {
       state.agents = Array.isArray(data) ? data : [];
       renderAgents();
+    } else if (topic === 'liveEvent') {
+      upsertLiveEvent(data);
     } else if (topic === 'error') {
       showToast(data, true);
     }
@@ -1113,11 +1319,21 @@
   // Bootstrap
   (async () => {
     try {
-      const [initState, agents] = await Promise.all([api.request('init'), api.request('agentConnections')]);
+      let savedTheme = 'light';
+      try { savedTheme = localStorage.getItem('tm_theme') || 'light'; } catch {}
+      applyTheme(savedTheme, false);
+
+      const [initState, agents, feedRes] = await Promise.all([
+        api.request('init'),
+        api.request('agentConnections'),
+        api.request('liveFeedRecent', { limit: 120 }).catch(() => ({ entries: [] })),
+      ]);
       state.data = initState;
       state.agents = Array.isArray(agents) ? agents : [];
+      state.liveEvents = Array.isArray(feedRes?.entries) ? feedRes.entries : [];
       renderAll();
       renderAgents();
+      renderLiveDrawer();
     } catch (error) {
       showToast(error?.message || '初始化失败', true);
     }
