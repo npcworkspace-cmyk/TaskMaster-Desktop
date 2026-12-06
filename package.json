@@ -1,6 +1,6 @@
 {
   "name": "taskmaster-desktop",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "private": true,
   "description": "Dual-engine real Chrome & BitBrowser profile manager and precision MCP/CLI automation workspace for AI agents. Built by NPC.",
   "license": "MIT",
@@ -67,7 +67,8 @@
     },
     "nsis": {
       "oneClick": true,
-      "perMachine": false
+      "perMachine": false,
+      "include": "build/installer.nsh"
     }
   },
   "dependencies": {

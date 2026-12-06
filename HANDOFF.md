@@ -1,10 +1,10 @@
-# TaskMaster Desktop v1.0.0 架构与开发移交
+# TaskMaster Desktop 架构与开发移交
 
 ## 基本信息
 
 | 项目 | 当前状态 |
 |---|---|
-| 正式版本 | `v1.0.0`（`main` 分支） |
+| 正式版本 | `v1.0.1`（`main` 分支） |
 | 远端仓库 | `https://github.com/npcworkspace-cmyk/TaskMaster-Desktop.git` |
 | 架构模式 | 纯 Profile 管理器（Electron 轻量壳）+ **双引擎真实 Chrome CDP**（`NativeChromeProvider` + `BitBrowserProvider`） |
 

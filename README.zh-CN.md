@@ -7,7 +7,7 @@
 
 **让 AI Agent 直接驾驭你电脑上的真实 Chrome、Edge 与比特浏览器——认准目标、一次做对、回传真凭实据。**
 
-简体中文 · [English](README.md) · [下载 v1.0.0 正式版安装包](https://github.com/npcworkspace-cmyk/TaskMaster-Desktop/releases/latest) · [Agent 接入完整教程](docs/connect-agent.md)
+简体中文 · [English](README.md) · [下载最新正式版安装包](https://github.com/npcworkspace-cmyk/TaskMaster-Desktop/releases/latest) · [Agent 接入完整教程](docs/connect-agent.md)
 
 ---
 
@@ -15,7 +15,7 @@
 
 绝大多数 AI 浏览器自动化工具都在跑一个脆弱的无头沙箱：一进广告后台或社交平台就被风控拦截、登录态留不住、遇到 Shadow DOM / 跨域 iframe / 弹出层就卡死，面对表格里十几个一模一样的「暂停 / 导出」按钮更是经常点错行。
 
-**TaskMaster Desktop v1.0.0** 彻底重构为 **轻量桌面 Profile 管理器 + AI Agent 指挥台**，采用 **双引擎真实 Chrome CDP 架构**：
+**TaskMaster Desktop v1.0** 彻底重构为 **轻量桌面 Profile 管理器 + AI Agent 指挥台**，采用 **双引擎真实 Chrome CDP 架构**：
 
 1. **托管本机真实 Chrome / Edge**：直接驱动你电脑里原本的 Google Chrome（兼容 Edge 与自定义 Chromium），每个 Profile 独立隔离数据目录、独立代理桥与扩展库；默认在你当前专注窗口的背面一层静默启动，**绝不抢走你的键盘和鼠标焦点**。
 2. **原生桥接比特浏览器（BitBrowser）**：通过比特官方本地 API 只读同步窗口列表、一键接管执行，跨越 **Chromium 104 / 134 / 158 多代内核** 全能力真机打通——**绝不修改你在比特里配置好的任何 IP、代理、指纹或扩展**；任务结束自动按规则干净关窗，防进程堆积卡死。
@@ -36,13 +36,13 @@
 
 ## 三步快速开始 & 怎么连接你的 AI Agent
 
-### 第 1 步：下载安装 `v1.0.0` 正式版
+### 第 1 步：下载安装正式版
 
 前往 [GitHub Releases 最新版本](https://github.com/npcworkspace-cmyk/TaskMaster-Desktop/releases/latest) 下载对应平台安装包（由云端 CI 三平台自动构建校验，附带 `SHA256SUMS`）：
 
-- **Windows (x64)**：`TaskMaster-Desktop-1.0.0-x64-Setup.exe`
-- **macOS (Apple Silicon / M 芯片)**：`TaskMaster-Desktop-1.0.0-mac-arm64.dmg`
-- **macOS (Intel 芯片)**：`TaskMaster-Desktop-1.0.0-mac-x64.dmg`
+- **Windows (x64)**：`TaskMaster-Desktop-<版本号>-x64-Setup.exe`
+- **macOS (Apple Silicon / M 芯片)**：`TaskMaster-Desktop-<版本号>-mac-arm64.dmg`
+- **macOS (Intel 芯片)**：`TaskMaster-Desktop-<版本号>-mac-x64.dmg`
 
 > 运行前提：本机已安装 Google Chrome（或 Microsoft Edge），以及可选安装比特浏览器。
 

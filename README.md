@@ -7,7 +7,7 @@
 
 **Turn your real Google Chrome, Edge, and BitBrowser profiles into a precision-controlled AI Agent browser workspace—via MCP or CLI.**
 
-English · [简体中文](README.zh-CN.md) · [Download v1.0.0 Installers](https://github.com/npcworkspace-cmyk/TaskMaster-Desktop/releases/latest) · [Agent Connection Guide](docs/connect-agent.md)
+English · [简体中文](README.zh-CN.md) · [Download Latest Installers](https://github.com/npcworkspace-cmyk/TaskMaster-Desktop/releases/latest) · [Agent Connection Guide](docs/connect-agent.md)
 
 ---
 
@@ -15,7 +15,7 @@ English · [简体中文](README.zh-CN.md) · [Download v1.0.0 Installers](https
 
 Most browser automation tools launch a fragile headless sandbox that instantly gets flagged by logins, loses your cookies, breaks on complex dashboards, or clicks the wrong row when ten buttons share the same label.
 
-**TaskMaster Desktop v1.0.0** takes a completely different approach. It is a lightweight desktop **Profile Manager + AI Agent Command Center** built on a **Dual-Engine Real Chrome CDP architecture**:
+**TaskMaster Desktop v1.0** takes a completely different approach. It is a lightweight desktop **Profile Manager + AI Agent Command Center** built on a **Dual-Engine Real Chrome CDP architecture**:
 
 1. **Native Real Chrome / Edge Engine** — Automatically discovers and manages real Chrome (or Edge / custom Chromium) on your computer with fully isolated profiles, authenticated SOCKS5h/HTTP/HTTPS proxy bridges, live IP hot-rotation, and batch Chrome extension syncing.
 2. **BitBrowser Execution Bridge** — Connects cleanly to BitBrowser's local API so AI Agents can run across your existing anti-detect profiles (verified across Chromium **104, 134, and 158** kernels) **without ever touching your BitBrowser IP, proxy, fingerprint, or extension settings**.
@@ -36,13 +36,13 @@ Your Agent gets a reliable, verifiable pair of hands inside real logged-in brows
 
 ## Quick Start
 
-### 1. Download & Install (`v1.0.0`)
+### 1. Download & Install
 
 Grab the pre-built installer for your platform from [GitHub Releases](https://github.com/npcworkspace-cmyk/TaskMaster-Desktop/releases/latest) (verified by 3-platform Cloud CI with `SHA256SUMS`):
 
-- **Windows (x64)**: `TaskMaster-Desktop-1.0.0-x64-Setup.exe`
-- **macOS (Apple Silicon / M1–M4)**: `TaskMaster-Desktop-1.0.0-mac-arm64.dmg`
-- **macOS (Intel x64)**: `TaskMaster-Desktop-1.0.0-mac-x64.dmg`
+- **Windows (x64)**: `TaskMaster-Desktop-<version>-x64-Setup.exe`
+- **macOS (Apple Silicon / M1–M4)**: `TaskMaster-Desktop-<version>-mac-arm64.dmg`
+- **macOS (Intel x64)**: `TaskMaster-Desktop-<version>-mac-x64.dmg`
 
 > Prerequisite: Local Google Chrome (or Microsoft Edge) and/or BitBrowser installed on the same machine.
 

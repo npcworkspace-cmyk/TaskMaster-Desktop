@@ -724,3 +724,14 @@ test('Multi-kernel live hardening: PageErrorTap stealth-kernel bridge dedup, leg
     await bridge.close();
   }
 });
+
+test('Windows NSIS installer.nsh overrides customCheckAppRunning safely for single headless MCP processes without killing Chrome trees', () => {
+  const repoRoot = path.resolve(__dirname, '..');
+  const pkg = JSON.parse(readFileSync(path.join(repoRoot, 'package.json'), 'utf8'));
+  assert.equal(pkg.build?.nsis?.include, 'build/installer.nsh');
+  const nsh = readFileSync(path.join(repoRoot, 'build', 'installer.nsh'), 'utf8');
+  assert.ok(nsh.includes('!macro customCheckAppRunning'), 'Must override electron-builder customCheckAppRunning');
+  assert.ok(nsh.includes('@(Get-CimInstance'), 'Must wrap Get-CimInstance in @(...) so PowerShell 5.1 single-object .Count is not $null');
+  assert.ok(nsh.includes('taskkill /F /IM "${APP_EXECUTABLE_FILENAME}"'), 'Must force-kill headless ELECTRON_RUN_AS_NODE MCP processes');
+  assert.equal(/taskkill\s+\/F\s+\/T/i.test(nsh), false, 'Must NOT pass /T to taskkill so detached user Chrome/BitBrowser windows stay untouched');
+});
