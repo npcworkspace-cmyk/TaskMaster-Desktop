@@ -809,10 +809,12 @@ class NativeChromeProvider extends EventEmitter {
     const inst = await this.ensureProfileRunning(profileId, launchOptions);
     const existingPages = [...inst.conn.pages.values()].filter(p => !p.isDestroyed());
     let page;
+    let reusedInitial = false;
     // Reuse pristine single initial about:blank tab if no real page has been loaded yet.
     if (existingPages.length === 1 && existingPages[0].getURL() === 'about:blank' && !existingPages[0]._claimed) {
       page = existingPages[0];
       page._claimed = true;
+      reusedInitial = true;
     } else {
       page = await inst.conn.createPage({ url: 'about:blank', background });
       page._claimed = true;
@@ -821,7 +823,16 @@ class NativeChromeProvider extends EventEmitter {
       await page.sendCommand('Emulation.setTimezoneOverride', { timezoneId: inst.timezone }).catch(() => {});
     }
     if (url && url !== 'about:blank') {
-      await page.loadURL(url);
+      try {
+        await page.loadURL(url);
+      } catch (error) {
+        if (reusedInitial) {
+          page._claimed = false;
+        } else {
+          await inst.conn.send('Target.closeTarget', { targetId: page.targetId }).catch(() => {});
+        }
+        throw error;
+      }
     }
     return { instance: inst, page };
   }

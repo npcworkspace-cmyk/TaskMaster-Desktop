@@ -135,6 +135,7 @@ async function runMultiProfileFanout({
   url,
   openProfileTab,
   closeProfileTab,
+  runWithProfile = (_target, fn) => fn(),
   concurrency = 2,
   mode = 'article',
   selector,
@@ -174,28 +175,36 @@ async function runMultiProfileFanout({
       let handle = null;
       const started = Date.now();
       try {
-        handle = await openProfileTab(target, cleanUrl, { timeoutMs: perProfileTimeout });
-        if (readySelector) {
-          const waited = await handle.engine.wait({
-            condition: { selector: readySelector, state: 'visible' },
-            timeoutMs: Math.min(perProfileTimeout, 10_000),
-          });
-          if (!waited?.verified) {
-            throw Object.assign(new Error(`等待就绪选择器超时：${readySelector}`), { code: 'readiness_timeout' });
+        await runWithProfile(target, async () => {
+          try {
+            handle = await openProfileTab(target, cleanUrl, { timeoutMs: perProfileTimeout });
+            if (readySelector) {
+              const waited = await handle.engine.wait({
+                condition: { selector: readySelector, state: 'visible' },
+                timeoutMs: Math.min(perProfileTimeout, 10_000),
+              });
+              if (!waited?.verified) {
+                throw Object.assign(new Error(`等待就绪选择器超时：${readySelector}`), { code: 'readiness_timeout' });
+              }
+            }
+            const extracted = mode === 'rows'
+              ? await handle.engine.extract({ selector, fields })
+              : await handle.engine.extract({ mode, ...(selector && { selector }), maxChars: boundedChars });
+            results[index] = {
+              profileId: handle.profileId || profileId,
+              profileName: handle.profileName || profileName,
+              ok: true,
+              finalUrl: handle.page.getURL(),
+              elapsedMs: Date.now() - started,
+              ...extracted,
+            };
+            succeeded++;
+          } finally {
+            if (handle) {
+              await closeProfileTab(handle).catch(() => {});
+            }
           }
-        }
-        const extracted = mode === 'rows'
-          ? await handle.engine.extract({ selector, fields })
-          : await handle.engine.extract({ mode, ...(selector && { selector }), maxChars: boundedChars });
-        results[index] = {
-          profileId: handle.profileId || profileId,
-          profileName: handle.profileName || profileName,
-          ok: true,
-          finalUrl: handle.page.getURL(),
-          elapsedMs: Date.now() - started,
-          ...extracted,
-        };
-        succeeded++;
+        });
       } catch (error) {
         results[index] = {
           profileId: handle?.profileId || profileId,
@@ -207,9 +216,6 @@ async function runMultiProfileFanout({
         };
         failed++;
       } finally {
-        if (handle) {
-          await closeProfileTab(handle).catch(() => {});
-        }
         done++;
         try {
           onProgress?.({

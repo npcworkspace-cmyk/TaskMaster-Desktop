@@ -430,12 +430,14 @@
     $('bitTokenInput').placeholder = b.hasToken ? '已安全加密保存（留空不变）' : '留空或由一键识别自动读取';
 
     const bitRunning = (state.data?.profiles || []).filter(p => p.provider === 'bitbrowser' && p.open).length;
-    const connected = Boolean(b.enabled && (b.syncedCount > 0 || b.hasToken));
+    const connected = Boolean(b.enabled && (b.reachable || b.syncedCount > 0 || b.connectedCount > 0));
     $('bitStatusDot').className = 'hero-dot' + (connected ? ' is-connected' : '');
-    $('bitStatusHeading').textContent = connected ? '比特浏览器已连接' : '比特浏览器未连接';
+    $('bitStatusHeading').textContent = connected ? '比特浏览器已连接' : b.enabled ? '比特浏览器离线' : '比特浏览器未连接';
     $('bitStatusSub').textContent = connected
       ? `已同步 ${b.syncedCount || 0} 个环境 · 运行中 ${bitRunning} 个（只读托管，不改代理与指纹）`
-      : '点击下方按钮自动读取本机比特端口与 Token，一键接入';
+      : b.enabled
+        ? '暂未连通本机比特 Local API，请确认比特客户端已启动后点击下方一键重连'
+        : '点击下方按钮自动读取本机比特端口与 Token，一键接入';
 
     $('bitAutoDetectBtn').hidden = connected;
     $('bitSyncBtn').hidden = !connected;
@@ -810,12 +812,14 @@
     applyTheme(state.theme === 'dark' ? 'light' : 'dark');
   });
 
-  // Connect Agent Modal
+  // Connect Agent Modal & backdrop dismiss
   $('connectAgentBtn').addEventListener('click', () => {
     void refreshAgentClients();
     $('agentModal').showModal();
   });
   $('agentModalCloseBtn').addEventListener('click', () => $('agentModal').close());
+  $('agentModal').addEventListener('click', e => { if (e.target === $('agentModal')) $('agentModal').close(); });
+  $('profileModal').addEventListener('click', e => { if (e.target === $('profileModal')) $('profileModal').close(); });
   $('refreshClientsBtn').addEventListener('click', () => void refreshAgentClients());
 
   async function handleClientInstallClick(e) {
@@ -1281,10 +1285,11 @@
     renderLiveDrawer();
     await api.request('liveFeedClear').catch(() => {});
   });
-  $('liveStreamList').addEventListener('click', e => {
+  $('liveStreamList').addEventListener('click', async e => {
     const btn = e.target.closest('[data-live-focus]');
     if (btn && btn.dataset.liveFocus) {
-      void req('focusRunningWindow', { profileId: btn.dataset.liveFocus });
+      const r = await req('focusRunningWindow', { profileId: btn.dataset.liveFocus }).catch(() => null);
+      if (r && r.focused === false) showToast('该环境当前未运行');
     }
   });
 

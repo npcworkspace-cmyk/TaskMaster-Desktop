@@ -4,6 +4,7 @@ const fs = require('node:fs');
 const fsp = require('node:fs/promises');
 const os = require('node:os');
 const path = require('node:path');
+const { setTimeout: delay } = require('node:timers/promises');
 
 function tomlString(value) {
   const s = String(value ?? '');
@@ -56,6 +57,39 @@ function upsertCodexToml(existingText, serverName, spec) {
   return kept.join(eol);
 }
 
+function parseTomlStringToken(raw) {
+  const s = String(raw || '').trim();
+  if (s.startsWith("'") && s.endsWith("'") && s.length >= 2) {
+    return s.slice(1, -1);
+  }
+  if (s.startsWith('"') && s.endsWith('"') && s.length >= 2) {
+    try { return JSON.parse(s); } catch { return s.slice(1, -1).replace(/\\\\/g, '\\'); }
+  }
+  return s;
+}
+
+function parseTomlStringArray(raw) {
+  const inner = String(raw || '').trim();
+  if (!inner.startsWith('[') || !inner.endsWith(']')) return null;
+  const body = inner.slice(1, -1);
+  const items = [];
+  const tokenRe = /'[^']*'|"[^"\\]*(?:\\.[^"\\]*)*"/g;
+  let match;
+  while ((match = tokenRe.exec(body)) !== null) {
+    items.push(parseTomlStringToken(match[0]));
+  }
+  return items;
+}
+
+function sameArgValue(actual, expected) {
+  if (actual === expected) return true;
+  if (typeof actual !== 'string' || typeof expected !== 'string') return false;
+  if (/[\\/]/.test(actual) || /[\\/]/.test(expected)) {
+    return path.resolve(actual).toLowerCase() === path.resolve(expected).toLowerCase();
+  }
+  return false;
+}
+
 function parseCodexTomlServerStatus(text, serverName, spec) {
   const esc = serverName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   const headerRe = new RegExp(`^\\s*\\[\\s*mcp_servers\\.${esc}\\s*\\]`, 'm');
@@ -63,19 +97,30 @@ function parseCodexTomlServerStatus(text, serverName, spec) {
   const lines = (text || '').split(/\r?\n/);
   let inSection = false;
   let foundCmd = '';
+  let foundArgs = null;
   for (const line of lines) {
     if (/^\s*\[/.test(line)) {
       inSection = headerRe.test(line);
       continue;
     }
     if (!inSection) continue;
-    const m = /^\s*command\s*=\s*(.+)$/.exec(line);
-    if (m) {
-      foundCmd = m[1].trim().replace(/^['"]|['"]$/g, '').replace(/\\\\/g, '\\');
+    const cmdMatch = /^\s*command\s*=\s*(.+)$/.exec(line);
+    if (cmdMatch) {
+      foundCmd = parseTomlStringToken(cmdMatch[1].replace(/\s+#.*$/, ''));
+      continue;
+    }
+    const argsMatch = /^\s*args\s*=\s*(\[[^\]]*\])/.exec(line);
+    if (argsMatch) {
+      foundArgs = parseTomlStringArray(argsMatch[1]);
     }
   }
   if (!foundCmd) return 'outdated';
-  return path.resolve(foundCmd).toLowerCase() === path.resolve(spec.command).toLowerCase() ? 'connected' : 'outdated';
+  const sameCmd = path.resolve(foundCmd).toLowerCase() === path.resolve(spec.command).toLowerCase();
+  const expectedArgs = Array.isArray(spec.args) ? spec.args : [];
+  const sameArgs = Array.isArray(foundArgs)
+    && foundArgs.length === expectedArgs.length
+    && foundArgs.every((val, idx) => sameArgValue(val, expectedArgs[idx]));
+  return sameCmd && sameArgs ? 'connected' : 'outdated';
 }
 
 function parseJsonServerStatus(text, serverName, spec) {
@@ -180,7 +225,17 @@ async function atomicWriteWithBackup(targetPath, content) {
   const tmpPath = `${targetPath}.tmp.${process.pid}.${Date.now()}`;
   await fsp.writeFile(tmpPath, content, 'utf8');
   try {
-    await fsp.rename(tmpPath, targetPath);
+    for (let attempt = 0; ; attempt += 1) {
+      try {
+        await fsp.rename(tmpPath, targetPath);
+        break;
+      } catch (error) {
+        if (process.platform !== 'win32' || attempt >= 4 || !['EPERM', 'EACCES', 'EBUSY'].includes(error?.code)) {
+          throw error;
+        }
+        await delay(40 * (2 ** attempt));
+      }
+    }
   } catch (error) {
     await fsp.unlink(tmpPath).catch(() => {});
     throw error;

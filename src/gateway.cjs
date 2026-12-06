@@ -178,11 +178,11 @@ function validateServiceAction(action, args) {
     const hasId = nonemptyText(args.id) && args.id.length <= 128;
     const hasProfile = nonemptyText(args.profile) && args.profile.length <= PROFILE_VALUE_LIMIT;
     if (Object.keys(args).some(key => !allowed.includes(key)) ||
-        (!hasId && !hasProfile) ||
+        (hasId && hasProfile) || (!hasId && !hasProfile) ||
         (args.id !== undefined && !hasId) ||
         (args.profile !== undefined && !hasProfile) ||
         (args.keepProfileOpen !== undefined && typeof args.keepProfileOpen !== 'boolean')) {
-      return 'close expects a tab id and/or a profile name/ID to close.';
+      return 'close expects either a tab id or a profile name/ID (not both).';
     }
   }
   if (args.diagnostics !== undefined && (typeof args.diagnostics !== 'boolean' || !['act', 'submitJob'].includes(action))) {

@@ -87,6 +87,7 @@ let host, jobs, crawls, crawlBrowser, gateway, demo, demoBase, tray, floatingHud
 let profiles, profileProxies, library, extensionCatalog, chromeStore, activityLog;
 let chromeProvider, bitBrowser, macroRecorder;
 let bitProfiles = [];
+let bitReachable = false;
 let bitConfig = { enabled: false, baseUrl: 'http://127.0.0.1:54345', hasToken: false, maxConcurrentWindows: 8, keepOpenIds: [], keepOpenGroups: [] };
 let appSettings = { customChromePath: '', defaultLaunchMode: 'behind', copilotOverlay: false };
 let chromeDetection = { available: false, selected: null, candidates: [] };
@@ -107,6 +108,12 @@ const temporaryProfiles = createTemporaryProfiles(partition => ({
 function dataPath(name) { return path.join(app.getPath('userData'), name); }
 function isBitProfileId(id) { return typeof id === 'string' && id.startsWith(BIT_PREFIX); }
 function rawBitId(id) { return isBitProfileId(id) ? id.slice(BIT_PREFIX.length) : id; }
+function setBitProfileRunning(rawId, running) {
+  if (!rawId) return;
+  const clean = rawBitId(rawId);
+  const bp = bitProfiles.find(item => item.id === clean);
+  if (bp) bp.running = Boolean(running);
+}
 
 async function readJson(filename, fallback) {
   try { return JSON.parse(await readFile(filename, 'utf8')); }
@@ -394,7 +401,10 @@ function loggedOperation(source, action, args, client, run) {
   const opId = shouldBroadcast ? randomUUID() : null;
   const startedAt = Date.now();
   const winInfoBefore = shouldBroadcast ? operationWindow(args) : {};
-  const targetMeta = shouldBroadcast && !winInfoBefore.profileId && args.profile ? resolveAnyProfile(args.profile) : null;
+  let targetMeta = null;
+  if (shouldBroadcast && !winInfoBefore.profileId && args.profile) {
+    try { targetMeta = resolveAnyProfile(args.profile); } catch { targetMeta = null; }
+  }
   const baseProfileId = winInfoBefore.profileId || targetMeta?.id || '';
   const baseProfileName = winInfoBefore.profile || targetMeta?.name || '';
   const desc = shouldBroadcast ? describeLiveAction(action, args) : null;
@@ -916,6 +926,7 @@ async function createWindow({ url = 'about:blank', profileId, restore = false, w
       const rawId = rawBitId(profile.id);
       const wasConnected = Boolean(bitBrowser.getConnection(rawId));
       const opened = await bitBrowser.openTab(rawId, { url: 'about:blank', background: true });
+      setBitProfileRunning(rawId, true);
       if (!wasConnected && !opened.instance.openedByUser) launchedNewBitId = rawId;
       recordTaskBitProfile(options.taskScope, rawId);
       page = opened.page;
@@ -1171,7 +1182,7 @@ async function finishTask(sessionId, taskId, disconnect) {
     const remaining = [...windows.values()].filter(e => e.profileId === fullId);
     const hasRemainingWork = remaining.length > 0 || remaining.some(e => backgroundOwns(e.id));
     const hasPendingVerification = remaining.some(e => Boolean(e.handoff.verification));
-    const skippedBeforeUnload = result.skipped.some(s => s.code === 'beforeunload');
+    const skippedBeforeUnload = result.skipped.some(s => s.code === 'beforeunload' && entries.find(e => e.id === s.id)?.profileId === fullId);
     try {
       const outcome = await bitBrowser.handleTaskFinished(rawId, {
         hasRemainingWork, hasPendingVerification, skippedBeforeUnload,
@@ -1529,6 +1540,7 @@ function publicState() {
     },
     bitbrowser: {
       enabled: bitConfig.enabled,
+      reachable: bitReachable,
       baseUrl: bitConfig.baseUrl,
       hasToken: bitConfig.hasToken,
       maxConcurrentWindows: bitConfig.maxConcurrentWindows,
@@ -1614,7 +1626,14 @@ async function dispatchBrowser(action, args, source, client) {
   }
   if (action === 'profiles') {
     if (args.refresh === true && bitConfig.enabled) {
-      bitProfiles = await bitBrowser.listProfiles();
+      try {
+        bitProfiles = await bitBrowser.listProfiles();
+        bitReachable = true;
+      } catch (error) {
+        bitReachable = false;
+        emit('state', publicState());
+        throw error;
+      }
       emit('state', publicState());
     }
     const base = publicProfiles(sessionId);
@@ -1689,7 +1708,7 @@ async function dispatchBrowser(action, args, source, client) {
       // Sync updated remark/group into in-memory bitProfiles cache immediately.
       for (const bp of bitProfiles) {
         if (!bitRawIds.includes(bp.id)) continue;
-        if (args.notes !== undefined) bp.notes = args.notes.slice(0, 200);
+        if (args.notes !== undefined) bp.notes = args.notes.slice(0, 300);
         if (args.group !== undefined) {
           const meta = bitBrowser.profileMeta.get(bp.id);
           bp.group = meta?.group || args.group;
@@ -1749,12 +1768,13 @@ async function dispatchBrowser(action, args, source, client) {
       const tabResult = matchingTabs.length
         ? await closeSelectedTabs(matchingTabs, () => !profileChanges.has(target.id), true)
         : { closed: 0, skipped: [] };
+      const canCloseProfile = tabResult.skipped.length === 0 && !profileChanges.has(target.id);
       let bitBrowserClosed = false;
-      if (isBitProfileId(target.id)) {
+      if (canCloseProfile && isBitProfileId(target.id)) {
         const rawId = rawBitId(target.id);
         await bitBrowser.closeProfileViaApi(rawId);
         bitBrowserClosed = true;
-      } else if (!matchingTabs.length || tabResult.skipped.length === 0) {
+      } else if (canCloseProfile) {
         await chromeProvider.closeProfile(target.id).catch(() => {});
       }
       if (![...windows.values()].some(e => e.profileId === target.id)) {
@@ -1791,12 +1811,16 @@ async function dispatchBrowser(action, args, source, client) {
     return { ...closed, ...(bitBrowserClosed && { bitBrowserClosed }) };
   }
   if (action === 'fanout' && Array.isArray(args.profiles)) {
-    const resolvedTargets = args.profiles.map(ref => {
+    const seenIds = new Set();
+    const resolvedTargets = [];
+    for (const ref of args.profiles) {
       const found = resolveAnyProfile(ref);
       if (!found) throw Error(`找不到环境：${ref}`);
+      if (seenIds.has(found.id)) continue;
+      seenIds.add(found.id);
       if (external) checkAgentProfile(found.id, sessionId);
-      return found;
-    });
+      resolvedTargets.push(found);
+    }
     const fanOpId = randomUUID();
     const fanAgent = client?.name || 'Agent';
     return runMultiProfileFanout({
@@ -1809,6 +1833,23 @@ async function dispatchBrowser(action, args, source, client) {
       readySelector: args.readySelector,
       timeoutMs: args.timeoutMs,
       maxChars: args.maxChars,
+      async runWithProfile(target, fn) {
+        if (profileChanges.has(target.id)) {
+          throw Object.assign(Error('此 Profile 正在打开或关闭。'), { code: 'profile_busy' });
+        }
+        if (external && sessionId) {
+          checkAgentConnection(sessionId);
+          const fanTaskKey = `fanout:${fanOpId}:${target.id}`;
+          try {
+            return await agentProfileLeases.run(target.id, scopeFor(fanTaskKey), fn);
+          } finally {
+            for (const lease of agentProfileLeases.prepareFinish(sessionId, fanTaskKey, false)) {
+              lease.release(() => false);
+            }
+          }
+        }
+        return fn();
+      },
       onProgress(progress) {
         pushLiveEvent({
           opId: fanOpId,
@@ -1833,8 +1874,10 @@ async function dispatchBrowser(action, args, source, client) {
         if (isBitProfileId(target.id)) {
           const rawId = rawBitId(target.id);
           const connEntry = await bitBrowser.ensureProfileConnected(rawId);
-          const page = await connEntry.conn.createPage({ url: 'about:blank', background: true });
+          setBitProfileRunning(rawId, true);
+          let page = null;
           try {
+            page = await connEntry.conn.createPage({ url: 'about:blank', background: true });
             await loadWithinDeadline(page, url, timeoutMs);
             return {
               profileId: target.id,
@@ -1846,7 +1889,9 @@ async function dispatchBrowser(action, args, source, client) {
               engine: new BrowserEngine({ view: { webContents: page }, id: 'mpf-' + randomUUID().slice(0, 8) }),
             };
           } catch (error) {
-            await connEntry.conn.send('Target.closeTarget', { targetId: page.targetId }).catch(() => {});
+            if (page) {
+              await connEntry.conn.send('Target.closeTarget', { targetId: page.targetId }).catch(() => {});
+            }
             const remaining = [...windows.values()].filter(e => e.profileId === target.id);
             if (!remaining.length) {
               await bitBrowser.handleTaskFinished(rawId, { hasRemainingWork: false }).catch(() => {});
@@ -1854,9 +1899,13 @@ async function dispatchBrowser(action, args, source, client) {
             throw error;
           }
         }
+        const existingInst = chromeProvider.getInstance(target.id);
+        if (existingInst?.proxyRestartRequired) {
+          throw Object.assign(Error('该 Profile 的代理模式已切换，请先重启 Profile 使新路由生效。'), { code: 'profile_proxy_restart_required' });
+        }
         const { proxyUpstream, requireProxy } = await resolveProxyOptionsForLocalProfile(target.id);
         const extensionDirs = library?.extensionDirsForProfile(target.id) || [];
-        const wasRunning = Boolean(chromeProvider.getInstance(target.id));
+        const wasRunning = Boolean(existingInst);
         const opened = await chromeProvider.openTab(target.id, {
           url: 'about:blank',
           background: true,
@@ -2307,6 +2356,18 @@ async function completeVerification(entry, details) {
     entry.privateLogin = false;
     entry.handoff.complete({ ...details, ...(resumedJobId ? { resumedJobId } : {}), ...(resumeError ? { resumeError } : {}) });
     report(entry, { status: resumeError ? 'failed' : 'ready', task: resumeError || '' });
+    pushLiveEvent({
+      source: details?.automatic ? 'system' : 'desktop',
+      agent: details?.automatic ? '自动检测' : '人工交接',
+      action: 'verificationCompleted',
+      verb: '验证完成',
+      detail: details?.automatic ? '页面自动通过验证' : '人工确认完成并交还',
+      outcome: resumeError || '已恢复 Agent 执行',
+      profileId: entry.profileId,
+      profileName: findProfileMeta(entry.profileId)?.name || '',
+      windowId: entry.id,
+      status: resumeError ? 'error' : 'ok',
+    });
     return true;
   } finally { entry.finishingVerification = false; }
 }
@@ -2331,6 +2392,7 @@ async function saveBitBrowserConfig(patch = {}) {
     keepOpenGroups: next.keepOpenGroups,
   });
   bitConfig = { ...next, hasToken: Boolean(plainToken) };
+  if (!next.enabled) bitReachable = false;
   await saveJson(dataPath('bitbrowser-config.json'), {
     ...next,
     encryptedToken: plainToken ? encryptSecret(plainToken) : '',
@@ -2379,14 +2441,29 @@ async function handleShellRequest(action, args) {
     case 'tileRunningWindows': return chromeProvider.tileRunningWindows(getWorkAreaForHost(), { bringToFront: args.bringToFront !== false });
     case 'minimizeRunningWindows': return chromeProvider.minimizeRunningWindows();
     case 'focusRunningWindow': {
+      const focusEntry = async entry => {
+        if (!entry?.page || entry.page.isDestroyed?.()) return false;
+        const conn = entry.page.conn;
+        if (conn?.setWindowBoundsForTarget && entry.page.targetId) {
+          await conn.setWindowBoundsForTarget(entry.page.targetId, { windowState: 'normal' }).catch(() => {});
+        }
+        await entry.page.bringToFront().catch(() => {});
+        return true;
+      };
       if (args.windowId && windows.has(args.windowId)) {
-        await windows.get(args.windowId).page.bringToFront().catch(() => {});
-        return { focused: true };
+        return { focused: await focusEntry(windows.get(args.windowId)) };
       }
       if (args.profileId) {
         if (isBitProfileId(args.profileId)) {
           const entry = [...windows.values()].find(e => e.profileId === args.profileId);
-          if (entry) { await entry.page.bringToFront().catch(() => {}); return { focused: true }; }
+          if (entry) return { focused: await focusEntry(entry) };
+          const bitConn = bitBrowser.getConnection(rawBitId(args.profileId))?.conn;
+          const anyPage = bitConn && [...bitConn.pages.values()].find(p => !p.isDestroyed());
+          if (anyPage) {
+            await bitConn.setWindowBoundsForTarget(anyPage.targetId, { windowState: 'normal' }).catch(() => {});
+            await anyPage.bringToFront().catch(() => {});
+            return { focused: true };
+          }
           return { focused: false };
         }
         return { focused: await chromeProvider.bringProfileToFront(args.profileId) };
@@ -2575,7 +2652,12 @@ async function handleShellRequest(action, args) {
     // --- BitBrowser Pure-Execution Bridge & Kernel Scanner/Probe ---
     case 'bitbrowserConfig': return { ...bitConfig };
     case 'bitbrowserSaveConfig': return saveBitBrowserConfig(args);
-    case 'bitbrowserHealth': return bitBrowser.healthCheck();
+    case 'bitbrowserHealth': {
+      const health = await bitBrowser.healthCheck();
+      bitReachable = Boolean(health.ok);
+      emit('state', publicState());
+      return health;
+    }
     case 'bitbrowserAutoDetect': {
       const detected = detectLocalBitBrowserConfig();
       if (!detected.found) {
@@ -2584,23 +2666,27 @@ async function handleShellRequest(action, args) {
       await saveBitBrowserConfig({
         enabled: true,
         baseUrl: detected.baseUrl,
-        ...(detected.apiToken && { apiToken: detected.apiToken }),
+        apiToken: detected.enableAuth ? detected.apiToken : '',
       });
       const health = await bitBrowser.healthCheck();
+      bitReachable = Boolean(health.ok);
       if (health.ok) {
         bitProfiles = await bitBrowser.listProfiles();
-        emit('state', publicState());
       }
-      return { ...detected, apiToken: undefined, hasToken: Boolean(detected.apiToken), health, syncedCount: bitProfiles.length };
+      emit('state', publicState());
+      return { ...detected, apiToken: undefined, hasToken: Boolean(detected.enableAuth && detected.apiToken), health, syncedCount: bitProfiles.length };
     }
     case 'bitbrowserCleanupIdle': {
       const activeBitIds = new Set(
         [...windows.values()]
-          .filter(e => isBitProfileId(e.profileId) && (backgroundOwns(e.id) || Boolean(e.handoff.verification)))
+          .filter(e => isBitProfileId(e.profileId) && (backgroundOwns(e.id) || Boolean(e.handoff.verification) || e.downloads > 0))
           .map(e => rawBitId(e.profileId)),
       );
-      // Also close any idle tracked tabs belonging to non-active BitBrowser profiles before closing windows
       const result = await bitBrowser.cleanupIdleProfiles({ activeProfileIds: activeBitIds });
+      for (const rawId of result.closedIds) {
+        setBitProfileRunning(rawId, false);
+        agentProfileLeases.forceRelease(BIT_PREFIX + rawId);
+      }
       if (result.closedIds.length) {
         pushLiveEvent({
           source: 'desktop',
@@ -2612,12 +2698,19 @@ async function handleShellRequest(action, args) {
           status: 'ok',
         });
       }
-      bitProfiles = await bitBrowser.listProfiles().catch(() => bitProfiles);
+      bitProfiles = await bitBrowser.listProfiles().then(list => { bitReachable = true; return list; }).catch(() => bitProfiles);
       emit('state', publicState());
       return result;
     }
     case 'bitbrowserSync': {
-      bitProfiles = await bitBrowser.listProfiles();
+      try {
+        bitProfiles = await bitBrowser.listProfiles();
+        bitReachable = true;
+      } catch (error) {
+        bitReachable = false;
+        emit('state', publicState());
+        throw error;
+      }
       emit('state', publicState());
       return { count: bitProfiles.length, profiles: publicProfiles().profiles.filter(p => p.provider === 'bitbrowser') };
     }
@@ -2662,13 +2755,18 @@ async function handleShellRequest(action, args) {
       for (const [coreKey, sample] of targetCores) {
         const wasConnected = Boolean(bitBrowser.getConnection(sample.id));
         const wasAlive = wasConnected || Boolean(await bitBrowser.checkAlivePid(sample.id));
+        let connectedHere = false;
         try {
           const entry = await bitBrowser.ensureProfileConnected(sample.id);
+          connectedHere = true;
           const probe = await runTenPointCdpProbe(entry.conn);
           results.push({ core: coreKey, sampleProfileId: sample.id, sampleProfileName: sample.name, ...probe });
-          if (!wasAlive) await bitBrowser.closeProfileViaApi(sample.id).catch(() => {});
         } catch (error) {
           results.push({ core: coreKey, sampleProfileId: sample.id, sampleProfileName: sample.name, ok: false, error: error.message });
+        } finally {
+          if (!wasAlive && connectedHere) {
+            await bitBrowser.closeProfileViaApi(sample.id).catch(() => {});
+          }
         }
       }
       return { probedCores: results.length, results };
@@ -3019,7 +3117,8 @@ async function start() {
     keepOpenIds: bitConfig.keepOpenIds,
     keepOpenGroups: bitConfig.keepOpenGroups,
   });
-  bitBrowser.on('profile-closed', () => {
+  bitBrowser.on('profile-closed', ({ profileId } = {}) => {
+    setBitProfileRunning(profileId, false);
     if (!quitting) emit('state', publicState());
   });
   bitBrowser.on('lifecycle', info => {
@@ -3141,8 +3240,12 @@ async function start() {
   if (bitConfig.enabled && !isSmoke) {
     void bitBrowser.listProfiles().then(list => {
       bitProfiles = list;
+      bitReachable = true;
       if (!quitting) emit('state', publicState());
-    }).catch(() => {});
+    }).catch(() => {
+      bitReachable = false;
+      if (!quitting) emit('state', publicState());
+    });
   }
 
   gateway = await startGateway({

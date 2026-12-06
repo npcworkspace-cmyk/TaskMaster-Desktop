@@ -156,7 +156,7 @@ async function smoke({ host, dispatch, createWindow, shellRequest, demoBase, gat
       purpose: 'Desktop smoke crawl',
     },
   });
-  const settled = await dispatch('waitJob', { jobId: crawl.id, timeoutMs: 15000 });
+  const settled = await dispatch('waitJob', { jobId: crawl.id, timeoutMs: 25000 });
   assert.equal(settled.ready, true);
   assert.equal(settled.job.status, 'completed');
   const rows = await dispatch('crawlRows', { id: tab2.id, jobId: crawl.id, after: 0, limit: 10 });

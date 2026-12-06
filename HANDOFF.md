@@ -4,7 +4,7 @@
 
 | 项目 | 当前状态 |
 |---|---|
-| 正式版本 | `v1.1.0`（`main` 分支） |
+| 正式版本 | `v1.1.1`（`main` 分支） |
 | 远端仓库 | `https://github.com/npcworkspace-cmyk/TaskMaster-Desktop.git` |
 | 架构模式 | 纯 Profile 管理器（Electron 轻量壳）+ **双引擎真实 Chrome CDP**（`NativeChromeProvider` + `BitBrowserProvider`） |
 
@@ -17,7 +17,7 @@
 | 比特浏览器纯执行桥接 | [bitbrowser-provider.cjs](src/bitbrowser-provider.cjs)（仅回环官方 Local API、`x-api-key` 加密存储、QPS 节流 + 429 退避、只读同步、热挂载手开窗、默认 `/browser/close` 防堆积 + 常驻白名单 + 云同步关窗冷却、退出仅 detach 绝不杀进程）与 [cdp-compat-probe.cjs](src/cdp-compat-probe.cjs)（全内核静态扫描诊断 + 按唯一内核去重 10 项真机探针）。 |
 | 管理器主进程与界面 | [main.cjs](src/main.cjs)、[preload.cjs](src/preload.cjs)、[index.html](src/index.html)、[desktop.css](src/desktop.css)、[desktop.js](src/desktop.js)、[profiles.cjs](src/profiles.cjs)、[profile-data.cjs](src/profile-data.cjs)（原子写 + `.bak` 断电自动恢复）、[password-csv-import.cjs](src/password-csv-import.cjs)（RFC 4180 逐站勾选 + `0o600` 精简导出 + 零字节覆写擦除）、[session-watchdog.cjs](src/session-watchdog.cjs)、[macro-recorder.cjs](src/macro-recorder.cjs)（桌面级手动宏录制，零 MCP 暴露）。 |
 | 实时自动化与数据读取 | [browser.cjs](src/browser.cjs)、[action-evidence.cjs](src/action-evidence.cjs)（紧凑语义 Diff + 写接口回执）、[frame-sessions.cjs](src/frame-sessions.cjs)（`chrome-extension://` 默认隔离）、[realtime-input.cjs](src/realtime-input.cjs)（10 步缓动平滑拖拽 + 修饰键点击 + 全快捷键）、[visual.cjs](src/visual.cjs)（`annotate: true` SoM 叠层截图）、[form-batch.cjs](src/form-batch.cjs)（8 步可熔断微流水线）、[dom-read.cjs](src/dom-read.cjs)（`article`/`table` + `mailto:`/`tel:`）、[network-json.cjs](src/network-json.cjs)（512KB + 同根域子域 + `pick` 投影 + GraphQL + WS/SSE）、[crawl-chrome.cjs](src/crawl-chrome.cjs)（真 Chrome 无痕隔离采集池）、[fanout.cjs](src/fanout.cjs)（登录态受控并发多标签提取，仅限 `crawl`/`full`）。 |
-| MCP 与网关 | [tools/taskmaster.cjs](tools/taskmaster.cjs)（`interactive` 严格保持 24 个工具 ≤ 25；`crawl` 含 `browser_fanout`；`full` 35 个工具）、[gateway.cjs](src/gateway.cjs)（回环 Bearer 鉴权与严格参数校验）。 |
+| MCP 与网关 | [tools/taskmaster.cjs](tools/taskmaster.cjs)（`interactive` 严格保持 25 个工具 ≤ 25；`crawl` 含 `browser_fanout`；`full` 36 个工具）、[gateway.cjs](src/gateway.cjs)（回环 Bearer 鉴权与严格参数校验）。 |
 
 ## 已清理的废弃模块
 

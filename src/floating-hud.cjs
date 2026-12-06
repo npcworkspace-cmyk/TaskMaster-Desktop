@@ -1,7 +1,30 @@
 'use strict';
 
-const { BrowserWindow, ipcMain } = require('electron');
+let electronMod = null;
+try { electronMod = require('electron'); } catch {}
 const path = require('node:path');
+
+function clampToWorkArea(x, y, width, height, workArea) {
+  if (!workArea || typeof workArea.x !== 'number' || typeof workArea.y !== 'number') {
+    return { x: Math.round(x), y: Math.round(y), width, height };
+  }
+  const minX = workArea.x;
+  const minY = workArea.y;
+  const maxX = workArea.x + Math.max(0, (workArea.width || width) - width);
+  const maxY = workArea.y + Math.max(0, (workArea.height || height) - height);
+  return {
+    x: Math.round(Math.min(maxX, Math.max(minX, x))),
+    y: Math.round(Math.min(maxY, Math.max(minY, y))),
+    width,
+    height,
+  };
+}
+
+function computeHudBounds(targetBounds, workArea, { width, height }) {
+  const rawX = (targetBounds.left || 0) + (targetBounds.width || 800) - width - 18;
+  const rawY = (targetBounds.top || 0) + (targetBounds.height || 600) - height - 22;
+  return clampToWorkArea(rawX, rawY, width, height, workArea);
+}
 
 // Zero-DOM OS-level Floating Macro & Human-Lock HUD (#v1.1).
 // Never injects any element into Chrome/BitBrowser page DOM (100% clean for anti-bot/Cloudflare/Ads).
@@ -20,14 +43,44 @@ class FloatingMacroHud {
     this.expanded = false;
     this.pollTimer = null;
     this.manualPosition = false;
+    this.programmaticMoveUntil = 0;
     this.wired = false;
+  }
+
+  workAreaForRect(rect) {
+    try {
+      const screen = electronMod?.screen;
+      if (!screen) return null;
+      const display = rect
+        ? screen.getDisplayMatching({
+            x: Math.round(rect.x ?? rect.left ?? 0),
+            y: Math.round(rect.y ?? rect.top ?? 0),
+            width: Math.max(1, Math.round(rect.width || 100)),
+            height: Math.max(1, Math.round(rect.height || 100)),
+          })
+        : screen.getPrimaryDisplay();
+      return display?.workArea || null;
+    } catch {
+      return null;
+    }
+  }
+
+  applyBoundsProgrammatically(bounds) {
+    if (!this.win || this.win.isDestroyed()) return;
+    this.programmaticMoveUntil = Date.now() + 250;
+    this.win.setBounds(bounds, false);
   }
 
   wireIpc() {
     if (this.wired) return;
+    const ipcMain = electronMod?.ipcMain;
+    if (!ipcMain) return;
     this.wired = true;
     ipcMain.handle('taskmaster:hud-action', async (event, action, payload = {}) => {
-      if (!this.win || this.win.isDestroyed() || event.sender !== this.win.webContents) return { error: 'unauthorized' };
+      if (!this.win || this.win.isDestroyed() || event.sender !== this.win.webContents ||
+          event.senderFrame !== this.win.webContents.mainFrame) {
+        return { error: 'unauthorized' };
+      }
       try {
         if (action === 'getState') return this.buildState();
         if (action === 'closeHud') { this.close(); return { closed: true }; }
@@ -57,7 +110,8 @@ class FloatingMacroHud {
       }
     });
     ipcMain.on('taskmaster:hud-expand', (event, expanded) => {
-      if (!this.win || this.win.isDestroyed() || event.sender !== this.win.webContents) return;
+      if (!this.win || this.win.isDestroyed() || event.sender !== this.win.webContents ||
+          event.senderFrame !== this.win.webContents.mainFrame) return;
       this.setExpanded(Boolean(expanded));
     });
   }
@@ -100,16 +154,19 @@ class FloatingMacroHud {
     const h = expanded ? 268 : 44;
     const nextX = b.x + b.width - w;
     const nextY = b.y + b.height - h;
-    this.win.setBounds({ x: Math.max(0, nextX), y: Math.max(0, nextY), width: w, height: h }, false);
+    const workArea = this.workAreaForRect(b);
+    this.applyBoundsProgrammatically(clampToWorkArea(nextX, nextY, w, h, workArea));
   }
 
   async syncPosition() {
-    if (!this.win || this.win.isDestroyed() || this.manualPosition) return;
+    if (!this.win || this.win.isDestroyed()) return;
+    // Always verify target browser window is still alive BEFORE manualPosition early return (prevents zombie HUD).
     const entry = this.targetWindowId ? this.getWindowEntry(this.targetWindowId) : null;
     if (!entry || entry.page?.isDestroyed?.()) {
       this.close();
       return;
     }
+    if (this.manualPosition) return;
     try {
       const conn = entry.page?.conn;
       if (!conn || !conn.isOpen()) return;
@@ -123,11 +180,11 @@ class FloatingMacroHud {
       if (!this.win.isVisible()) this.win.showInactive();
       const w = this.expanded ? 276 : 168;
       const h = this.expanded ? 268 : 44;
-      const x = Math.max(0, Math.round((bounds.left || 0) + (bounds.width || 800) - w - 18));
-      const y = Math.max(0, Math.round((bounds.top || 0) + (bounds.height || 600) - h - 22));
+      const workArea = this.workAreaForRect(bounds);
+      const next = computeHudBounds(bounds, workArea, { width: w, height: h });
       const cur = this.win.getBounds();
-      if (Math.abs(cur.x - x) > 4 || Math.abs(cur.y - y) > 4) {
-        this.win.setBounds({ x, y, width: w, height: h }, false);
+      if (Math.abs(cur.x - next.x) > 4 || Math.abs(cur.y - next.y) > 4) {
+        this.applyBoundsProgrammatically(next);
       }
     } catch {}
   }
@@ -139,6 +196,7 @@ class FloatingMacroHud {
     this.expanded = false;
 
     if (!this.win || this.win.isDestroyed()) {
+      const BrowserWindow = electronMod?.BrowserWindow;
       this.win = new BrowserWindow({
         width: 168,
         height: 44,
@@ -156,7 +214,10 @@ class FloatingMacroHud {
           nodeIntegration: false,
         },
       });
+      this.win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+      this.win.webContents.on('will-navigate', event => event.preventDefault());
       this.win.on('moved', () => {
+        if (Date.now() < this.programmaticMoveUntil) return;
         if (this.win?.isFocused()) this.manualPosition = true;
       });
       this.win.on('closed', () => {
@@ -196,4 +257,4 @@ class FloatingMacroHud {
   }
 }
 
-module.exports = { FloatingMacroHud };
+module.exports = { FloatingMacroHud, clampToWorkArea, computeHudBounds };
