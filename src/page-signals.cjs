@@ -21,7 +21,14 @@ function installSignals() {
       affectsImage = false;
     });
   };
-  const observer = new MutationObserver(() => notify());
+  const isTransientSomMutation = records => records.length > 0 && records.every(record => {
+    if (record.type !== 'childList') return false;
+    const touched = [...record.addedNodes, ...record.removedNodes];
+    return touched.length > 0 && touched.every(node => node?.id === '__tm_som_overlay__');
+  });
+  const observer = new MutationObserver(records => {
+    if (!isTransientSomMutation(records)) notify();
+  });
   observer.observe(document, {
     subtree: true, childList: true, characterData: true, attributes: true,
     attributeFilter: ['class', 'style', 'hidden', 'inert', 'disabled', 'open', 'role',

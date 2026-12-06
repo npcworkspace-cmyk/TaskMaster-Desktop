@@ -56,6 +56,9 @@ function connectSocket(host, port, useTls, timeoutMs = UPSTREAM_TIMEOUT_MS) {
     const socket = useTls
       ? tls.connect({ host, port, servername: net.isIP(host) ? undefined : host })
       : net.connect({ host, port });
+    // Keep a permanent fallback error handler so peer RST/ECONNRESET during handoff
+    // or tunnel teardown can never crash the main Electron/Node process.
+    socket.on('error', () => {});
     const timer = setTimeout(() => {
       socket.destroy();
       finish(new Error('Upstream proxy connection timed out.'));
@@ -275,7 +278,7 @@ async function createProxyBridge({ upstream = null, allowLoopback = false, onErr
     activeSockets.add(socket);
     const untrack = () => activeSockets.delete(socket);
     socket.once('close', untrack);
-    socket.once('error', untrack);
+    socket.on('error', untrack);
     return socket;
   }
 
@@ -389,6 +392,9 @@ async function createProxyBridge({ upstream = null, allowLoopback = false, onErr
     req.pipe(outReq);
   });
 
+  server.on('clientError', (_err, socket) => {
+    try { socket.destroy(); } catch {}
+  });
   server.on('connection', socket => track(socket));
 
   server.on('connect', (req, clientSocket, head) => {

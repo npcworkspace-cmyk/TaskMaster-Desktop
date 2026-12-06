@@ -92,6 +92,8 @@ class CdpPageAdapter extends EventEmitter {
       this.sendCommand('Page.setLifecycleEventsEnabled', { enabled: true }),
       // Zero-buffer Network domain so main-document HTTP status (e.g. 429/4xx/5xx) is observed without buffering bodies.
       this.sendCommand('Network.enable', { maxTotalBufferSize: 0, maxResourceBufferSize: 0 }),
+      // Ensure CDP pointer/keyboard events deliver reliably even when a tab is backgrounded (e.g. behind-mode or BitBrowser startup tab).
+      this.sendCommand('Emulation.setFocusEmulationEnabled', { enabled: true }),
     ]);
     await this.refreshFrameAndHistory();
   }

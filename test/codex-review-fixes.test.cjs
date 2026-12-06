@@ -20,6 +20,8 @@ const { loadProfileProxies } = require('../src/profile-proxies.cjs');
 const { PROFILE_LEASE_ACTIONS } = require('../src/agent-profile-leases.cjs');
 const { computeTileLayout } = require('../src/window-zorder.cjs');
 const { runAuthenticatedFanout } = require('../src/fanout.cjs');
+const { PageErrorTap } = require('../src/page-errors.cjs');
+const { createProxyBridge } = require('../src/proxy-bridge.cjs');
 const { toolsFor } = require('../tools/taskmaster.cjs');
 
 test('P1-1, P2-9, P2-10: CdpPageAdapter stop(), actual HTTP status on did-navigate, and beforeunload/discard close', async () => {
@@ -630,5 +632,95 @@ test('Live Chrome 158 E2E: P1-5, P1-6, P1-10, P2-2, P2-3, P2-11, P2-12, P2-13, P
     await provider.shutdownAll();
     await new Promise(resolve => server.close(resolve));
     try { rmSync(scratch, { recursive: true, force: true }); } catch {}
+  }
+});
+
+test('Multi-kernel live hardening: PageErrorTap stealth-kernel bridge dedup, legacy PDF DCTDecode fallback, BrowserEngine nativeDialogs ctor, and proxy-bridge ECONNRESET guard', async () => {
+  // 1. BrowserEngine constructor accepts nativeDialogs directly
+  const fakeDebugger = new EventEmitter();
+  fakeDebugger.isAttached = () => true;
+  fakeDebugger.sendCommand = async () => ({});
+  const fakeContents = Object.assign(new EventEmitter(), {
+    id: 99,
+    debugger: fakeDebugger,
+    getURL: () => 'https://example.com/app',
+    getTitle: () => 'App',
+    isDestroyed: () => false,
+    isLoadingMainFrame: () => false,
+  });
+  const fakeDialogs = { runAction: async (_opts, fn) => fn() };
+  const eng = new BrowserEngine({ view: { webContents: fakeContents }, id: 'w-ctor', nativeDialogs: fakeDialogs });
+  assert.equal(eng.nativeDialogs, fakeDialogs);
+
+  // 2. PageErrorTap CDP stealth-kernel Runtime.addBinding fallback + 250ms deduplication + cleanup
+  let boundName = null;
+  const evalExprs = [];
+  fakeDebugger.sendCommand = async (method, params) => {
+    if (method === 'Runtime.addBinding') boundName = params.name;
+    if (method === 'Runtime.evaluate') evalExprs.push(params.expression);
+    return {};
+  };
+  const tap = new PageErrorTap(fakeContents);
+  const st = tap.request({ mode: 'start' });
+  assert.equal(st.active, true);
+  await new Promise(r => setTimeout(r, 20));
+  assert.ok(boundName && boundName.startsWith('__tmPageErr_'), 'Must register random Runtime.addBinding on CDP page');
+
+  // Emit error ONLY via stealth-kernel bridge (simulating BitBrowser >=130 silencing Runtime.consoleAPICalled)
+  fakeDebugger.emit('message', {}, 'Runtime.bindingCalled', {
+    name: boundName,
+    payload: JSON.stringify({ message: 'TypeError: boom', sourceId: 'https://example.com/app.js', lineNumber: 12 }),
+  }, '');
+  // Immediately emit matching native CDP console-message within 250ms -> must deduplicate to 1 row!
+  fakeContents.emit('console-message', {
+    level: 'error',
+    message: 'TypeError: boom',
+    sourceId: 'https://example.com/app.js',
+    lineNumber: 12,
+    frame: { url: 'https://example.com/app' },
+  });
+  const read = tap.request({ mode: 'read', after: 0, limit: 10 });
+  assert.equal(read.rows.length, 1, 'Bridge + native CDP console events for same error must deduplicate');
+  assert.equal(read.rows[0].kind, 'console');
+  assert.equal(read.rows[0].category, 'TypeError');
+  tap.stop();
+  await new Promise(r => setTimeout(r, 10));
+  assert.ok(evalExprs.some(e => e.includes(`${boundName}_off`)), 'stop() must invoke cleanup hook on page');
+
+  // 3. extract({ mode: 'pdf' }) falls back cleanly to %PDF-1.4 when Page.printToPDF reports "Printing is not available"
+  const scratch = mkdtempSync(path.join(tmpdir(), 'tm-pdf-fallback-'));
+  try {
+    // Minimal valid SOF0 JPEG header (16x16) so jpegDimensions parses cleanly
+    const fakeJpeg = Buffer.from([
+      0xff, 0xd8, 0xff, 0xc0, 0x00, 0x11, 0x08, 0x00, 0x10, 0x00, 0x10, 0x03,
+      0x01, 0x11, 0x00, 0x02, 0x11, 0x01, 0x03, 0x11, 0x01, 0xff, 0xd9,
+      0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    ]);
+    fakeContents.downloadDir = scratch;
+    fakeContents.bringToFront = async () => {};
+    eng.command = async method => {
+      if (method === 'Page.getFrameTree') return { frameTree: { frame: { id: 'f1', url: 'https://example.com/app', loaderId: 'l1' } } };
+      if (method === 'Page.printToPDF') throw new Error('Printing is not available');
+      if (method === 'Page.captureScreenshot') return { data: fakeJpeg.toString('base64') };
+      return {};
+    };
+    const pdfRes = await eng.extract({ mode: 'pdf' });
+    assert.equal(pdfRes.mode, 'pdf');
+    assert.equal(pdfRes.fallback, 'jpeg-pdf');
+    const rawPdf = readFileSync(pdfRes.path);
+    assert.equal(rawPdf.subarray(0, 8).toString('ascii'), '%PDF-1.4');
+    assert.ok(rawPdf.includes(Buffer.from('/Filter /DCTDecode')));
+    assert.ok(rawPdf.includes(Buffer.from('%%EOF')));
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
+  }
+
+  // 4. proxy-bridge survives updateUpstream / active tunnel destroy without unhandled ECONNRESET
+  const bridge = await createProxyBridge({ upstream: null, allowLoopback: true });
+  try {
+    bridge.updateUpstream({ scheme: 'http', host: '127.0.0.1', port: 1 });
+    bridge.updateUpstream(null);
+  } finally {
+    await bridge.close();
   }
 });

@@ -349,7 +349,11 @@ class CdpBrowserConnection extends EventEmitter {
     const targetId = created.targetId;
     const targets = await this.listPageTargets().catch(() => []);
     const info = targets.find(item => item.targetId === targetId) || { targetId, url, browserContextId };
-    return this.attachTarget(info);
+    const page = await this.attachTarget(info);
+    if (!background) {
+      await page.bringToFront().catch(() => {});
+    }
+    return page;
   }
 
   async configureDownloads(downloadPath, browserContextId) {
@@ -709,6 +713,9 @@ class NativeChromeProvider extends EventEmitter {
         '--disable-quic',
         '--force-webrtc-ip-handling-policy=disable_non_proxied_udp',
       );
+      if (this.allowLoopbackProxy) {
+        args.push('--proxy-bypass-list=<-loopback>');
+      }
     }
     args.push('about:blank');
 

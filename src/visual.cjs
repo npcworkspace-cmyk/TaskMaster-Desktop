@@ -151,6 +151,7 @@ async function captureRegion({ engine, options = {} }) {
   let tryParked = !fullPage && !options.annotate && !options.preferCDP && engine.presented === false && typeof engine.contents?.capturePage === 'function';
   let image;
   let somMarks;
+  let somInjected = false;
   const annotate = options.annotate === true && !fullPage;
 
   if (annotate) {
@@ -202,6 +203,7 @@ async function captureRegion({ engine, options = {} }) {
     try {
       const res = await send('Runtime.evaluate', { expression: injectExpr, returnByValue: true });
       if (Array.isArray(res?.result?.value)) somMarks = res.result.value;
+      somInjected = true;
     } catch {}
   }
 
@@ -252,6 +254,10 @@ async function captureRegion({ engine, options = {} }) {
       const { width, height } = dimensions;
       const bytes = buffer.length;
       if (width <= maxWidth && height <= maxHeight && bytes <= maxBytes) {
+        if (somInjected) {
+          somInjected = false;
+          await send('Runtime.evaluate', { expression: "document.getElementById('__tm_som_overlay__')?.remove(); void 0;" }).catch(() => {});
+        }
         const captureId = fullPage ? undefined : engine.rememberVisualCapture?.({ revision, rect, width, height, verify });
         const sx = width / Math.max(1, rect.width);
         const sy = height / Math.max(1, rect.height);
@@ -286,7 +292,8 @@ async function captureRegion({ engine, options = {} }) {
     }
     throw captureError('capture_limit', 'The region could not fit the image limits. Use a smaller crop.');
   } finally {
-    if (annotate) {
+    if (somInjected) {
+      somInjected = false;
       await send('Runtime.evaluate', { expression: "document.getElementById('__tm_som_overlay__')?.remove(); void 0;" }).catch(() => {});
     }
   }

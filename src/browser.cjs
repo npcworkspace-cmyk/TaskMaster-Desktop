@@ -19,7 +19,46 @@ const { uploadFiles } = require('./file-upload.cjs');
 const { chooserCandidate, chooserControls, ownedUploadInput } = require('./file-chooser.cjs');
 const { alternatePointerTypes, keyInput, modifierMask, scrollChain, sendPointer, usesCoordinates, validGesture } = require('./realtime-input.cjs');
 const { activeNode, currentFocusActions, editorState, imageFile, selectedImage, validFocusInput } = require('./focus-input.cjs');
-const { validViewportOptions } = require('./visual.cjs');
+const { validViewportOptions, jpegDimensions } = require('./visual.cjs');
+
+// Wraps a captured JPEG into a spec-compliant single-page PDF 1.4 (/Filter /DCTDecode)
+// for legacy headed Chromium kernels (<109) where Page.printToPDF returns "Printing is not available" (#35).
+function jpegToPdfBuffer(jpegBuf, width, height) {
+  const w = Math.max(1, Math.round(Number(width) || 612));
+  const h = Math.max(1, Math.round(Number(height) || 792));
+  const scale = w > 612 ? 612 / w : 1;
+  const pw = Math.max(1, Math.round(w * scale));
+  const ph = Math.max(1, Math.round(h * scale));
+  const contentStream = Buffer.from(`q\n${pw} 0 0 ${ph} 0 0 cm\n/Im0 Do\nQ\n`, 'ascii');
+  const header = Buffer.from('%PDF-1.4\n%\xFF\xFF\xFF\xFF\n', 'binary');
+  const obj1 = Buffer.from('1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n', 'ascii');
+  const obj2 = Buffer.from('2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n', 'ascii');
+  const obj3 = Buffer.from(`3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${pw} ${ph}] /Resources << /XObject << /Im0 4 0 R >> >> /Contents 5 0 R >>\nendobj\n`, 'ascii');
+  const obj4 = Buffer.concat([
+    Buffer.from(`4 0 obj\n<< /Type /XObject /Subtype /Image /Width ${w} /Height ${h} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length ${jpegBuf.length} >>\nstream\n`, 'ascii'),
+    jpegBuf,
+    Buffer.from('\nendstream\nendobj\n', 'ascii'),
+  ]);
+  const obj5 = Buffer.concat([
+    Buffer.from(`5 0 obj\n<< /Length ${contentStream.length} >>\nstream\n`, 'ascii'),
+    contentStream,
+    Buffer.from('endstream\nendobj\n', 'ascii'),
+  ]);
+  const objects = [obj1, obj2, obj3, obj4, obj5];
+  const offsets = [];
+  let cursor = header.length;
+  for (const obj of objects) {
+    offsets.push(cursor);
+    cursor += obj.length;
+  }
+  const xrefStart = cursor;
+  const xref = [
+    `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n`,
+    ...offsets.map(off => `${String(off).padStart(10, '0')} 00000 n \n`),
+    `trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${xrefStart}\n%%EOF\n`,
+  ].join('');
+  return Buffer.concat([header, ...objects, Buffer.from(xref, 'ascii')]);
+}
 const { normalized, includesIdentity, recordIds, recordFields, rowId, rowIdentity, rowTextEvidence,
   stateField, exactRowState, readLiveRow, buildSemanticDiff } = require('./action-evidence.cjs');
 
@@ -800,10 +839,18 @@ function inspectClickTarget(activate = false, nativeHit) {
   };
   let point = center;
   if (!hits(center)) {
-    point = Array.from(this.getClientRects()).slice(0, 8).map(fragment => ({
-      x: Math.floor((Math.max(left, fragment.left) + Math.min(right, fragment.right)) / 2),
-      y: Math.floor((Math.max(top, fragment.top) + Math.min(bottom, fragment.bottom)) / 2),
-    })).find(candidate => candidate.x >= left && candidate.x < right && candidate.y >= top && candidate.y < bottom && hits(candidate));
+    const candidates = [
+      ...Array.from(this.getClientRects()).slice(0, 8).map(fragment => ({
+        x: Math.floor((Math.max(left, fragment.left) + Math.min(right, fragment.right)) / 2),
+        y: Math.floor((Math.max(top, fragment.top) + Math.min(bottom, fragment.bottom)) / 2),
+      })),
+      // Probe interior offsets when a floating badge/extension icon partially overlaps the center.
+      { x: Math.floor(left + (right - left) * 0.2), y: center.y },
+      { x: Math.floor(left + (right - left) * 0.8), y: center.y },
+      { x: center.x, y: Math.floor(top + (bottom - top) * 0.25) },
+      { x: center.x, y: Math.floor(top + (bottom - top) * 0.75) },
+    ];
+    point = candidates.find(candidate => candidate.x >= left && candidate.x < right && candidate.y >= top && candidate.y < bottom && hits(candidate));
   }
   if (!point) return activate ? false : { ...center, covered: true };
   if (activate) {
@@ -859,11 +906,25 @@ function prepareField() {
   const editContext = this.matches('.monaco-editor .native-edit-context') && this.editContext;
   const codeProxy = editContext || this.matches('.monaco-editor textarea.inputarea,.CodeMirror textarea');
   if (!input && !this.isContentEditable && !editContext) return false;
+  const isNodeVisible = el => {
+    if (!el || !el.getClientRects().length) return false;
+    if (typeof el.checkVisibility === 'function') {
+      try { return el.checkVisibility({ opacityProperty: true, visibilityProperty: true }); } catch {}
+    }
+    // Legacy Chromium (<105, e.g. BitBrowser Chrome 104) fallback (#35).
+    const view = el.ownerDocument?.defaultView;
+    for (let cur = el; cur && cur.nodeType === 1; cur = cur.parentElement) {
+      const style = view?.getComputedStyle?.(cur);
+      if (!style) continue;
+      if (style.display === 'none' || style.visibility === 'hidden' || style.visibility === 'collapse') return false;
+      if (Number.parseFloat(style.opacity) === 0) return false;
+    }
+    return true;
+  };
   if (codeProxy) {
     const wrapper = this.closest('.monaco-editor,.CodeMirror');
-    if (!wrapper?.getClientRects().length || !wrapper.checkVisibility({ opacityProperty: true, visibilityProperty: true }) ||
-        wrapper.CodeMirror?.getOption?.('readOnly')) return false;
-  } else if (!this.getClientRects().length || !this.checkVisibility({ opacityProperty: true, visibilityProperty: true })) return false;
+    if (!isNodeVisible(wrapper) || wrapper.CodeMirror?.getOption?.('readOnly')) return false;
+  } else if (!isNodeVisible(this)) return false;
   this.focus();
   if (this.getRootNode().activeElement !== this) return false;
   if (codeProxy) return 'code-proxy';
@@ -992,10 +1053,11 @@ function fillHiddenField(text) {
 }
 
 class BrowserEngine {
-  constructor({ view, id }) {
+  constructor({ view, id, nativeDialogs } = {}) {
     this.view = view;
     this.contents = view.webContents;
     this.id = String(id);
+    if (nativeDialogs) this.nativeDialogs = nativeDialogs;
     this.queue = Promise.resolve();
     this.refs = new Map();
     this.cache = new Map();
@@ -1476,13 +1538,35 @@ class BrowserEngine {
       if (!before) throw contextError('frame_unavailable', 'The requested frame is no longer available.');
       if (current && !options.frameId && current.key !== documentKey(before)) throw contextError('page_changed', 'The page changed while extracting.');
 
-      // Managed PDF export via CDP Page.printToPDF (#M8)
+      // Managed PDF export via CDP Page.printToPDF (#M8), with legacy headed Chromium (<109) DCTDecode PDF fallback (#35).
       if (mode === 'pdf') {
-        const printed = await this.command('Page.printToPDF', {
-          printBackground: true,
-          preferCSSPageSize: true,
-        }, before.sessionId);
-        const buf = Buffer.from(printed?.data || '', 'base64');
+        let buf;
+        let pdfFallback = null;
+        try {
+          const printed = await this.command('Page.printToPDF', {
+            printBackground: true,
+            preferCSSPageSize: true,
+          }, before.sessionId);
+          buf = Buffer.from(printed?.data || '', 'base64');
+        } catch (printErr) {
+          if (!/printing is not available|not implemented|not supported/i.test(String(printErr?.message || ''))) {
+            throw printErr;
+          }
+          if (typeof this.contents.bringToFront === 'function') {
+            await this.contents.bringToFront().catch(() => {});
+          }
+          const shot = await this.command('Page.captureScreenshot', {
+            format: 'jpeg',
+            quality: 85,
+            fromSurface: true,
+            captureBeyondViewport: true,
+          }, before.sessionId);
+          const jpegBuf = Buffer.from(shot?.data || '', 'base64');
+          const dims = jpegDimensions(jpegBuf);
+          if (!dims || jpegBuf.length < 32) throw printErr;
+          buf = jpegToPdfBuffer(jpegBuf, dims.width, dims.height);
+          pdfFallback = 'jpeg-pdf';
+        }
         const outDir = this.contents.downloadDir || path.join(tmpdir(), 'taskmaster-pdf');
         mkdirSync(outDir, { recursive: true });
         const rawTitle = sanitizeDownloadName((this.contents.getTitle() || 'page').slice(0, 80));
@@ -1496,6 +1580,7 @@ class BrowserEngine {
           path: targetPath,
           filename: path.basename(targetPath),
           bytes: buf.length,
+          ...(pdfFallback ? { fallback: pdfFallback } : {}),
           elapsedMs: Math.round(performance.now() - started),
         };
       }
@@ -1895,30 +1980,44 @@ class BrowserEngine {
       if (!route?.rootFrameId || visited.has(sessionId)) throw contextError('stale_ref', 'The frame route changed. Read the page again.');
       visited.add(sessionId);
       const parent = route.parentSessionId;
-      const [child, owner, parentDimensions] = await Promise.all([
+      const [child, owner] = await Promise.all([
         this.pageEval(route.rootFrameId, frameWindowSize, [], sessionId),
         this.command('DOM.getFrameOwner', { frameId: route.rootFrameId }, parent),
-        this.command('Page.getLayoutMetrics', {}, parent),
       ]);
-      const parentViewport = viewportFor(parentDimensions, parent);
-      const { model } = await this.command('DOM.getBoxModel', { backendNodeId: owner.backendNodeId }, parent);
-      const [x0, y0, x1, y1, x2, y2, x3, y3] = model.content;
-      if (![x0, y0, x1, y1, x2, y2, x3, y3].every(Number.isFinite) || !child?.width || !child?.height ||
-          !parentViewport?.clientWidth || !parentViewport?.clientHeight || x1 <= x0 || y3 <= y0 ||
-          Math.abs(y1 - y0) > 1 || Math.abs(x3 - x0) > 1 || Math.abs(x2 - x1) > 1 || Math.abs(y2 - y3) > 1) {
-        throw contextError('frame_geometry_unavailable', 'Could not verify the frame embedding geometry.');
-      }
+      const readParentBox = async () => {
+        const [parentDimensions, { model }] = await Promise.all([
+          this.command('Page.getLayoutMetrics', {}, parent),
+          this.command('DOM.getBoxModel', { backendNodeId: owner.backendNodeId }, parent),
+        ]);
+        const parentViewport = viewportFor(parentDimensions, parent);
+        const [x0, y0, x1, y1, x2, y2, x3, y3] = model.content;
+        if (![x0, y0, x1, y1, x2, y2, x3, y3].every(Number.isFinite) || !child?.width || !child?.height ||
+            !parentViewport?.clientWidth || !parentViewport?.clientHeight || x1 <= x0 || y3 <= y0 ||
+            Math.abs(y1 - y0) > 1 || Math.abs(x3 - x0) > 1 || Math.abs(x2 - x1) > 1 || Math.abs(y2 - y3) > 1) {
+          throw contextError('frame_geometry_unavailable', 'Could not verify the frame embedding geometry.');
+        }
+        return { parentViewport, x0, y0, x1, y3 };
+      };
       if (point.x < 0 || point.y < 0 || point.x >= child.width || point.y >= child.height) {
         throw contextError('not_actionable', 'The control lies outside the frame viewport.');
       }
-      point = { x: Math.floor(x0 + point.x * (x1 - x0) / child.width),
-        y: Math.floor(y0 + point.y * (y3 - y0) / child.height) };
-      if (point.x < 0 || point.y < 0 || point.x >= parentViewport.clientWidth || point.y >= parentViewport.clientHeight) {
+      const childPoint = point;
+      let box = await readParentBox();
+      point = { x: Math.floor(box.x0 + childPoint.x * (box.x1 - box.x0) / child.width),
+        y: Math.floor(box.y0 + childPoint.y * (box.y3 - box.y0) / child.height) };
+      if (point.x < 0 || point.y < 0 || point.x >= box.parentViewport.clientWidth || point.y >= box.parentViewport.clientHeight) {
+        // Legacy Chromium (<109) and scrolled embeds do not always scroll ancestor documents when scrolling inside an OOPIF.
+        await this.command('DOM.scrollIntoViewIfNeeded', { backendNodeId: owner.backendNodeId }, parent).catch(() => {});
+        box = await readParentBox();
+        point = { x: Math.floor(box.x0 + childPoint.x * (box.x1 - box.x0) / child.width),
+          y: Math.floor(box.y0 + childPoint.y * (box.y3 - box.y0) / child.height) };
+      }
+      if (point.x < 0 || point.y < 0 || point.x >= box.parentViewport.clientWidth || point.y >= box.parentViewport.clientHeight) {
         throw contextError('not_actionable', 'The frame is clipped by its parent viewport.');
       }
       const hit = await this.command('DOM.getNodeForLocation', {
-        x: Math.floor(point.x + (parentViewport.pageX || 0)),
-        y: Math.floor(point.y + (parentViewport.pageY || 0)),
+        x: Math.floor(point.x + (box.parentViewport.pageX || 0)),
+        y: Math.floor(point.y + (box.parentViewport.pageY || 0)),
       }, parent);
       if (hit.backendNodeId !== owner.backendNodeId) throw coveringElement(hit, parent, 'Another element covers the frame.');
       sessionId = parent;
@@ -1987,7 +2086,21 @@ class BrowserEngine {
       const metrics = await this.command('Page.getLayoutMetrics', {}, sessionId);
       const viewport = viewportFor(metrics, sessionId);
       const hitPoint = { x: Math.floor(x + (viewport?.pageX || 0)), y: Math.floor(y + (viewport?.pageY || 0)) };
-      const hit = await this.command('DOM.getNodeForLocation', hitPoint, sessionId);
+      let hit;
+      try {
+        hit = await this.command('DOM.getNodeForLocation', hitPoint, sessionId);
+      } catch (hitErr) {
+        if (!sessionId || !/no node found/i.test(String(hitErr?.message || ''))) throw hitErr;
+        // Legacy Chromium (<109) returns parent document scrollY in OOPIF Page.getLayoutMetrics;
+        // fall back to the child frame's own scroll offset (#35).
+        const childScroll = await this.pageEval(target.rootFrameId, () => ({
+          x: window.scrollX || 0, y: window.scrollY || 0,
+        }), [], sessionId).catch(() => ({ x: 0, y: 0 }));
+        hit = await this.command('DOM.getNodeForLocation', {
+          x: Math.floor(x + (childScroll?.x || 0)),
+          y: Math.floor(y + (childScroll?.y || 0)),
+        }, sessionId);
+      }
       if (!hit.backendNodeId) throw contextError('not_actionable', 'The click target could not be confirmed.');
       if (hit.frameId !== target.frameId) throw coveringElement(hit, sessionId, 'A different frame covers the control.');
       if (hit.backendNodeId !== target.backendId) {

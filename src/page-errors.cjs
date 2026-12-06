@@ -33,11 +33,60 @@ const cdpResourceMap = {
 };
 
 // Supports both CDP (real Chrome / BitBrowser CdpPageAdapter) and Electron session.webRequest (legacy unit test mocks).
-function subscribeNetwork(contents, listener) {
+function subscribeNetwork(contents, listener, onConsoleFallback) {
   if (!contents.session?.webRequest && contents.debugger?.on) {
     const requests = new Map();
+    const bindingName = onConsoleFallback ? `__tmPageErr_${randomBytes(6).toString('hex')}` : null;
+    const cleanupKey = bindingName ? `${bindingName}_off` : null;
+    const installConsoleBridge = () => {
+      if (!bindingName || !contents.debugger?.isAttached?.() || typeof contents.debugger.sendCommand !== 'function') return;
+      const hookExpr = `(() => {
+        const bind = globalThis[${JSON.stringify(bindingName)}];
+        if (typeof bind !== 'function' || globalThis[${JSON.stringify(cleanupKey)}]) return;
+        const origErr = console.error;
+        const send = (msg, src, line) => {
+          try { bind(JSON.stringify({ message: String(msg || '').slice(0, 256), sourceId: String(src || location.href).slice(0, 512), lineNumber: Number.isInteger(line) ? line : 0 })); } catch {}
+        };
+        const wrapped = function(...args) {
+          try { send(args.map(a => (a && typeof a === 'object' && a.message) ? (a.name ? a.name + ': ' + a.message : a.message) : String(a)).join(' '), location.href, 0); } catch {}
+          return Reflect.apply(origErr, this, args);
+        };
+        console.error = wrapped;
+        const onErr = e => send(e?.error?.name ? (e.error.name + ': ' + (e.error.message || '')) : (e?.message || 'Error'), e?.filename || location.href, e?.lineno || 0);
+        const onRej = e => {
+          const r = e?.reason;
+          send(r?.name ? (r.name + ': ' + (r.message || '')) : String(r || 'Error'), location.href, 0);
+        };
+        window.addEventListener('error', onErr);
+        window.addEventListener('unhandledrejection', onRej);
+        globalThis[${JSON.stringify(cleanupKey)}] = () => {
+          if (console.error === wrapped) console.error = origErr;
+          window.removeEventListener('error', onErr);
+          window.removeEventListener('unhandledrejection', onRej);
+          try { delete globalThis[${JSON.stringify(bindingName)}]; } catch {}
+          try { delete globalThis[${JSON.stringify(cleanupKey)}]; } catch {}
+        };
+      })()`;
+      void contents.debugger.sendCommand('Runtime.addBinding', { name: bindingName })
+        .then(() => contents.debugger.sendCommand('Runtime.evaluate', { expression: hookExpr }))
+        .catch(() => {});
+    };
+
     const onMessage = (_event, method, params = {}, sessionId) => {
       if (sessionId) return;
+      if (bindingName && method === 'Runtime.bindingCalled' && params.name === bindingName) {
+        try {
+          const payload = JSON.parse(String(params.payload || '{}'));
+          onConsoleFallback({
+            level: 'error',
+            message: String(payload.message || '').slice(0, 256),
+            sourceId: typeof payload.sourceId === 'string' ? payload.sourceId : contents.getURL(),
+            lineNumber: Number.isInteger(payload.lineNumber) ? payload.lineNumber : 0,
+            frame: { url: contents.getURL() },
+          });
+        } catch {}
+        return;
+      }
       if (method === 'Network.requestWillBeSent') {
         const req = params.request;
         if (params.requestId && req?.url) {
@@ -79,13 +128,21 @@ function subscribeNetwork(contents, listener) {
     } else if (contents.debugger.isAttached?.()) {
       void contents.debugger.sendCommand('Network.enable', { maxTotalBufferSize: 131072, maxResourceBufferSize: 32768 }).catch(() => {});
     }
-    return () => {
+    installConsoleBridge();
+    const unsub = () => {
       contents.debugger.off('message', onMessage);
       requests.clear();
+      if (cleanupKey && contents.debugger?.isAttached?.() && typeof contents.debugger.sendCommand === 'function') {
+        void contents.debugger.sendCommand('Runtime.evaluate', {
+          expression: `try { globalThis[${JSON.stringify(cleanupKey)}]?.(); } catch {}`,
+        }).catch(() => {});
+      }
       if (typeof contents.releaseNetworkDomain === 'function') {
         void contents.releaseNetworkDomain().catch(() => {});
       }
     };
+    unsub.reinstallConsoleBridge = installConsoleBridge;
+    return unsub;
   }
   const network = contents.session.webRequest;
   let listeners = completedListeners.get(network);
@@ -138,6 +195,7 @@ class PageErrorTap {
       if (!this.sameDocument(state, url)) return this.stop();
       if (!state.refreshing) return;
       state.refreshing = false;
+      state.unsubscribe?.reinstallConsoleBridge?.();
       if (Number.isSafeInteger(status) && status >= 400 && status <= 599) {
         this.push(state, { kind: 'http', status, resourceType: 'mainFrame', routeId: opaqueRoute(state, webUrl(url).pathname) });
       }
@@ -178,9 +236,14 @@ class PageErrorTap {
     if (!page) throw Error('Open an HTTP or HTTPS page before observing browser errors.');
     const state = {
       origin: page.origin, key: randomBytes(32), rows: [], cursor: this.sequence, first: this.sequence,
+      recentConsole: new Map(),
     };
     state.document = opaqueRoute(state, page.href);
-    state.unsubscribe = subscribeNetwork(this.contents, details => this.onNetwork(state, details));
+    state.unsubscribe = subscribeNetwork(
+      this.contents,
+      details => this.onNetwork(state, details),
+      details => this.onConsole(details, true),
+    );
     this.current = state;
     this.contents.on('console-message', this.onConsole);
     this.contents.on('did-start-navigation', this.onNavigate);
@@ -240,7 +303,7 @@ class PageErrorTap {
       ...(methods.has(details.method) && { method: details.method }), routeId: opaqueRoute(state, url.pathname) });
   }
 
-  onConsole(details) {
+  onConsole(details, fromBridge = false) {
     const state = this.current;
     if (!state || state.refreshing || details?.level !== 'error') return;
     let origin;
@@ -250,6 +313,17 @@ class PageErrorTap {
     const category = errorName.exec(typeof details.message === 'string' ? details.message.slice(0, 64) : '')?.[1];
     const source = webUrl(details.sourceId);
     const line = details.lineNumber;
+    // Deduplicate when both native CDP Runtime.consoleAPICalled and the stealth-kernel bridge fire.
+    const msgKey = `${category || ''}|${String(details.message || '').slice(0, 120)}`;
+    const now = Date.now();
+    const prev = state.recentConsole?.get(msgKey);
+    if (prev && prev.fromBridge !== fromBridge && now - prev.at < 250) return;
+    state.recentConsole?.set(msgKey, { at: now, fromBridge });
+    if (state.recentConsole?.size > 32) {
+      for (const [k, v] of state.recentConsole) {
+        if (now - v.at >= 500) state.recentConsole.delete(k);
+      }
+    }
     this.push(state, { kind: 'console', ...(category && { category }),
       ...(Number.isSafeInteger(line) && line >= 1 && line <= 10_000_000 && { line }),
       ...(source?.origin === state.origin && { sourceId: opaqueRoute(state, source.pathname) }) });
