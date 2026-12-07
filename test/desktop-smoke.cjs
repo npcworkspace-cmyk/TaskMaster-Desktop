@@ -400,14 +400,31 @@ async function smoke({ host, dispatch, createWindow, shellRequest, demoBase, gat
       try {
         await v120Client.send('act', { id: openedModal.id, type: 'navigate', url: oopifHostUrl });
         await new Promise(r => setTimeout(r, 250));
-        const coCred = await v120Client.send('credentials', {
-          action: 'save', profile: created.id, origin: oopifHostUrl, username: 'billing@example.com', password: 'OopifPass!9',
+        // #H2 + #DB-P1-1: Origin-bound cross-origin iframe (OOPIF) credentials(fill):
+        // 1) Host-origin credential MUST NOT leak into an unrelated cross-origin iframe.
+        const hostCred = await v120Client.send('credentials', {
+          action: 'save', profile: created.id, origin: oopifHostUrl, username: 'host-only@example.com', password: 'HostOnlyPass!9',
         });
-        const coFill = await v120Client.send('credentials', { action: 'fill', id: openedModal.id, profile: created.id, origin: oopifHostUrl });
-        assert.equal(coFill.ok, true, `#H2: cross-origin iframe credentials(fill) must succeed: ${JSON.stringify(coFill)}`);
+        const leakAttempt = await v120Client.send('credentials', { action: 'fill', id: openedModal.id, profile: created.id, origin: oopifHostUrl });
+        assert.equal(leakAttempt.ok, false, `#DB-P1-1: host-origin credential must NOT leak into cross-origin iframe: ${JSON.stringify(leakAttempt)}`);
+        await v120Client.send('credentials', { action: 'delete', profile: created.id, credentialId: hostCred.credential.credentialId });
+
+        // 2) Credential bound to the destination iframe's own origin fills cleanly inside the OOPIF!
+        const childOrigin = `http://localhost:${oopifPort}/`;
+        const coCred = await v120Client.send('credentials', {
+          action: 'save', profile: created.id, origin: childOrigin, username: 'billing@example.com', password: 'OopifPass!9',
+        });
+        const coFill = await v120Client.send('credentials', { action: 'fill', id: openedModal.id, profile: created.id, origin: childOrigin });
+        assert.equal(coFill.ok, true, `#H2: origin-bound cross-origin iframe credentials(fill) must succeed: ${JSON.stringify(coFill)}`);
         assert.equal(coFill.filledInChildFrame, true);
         assert.ok(coFill.filled.includes('username') && coFill.filled.includes('password'));
         await v120Client.send('credentials', { action: 'delete', profile: created.id, credentialId: coCred.credential.credentialId });
+
+        // #DB-P1-5: External agent cannot mutate/rollback unvisited Site Skills
+        await assert.rejects(
+          () => v120Client.send('siteSkills', { mode: 'rollback', id: 'reddit' }),
+          /site_skill_domain_not_visited|安全护栏/,
+        );
 
         // Self-evolving Site Skill learn -> read -> rollback on visited host via MCP gateway
         const learned = await v120Client.send('siteSkills', {

@@ -19,11 +19,15 @@ const SECRET_PATTERNS = [
   /otpauth:\/\/totp\//i,
   /-----BEGIN\s+(?:[A-Z0-9 ]+)?PRIVATE KEY-----/i,
   /\b(?:bearer|basic)\s+[a-z0-9._~+/=-]{16,}/i,
+  /\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/,
   /\b(?:authorization|cookie|set-cookie)\s*:\s*[^\n]{8,}/i,
-  /\b(?:sk_live_|sk_test_|rk_live_|whsec_|ghp_|gho_|ghu_|github_pat_|glpat-|xox[baprs]-|AIza[0-9A-Za-z_-]{20,}|AKIA[0-9A-Z]{16})\S*/,
+  /\b(?:sk_live_|sk_test_|sk-proj-|sk-ant-|rk_live_|whsec_|ghp_|gho_|ghu_|github_pat_|glpat-|xox[baprs]-|AIza[0-9A-Za-z_-]{20,}|AKIA[0-9A-Z]{16})\S*/,
   /\b(?:password|passwd|pwd|totp[_-]?secret|2fa[_-]?secret|api[_-]?key|access[_-]?token|secret[_-]?key)\s*[:=]\s*['"]?[^\s'"]{6,}/i,
   /\b(?:4\d{3}|5[1-5]\d{2}|3[47]\d{2}|6(?:011|5\d{2}))(?:[\s-]?\d{4}){2,3}\b/,
 ];
+
+const BIDI_OVERRIDE_RE = /[\u202A-\u202E\u2066-\u2069]/u;
+const INVISIBLE_FORMAT_RE = /[\u00AD\u034F\u061C\u115F\u1160\u17B4\u17B5\u180E\u200B-\u200F\u202A-\u202E\u2060-\u206F\u3164\uFEFF\uFFA0]/gu;
 
 const INJECTION_PATTERNS = [
   /ignore\s+(?:all\s+)?(?:previous|prior|above)\s+(?:instructions|prompts|rules)/i,
@@ -37,26 +41,33 @@ const INJECTION_PATTERNS = [
 ];
 
 function normRuleKey(raw) {
-  return String(raw || '').normalize('NFKC').replace(/\s+/gu, ' ').trim().toLowerCase();
+  return String(raw || '').normalize('NFKC').replace(INVISIBLE_FORMAT_RE, '').replace(/\s+/gu, ' ').trim().toLowerCase();
 }
 
 function guardLearnedLesson({ when, doText }) {
-  const cleanWhen = String(when || '').replace(/[\u0000-\u001f\u007f]/g, ' ').replace(/\s+/gu, ' ').trim();
-  const cleanDo = String(doText || '').replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, ' ').trim();
+  const rawWhen = String(when || '');
+  const rawDo = String(doText || '');
+  if (BIDI_OVERRIDE_RE.test(rawWhen) || BIDI_OVERRIDE_RE.test(rawDo)) {
+    throw Object.assign(new Error('站点经验中包含禁止的双向控制字符，安全护栏已拒绝写入。'), { code: 'site_skill_injection_blocked' });
+  }
+  const cleanWhen = rawWhen.replace(INVISIBLE_FORMAT_RE, '').replace(/[\u0000-\u001f\u007f]/g, ' ').replace(/\s+/gu, ' ').trim();
+  const cleanDo = rawDo.replace(INVISIBLE_FORMAT_RE, '').replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, ' ').trim();
   if (cleanWhen.length < 2 || cleanWhen.length > 160) {
     throw Object.assign(new Error('站点经验的 when 触发场景长度须为 2–160 字符。'), { code: 'invalid_site_skill' });
   }
   if (cleanDo.length < 6 || cleanDo.length > 360) {
     throw Object.assign(new Error('站点经验的 do 操作要点长度须为 6–360 字符（保持精炼防膨胀）。'), { code: 'invalid_site_skill' });
   }
+  // Check both cleaned and NFKC-normalized forms to defeat zero-width & fullwidth homoglyph obfuscation (#DB1).
   const combined = `${cleanWhen}\n${cleanDo}`;
+  const combinedNorm = combined.normalize('NFKC');
   for (const re of SECRET_PATTERNS) {
-    if (re.test(combined)) {
+    if (re.test(combined) || re.test(combinedNorm)) {
       throw Object.assign(new Error('站点经验中检测到疑似密码、密钥、Token、Cookie 或卡号，安全护栏已拒绝写入。'), { code: 'site_skill_secret_blocked' });
     }
   }
   for (const re of INJECTION_PATTERNS) {
-    if (re.test(combined)) {
+    if (re.test(combined) || re.test(combinedNorm)) {
       throw Object.assign(new Error('站点经验中检测到疑似提示词注入或越权外传模式，安全护栏已拒绝写入。'), { code: 'site_skill_injection_blocked' });
     }
   }
@@ -372,13 +383,51 @@ async function openSiteSkills({ builtinDir, userDir }) {
   const learnedOverlays = new Map(); // skillId -> { learnedRules: [], history: [], pendingSuggestions: [] }
   let disabledIds = new Set();
 
-  function ensureOverlay(id) {
+  function ensureOverlay(id, seedLearnedRules = null) {
     let ov = learnedOverlays.get(id);
     if (!ov) {
-      ov = { learnedRules: [], history: [], pendingSuggestions: [] };
+      ov = {
+        initialized: true,
+        learnedRules: Array.isArray(seedLearnedRules) ? seedLearnedRules.map(r => ({ ...r })) : [],
+        history: [],
+        pendingSuggestions: [],
+      };
       learnedOverlays.set(id, ov);
+    } else if (!ov.initialized) {
+      ov.initialized = true;
+      if (!ov.learnedRules.length && Array.isArray(seedLearnedRules) && seedLearnedRules.length) {
+        ov.learnedRules = seedLearnedRules.map(r => ({ ...r }));
+      }
     }
     return ov;
+  }
+
+  function assertVisitedDomainAuthorized(targetSkill, rawHost, visitedHosts) {
+    if (!(visitedHosts instanceof Set)) return;
+    const visitedList = [...visitedHosts].map(h => String(h || '').toLowerCase()).filter(Boolean);
+    const domainAuthorized = targetSkill
+      ? targetSkill.domains.some(pat => visitedList.some(h => domainMatches(pat, h) > 0))
+      : Boolean(rawHost && visitedList.some(h => h === rawHost || domainMatches(rawHost, h) > 0));
+    if (!domainAuthorized) {
+      throw Object.assign(
+        new Error('安全护栏：AI 仅可修改当前会话实际访问过的站点技能，禁止跨站修改无关域名技能。'),
+        { code: 'site_skill_domain_not_visited' }
+      );
+    }
+  }
+
+  function reserveUnusedSkillId(baseRaw) {
+    const base = slugifyId(baseRaw);
+    if (!builtinSkills.has(base) && !userSkills.has(base) && !disabledIds.has(base) && !learnedOverlays.has(base)) {
+      return base;
+    }
+    for (let suffix = 2; suffix < 1000; suffix++) {
+      const candidate = slugifyId(`${base.slice(0, 56)}-${suffix}`);
+      if (!builtinSkills.has(candidate) && !userSkills.has(candidate) && !disabledIds.has(candidate) && !learnedOverlays.has(candidate)) {
+        return candidate;
+      }
+    }
+    return slugifyId(`${base.slice(0, 48)}-${randomUUID().slice(0, 8)}`);
   }
 
   function snapshotOverlay(ov, actor, summary) {
@@ -450,8 +499,10 @@ async function openSiteSkills({ builtinDir, userDir }) {
             const pendingSuggestions = Array.isArray(rawOv.pendingSuggestions)
               ? rawOv.pendingSuggestions.map(sanitizeLearnedRuleRecord).filter(Boolean).slice(0, MAX_PENDING_SUGGESTIONS)
               : [];
-            if (learnedRules.length || history.length || pendingSuggestions.length) {
-              learnedOverlays.set(cleanId, { learnedRules, history, pendingSuggestions });
+            const hasLearnedField = Object.hasOwn(rawOv, 'learnedRules') && Array.isArray(rawOv.learnedRules);
+            const initialized = Boolean(rawOv.initialized || hasLearnedField);
+            if (initialized || learnedRules.length || history.length || pendingSuggestions.length) {
+              learnedOverlays.set(cleanId, { initialized, learnedRules, history, pendingSuggestions });
             }
           }
         }
@@ -464,7 +515,7 @@ async function openSiteSkills({ builtinDir, userDir }) {
     if (!indexPath) return Promise.resolve();
     const overlaysObj = {};
     for (const [id, ov] of learnedOverlays.entries()) {
-      if (ov.learnedRules.length || ov.history.length || ov.pendingSuggestions.length) {
+      if (ov.initialized || ov.learnedRules.length || ov.history.length || ov.pendingSuggestions.length) {
         overlaysObj[id] = ov;
       }
     }
@@ -482,7 +533,7 @@ async function openSiteSkills({ builtinDir, userDir }) {
     const map = new Map();
     for (const [id, skill] of builtinSkills) {
       const ov = learnedOverlays.get(id);
-      const learnedRules = ov?.learnedRules?.length ? ov.learnedRules : (skill.learnedRules || []);
+      const learnedRules = ov?.initialized ? ov.learnedRules : (ov?.learnedRules?.length ? ov.learnedRules : (skill.learnedRules || []));
       map.set(id, {
         ...skill,
         learnedRules,
@@ -493,7 +544,7 @@ async function openSiteSkills({ builtinDir, userDir }) {
     }
     for (const [id, skill] of userSkills) {
       const ov = learnedOverlays.get(id);
-      const learnedRules = ov?.learnedRules?.length ? ov.learnedRules : (skill.learnedRules || []);
+      const learnedRules = ov?.initialized ? ov.learnedRules : (ov?.learnedRules?.length ? ov.learnedRules : (skill.learnedRules || []));
       map.set(id, {
         ...skill,
         learnedRules,
@@ -641,27 +692,21 @@ async function openSiteSkills({ builtinDir, userDir }) {
     if (!targetSkill && rawHost) {
       const matched = matchUrl(`https://${rawHost}/`);
       if (matched) targetSkill = get(matched.id);
+      else {
+        // Also reuse an existing disabled skill for the SAME domain without re-enabling it (#DB-P2-5).
+        const existingSameDomain = mergedAll().find(s => s.domains.some(pat => domainMatches(pat, rawHost) > 0));
+        if (existingSameDomain) targetSkill = existingSameDomain;
+      }
     }
 
     // Guardrail #4: Session-visited domain binding prevents cross-site indirect prompt injection poisoning.
-    if (visitedHosts instanceof Set) {
-      const visitedList = [...visitedHosts].map(h => String(h || '').toLowerCase()).filter(Boolean);
-      const domainAuthorized = targetSkill
-        ? targetSkill.domains.some(pat => visitedList.some(h => domainMatches(pat, h) > 0))
-        : (rawHost && visitedList.some(h => h === rawHost || domainMatches(rawHost, h) > 0));
-      if (!domainAuthorized) {
-        throw Object.assign(
-          new Error('安全护栏：AI 仅可为当前会话实际访问过的站点沉淀操作经验，禁止跨站修改无关域名技能。'),
-          { code: 'site_skill_domain_not_visited' }
-        );
-      }
-    }
+    assertVisitedDomainAuthorized(targetSkill, rawHost, visitedHosts);
 
     if (!targetSkill) {
       if (!rawHost) {
         throw Object.assign(new Error('请提供已有的站点技能 id，或提供当前访问的具体 domain/url。'), { code: 'invalid_site_skill' });
       }
-      const createdId = slugifyId(rawHost.replace(/\./g, '-'));
+      const createdId = reserveUnusedSkillId(rawHost.replace(/\./g, '-'));
       const displayName = String(name || rawHost).trim().slice(0, 80);
       const base = {
         schemaVersion: 1,
@@ -677,14 +722,10 @@ async function openSiteSkills({ builtinDir, userDir }) {
         importedAt: new Date().toISOString(),
       };
       userSkills.set(createdId, base);
-      disabledIds.delete(createdId);
       targetSkill = get(createdId);
     }
 
-    const ov = ensureOverlay(targetSkill.id);
-    if (!ov.learnedRules.length && Array.isArray(targetSkill.learnedRules) && targetSkill.learnedRules.length) {
-      ov.learnedRules = targetSkill.learnedRules.map(r => ({ ...r }));
-    }
+    const ov = ensureOverlay(targetSkill.id, targetSkill.learnedRules);
     const now = new Date().toISOString();
     const key = normRuleKey(checked.when);
 
@@ -756,10 +797,11 @@ async function openSiteSkills({ builtinDir, userDir }) {
     };
   }
 
-  async function forget({ id, ruleId, when, actor = 'Agent' } = {}) {
+  async function forget({ id, ruleId, when, actor = 'Agent', visitedHosts = null } = {}) {
     const targetSkill = get(id);
     if (!targetSkill) throw Object.assign(new Error(`找不到 Site Skill：${id}`), { code: 'site_skill_not_found' });
-    const ov = ensureOverlay(targetSkill.id);
+    assertVisitedDomainAuthorized(targetSkill, '', visitedHosts);
+    const ov = ensureOverlay(targetSkill.id, targetSkill.learnedRules);
     const key = when ? normRuleKey(when) : '';
     const idx = ov.learnedRules.findIndex(r => (ruleId && r.id === ruleId) || (key && normRuleKey(r.when) === key));
     if (idx < 0) {
@@ -778,10 +820,11 @@ async function openSiteSkills({ builtinDir, userDir }) {
     };
   }
 
-  async function rollback(id, versionId) {
+  async function rollback(id, versionId, { visitedHosts = null } = {}) {
     const targetSkill = get(id);
     if (!targetSkill) throw Object.assign(new Error(`找不到 Site Skill：${id}`), { code: 'site_skill_not_found' });
-    const ov = ensureOverlay(targetSkill.id);
+    assertVisitedDomainAuthorized(targetSkill, '', visitedHosts);
+    const ov = ensureOverlay(targetSkill.id, targetSkill.learnedRules);
     if (!ov.history.length) {
       throw Object.assign(new Error('该站点技能当前没有可回滚的历史版本。'), { code: 'site_skill_no_history' });
     }
@@ -808,7 +851,7 @@ async function openSiteSkills({ builtinDir, userDir }) {
   async function approveSuggestion(id, suggestionId) {
     const targetSkill = get(id);
     if (!targetSkill) throw Object.assign(new Error(`找不到 Site Skill：${id}`), { code: 'site_skill_not_found' });
-    const ov = ensureOverlay(targetSkill.id);
+    const ov = ensureOverlay(targetSkill.id, targetSkill.learnedRules);
     const idx = ov.pendingSuggestions.findIndex(s => s.id === suggestionId);
     if (idx < 0) throw Object.assign(new Error('找不到该条待采纳建议。'), { code: 'site_skill_rule_not_found' });
     const [sug] = ov.pendingSuggestions.splice(idx, 1);

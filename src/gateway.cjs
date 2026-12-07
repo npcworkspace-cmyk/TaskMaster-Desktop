@@ -163,7 +163,7 @@ function validateServiceAction(action, args) {
   }
   if (action === 'credentials') {
     const allowed = [
-      'action', 'profile', 'id', 'credentialId', 'origin', 'platform', 'username', 'password',
+      'action', 'profile', 'id', 'frameId', 'credentialId', 'origin', 'platform', 'username', 'password',
       'totpSecret', 'email', 'phone', 'recoveryNotes', 'includeSecrets', 'syncToProvider',
       'usernameRef', 'passwordRef', 'totpRef', 'mode',
     ];
@@ -172,6 +172,7 @@ function validateServiceAction(action, args) {
         !['list', 'get', 'save', 'delete', 'fill', 'totp'].includes(op) ||
         (args.profile !== undefined && (!nonemptyText(args.profile) || args.profile.length > PROFILE_VALUE_LIMIT)) ||
         (args.id !== undefined && (!nonemptyText(args.id) || args.id.length > 128)) ||
+        (args.frameId !== undefined && (!nonemptyText(args.frameId) || args.frameId.length > 128)) ||
         (args.credentialId !== undefined && (!nonemptyText(args.credentialId) || args.credentialId.length > 128)) ||
         (args.origin !== undefined && (typeof args.origin !== 'string' || args.origin.length > 400)) ||
         (args.platform !== undefined && (typeof args.platform !== 'string' || args.platform.length > 120)) ||

@@ -421,14 +421,34 @@ function fillLoginFieldsInDocument(payload) {
   const segmentedOtpBoxes = (totpCode && singleCharInputs.length >= totpCode.length && singleCharInputs.length <= 8)
     ? singleCharInputs.slice(0, totpCode.length)
     : null;
+  const isPaymentCardInput = el => {
+    const ac = String(el.autocomplete || el.getAttribute?.('autocomplete') || '').trim().toLowerCase();
+    if (/\bcc-(?:number|csc|cvv|cvc|exp|exp-month|exp-year|name|type)\b/.test(ac)) return true;
+    const h = fieldHints(el);
+    return /\b(cvv|cvc|csc|cvn|cc-csc|cc-cvv|cc-cvc|cc-number|cc-exp|card.?security|card.?code|card.?number|credit.?card|debit.?card|expir(?:y|ation)\s*(?:date|month|year)?)\b/i.test(h);
+  };
+  const inPaymentCardContext = el => {
+    const scope = el.form || el.closest?.('form,fieldset,section,[role="form"]') || null;
+    const siblings = scope ? collectInputs(scope).filter(isVisible) : allInputs;
+    return siblings.some(sib => sib !== el && isPaymentCardInput(sib));
+  };
   const totpInput = segmentedOtpBoxes ? null : (allInputs.find(el => {
     if (el === passwordInput) return false;
+    if (isPaymentCardInput(el)) return false;
+    const ac = String(el.autocomplete || el.getAttribute?.('autocomplete') || '').trim().toLowerCase();
+    if (ac === 'one-time-code') return true;
     const h = fieldHints(el);
-    if (/\b(zip|postal|country|area|promo|coupon|referral|invite|currency|language|color|code.?editor)\b/i.test(h)) return false;
-    if (/\b(one-time-code|otp|totp|2fa|mfa|verification|auth.?code|security.?code|passcode|pin.?code|sms.?code|authenticator|token)\b/i.test(h)) {
+    if (/\b(zip|postal|country|area|promo|coupon|referral|invite|currency|language|color|code.?editor|billing)\b/i.test(h)) return false;
+    // Strong explicit OTP / 2FA hints (never confused with card CVV).
+    if (/\b(one-time-code|otp|totp|2fa|mfa|two.?factor|multi.?factor|verification.?code|auth(?:entication|enticator)?.?code|passcode|sms.?code|authenticator)\b/i.test(h)) {
       return true;
     }
-    if (/\b(pin|code)\b/i.test(h) && !/\b(user|email|account|name|phone)\b/i.test(h)) {
+    // Ambiguous hints (e.g. "Security code", "Verification", "PIN", "Code") must NOT match inside a payment card form (#DB-P2-8).
+    if (inPaymentCardContext(el)) return false;
+    if (/\b(security.?code|pin.?code|verification)\b/i.test(h)) {
+      return true;
+    }
+    if (/\b(pin|code|token)\b/i.test(h) && !/\b(user|email|account|name|phone|card)\b/i.test(h)) {
       const t = (el.type || '').toLowerCase();
       return (el.maxLength > 0 && el.maxLength <= 10) || el.inputMode === 'numeric' || t === 'tel' || t === 'number';
     }

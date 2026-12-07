@@ -179,6 +179,7 @@ const tools = [
     action: { enum: ['list', 'get', 'save', 'delete', 'fill', 'totp'], description: 'Operation to perform' },
     profile: { type: 'string', minLength: 1, maxLength: PROFILE_VALUE_LIMIT, description: 'Target Profile name or ID (optional when window id is given)' },
     id: { type: 'string', description: 'Window ID (required for fill; optional for other actions to infer profile & origin)' },
+    frameId: { type: 'string', minLength: 1, maxLength: 128, description: 'Optional explicit child frame ID (from observe/find) to target a trusted third-party login/payment iframe on fill' },
     credentialId: { type: 'string', description: 'Specific credentialId to get, update, delete, or fill' },
     origin: { type: 'string', maxLength: 400, description: 'Site origin or URL (e.g. https://www.reddit.com)' },
     platform: { type: 'string', maxLength: 120, description: 'Platform label (e.g. reddit)' },
@@ -499,7 +500,9 @@ function makeClient(endpointFile, { launch, identity: defaultIdentity } = {}) {
     });
   }
 
-  const SAFE_REPLAY_ACTIONS = new Set(['list', 'profiles', 'siteSkills', 'service', 'status', 'observe', 'find', 'extract', 'jobs', 'crawlRows', 'diagnostic']);
+  const SAFE_REPLAY_ACTIONS = new Set(['list', 'profiles', 'service', 'status', 'observe', 'find', 'extract', 'jobs', 'crawlRows', 'diagnostic']);
+  const isSafeReplay = (action, args) =>
+    SAFE_REPLAY_ACTIONS.has(action) || (action === 'siteSkills' && (args?.mode === 'list' || args?.mode === 'read'));
 
   async function send(action, args, identity = defaultIdentity, { connectedOnly = false, noLaunch = false, signal } = {}) {
     signal?.throwIfAborted();
@@ -524,7 +527,7 @@ function makeClient(endpointFile, { launch, identity: defaultIdentity } = {}) {
       } catch (error) {
         const beforeHandler = error?.code === 'ECONNREFUSED' || error?.httpStatus === 401 || error?.httpStatus === 403;
         const midFlightDrop = !beforeHandler && error?.transportError === true;
-        if (midFlightDrop && !SAFE_REPLAY_ACTIONS.has(action)) {
+        if (midFlightDrop && !isSafeReplay(action, args)) {
           // Never replay a mutation whose bytes already reached the server; just reset transport for the NEXT call.
           resetTransport();
           throw error;

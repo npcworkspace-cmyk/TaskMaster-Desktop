@@ -109,10 +109,43 @@ function recordSessionHost(sessionId, rawUrl) {
   if (set.size > 128) set.delete(set.values().next().value);
 }
 
-function collectVisitedHostsForSession(sessionId, windowId) {
+const MULTI_LABEL_TLDS = new Set([
+  'co.uk', 'org.uk', 'ac.uk', 'gov.uk', 'com.cn', 'net.cn', 'org.cn', 'gov.cn',
+  'com.au', 'net.au', 'org.au', 'co.jp', 'ne.jp', 'or.jp', 'com.br', 'com.hk',
+  'com.tw', 'org.tw', 'co.kr', 'co.in', 'com.sg', 'com.my', 'co.nz', 'com.mx',
+]);
+
+function registrableSiteForHost(host) {
+  const h = String(host || '').trim().toLowerCase().replace(/\.$/, '');
+  if (!h || h === 'localhost' || /^[\d.]+$/.test(h) || h.includes(':')) return h;
+  const parts = h.split('.').filter(Boolean);
+  if (parts.length <= 2) return h;
+  const last2 = parts.slice(-2).join('.');
+  if (MULTI_LABEL_TLDS.has(last2) && parts.length >= 3) return parts.slice(-3).join('.');
+  return last2;
+}
+
+function isFrameOriginAuthorizedForCredential(frameUrl, credOrigin) {
+  if (!frameUrl || !credOrigin) return false;
+  let fUrl, cUrl;
+  try {
+    fUrl = new URL(frameUrl);
+    cUrl = new URL(/^https?:\/\//i.test(credOrigin) ? credOrigin : `https://${credOrigin}`);
+  } catch { return false; }
+  if (!['http:', 'https:'].includes(fUrl.protocol) || !['http:', 'https:'].includes(cUrl.protocol)) return false;
+  if (fUrl.origin === cUrl.origin) return true;
+  const fh = fUrl.hostname.toLowerCase();
+  const ch = cUrl.hostname.toLowerCase();
+  if (fh === 'localhost' || ch === 'localhost' || /^[\d.]+$/.test(fh) || /^[\d.]+$/.test(ch) || fh.includes(':') || ch.includes(':')) {
+    return false;
+  }
+  return registrableSiteForHost(fh) === registrableSiteForHost(ch);
+}
+
+function collectVisitedHostsForSession(sessionId, authorizedWindowId) {
   const hosts = new Set(sessionVisitedHosts.get(sessionId) || []);
   for (const win of windows.values()) {
-    const owned = !sessionId || win.taskScope?.sessionId === sessionId || (windowId && win.id === windowId);
+    const owned = !sessionId || win.taskScope?.sessionId === sessionId || (authorizedWindowId && win.id === authorizedWindowId);
     if (!owned) continue;
     const liveUrl = win.view?.webContents?.getURL?.() || win.url || '';
     if (/^https?:\/\//i.test(liveUrl)) {
@@ -2059,15 +2092,20 @@ async function dispatchBrowser(action, args, source, client) {
       if (!text) throw Object.assign(Error(`找不到 Site Skill：${args.id || args.domain || args.url}`), { code: 'site_skill_not_found' });
       return { id: targetId, text };
     }
+    // Always authorize any supplied windowId before using it as visited-host evidence (#DB-P1-5).
+    let authorizedWindow = null;
+    if (args.windowId) {
+      authorizedWindow = entryFor(args.windowId);
+      checkEntry(authorizedWindow);
+      const winUrl = authorizedWindow.view?.webContents?.getURL?.() || authorizedWindow.url || '';
+      if (sessionId && winUrl) recordSessionHost(sessionId, winUrl);
+    }
+    const visitedHosts = external && sessionId
+      ? collectVisitedHostsForSession(sessionId, authorizedWindow?.id)
+      : null;
+
     if (args.mode === 'learn') {
-      let inferredUrl = args.url;
-      if (!inferredUrl && args.windowId) {
-        const win = entryFor(args.windowId);
-        checkEntry(win);
-        inferredUrl = win.view?.webContents?.getURL?.() || win.url || '';
-        if (sessionId && inferredUrl) recordSessionHost(sessionId, inferredUrl);
-      }
-      const visitedHosts = external && sessionId ? collectVisitedHostsForSession(sessionId, args.windowId) : null;
+      const inferredUrl = args.url || (authorizedWindow ? (authorizedWindow.view?.webContents?.getURL?.() || authorizedWindow.url || '') : '');
       const autoApply = appSettings.siteSkillAutoApply !== false;
       const learned = await siteSkills.learn({
         id: args.id,
@@ -2098,6 +2136,7 @@ async function dispatchBrowser(action, args, source, client) {
         ruleId: args.ruleId,
         when: args.when,
         actor: client?.name || 'Agent',
+        visitedHosts,
       });
       emit('state', publicState());
       pushLiveEvent({
@@ -2112,7 +2151,7 @@ async function dispatchBrowser(action, args, source, client) {
       return removed;
     }
     if (args.mode === 'rollback') {
-      const rolled = await siteSkills.rollback(args.id, args.versionId);
+      const rolled = await siteSkills.rollback(args.id, args.versionId, { visitedHosts });
       emit('state', publicState());
       pushLiveEvent({
         source: source === 'human' ? 'desktop' : 'agent',
@@ -2213,7 +2252,18 @@ async function dispatchBrowser(action, args, source, client) {
       if (winEntry.humanLock && source !== 'human') {
         throw Object.assign(Error('用户正在手动操作此窗口（人工接管锁已开启），请等待解锁后再继续。'), { code: 'human_locked' });
       }
-      const found = await resolveProfileCredentialSecrets(target.id, { credentialId: args.credentialId, origin: effectiveOrigin || undefined });
+      // If caller explicitly selected a child frameId, inspect topology first so origin lookup binds to that frame (#DB-P1-1).
+      let explicitFrame = null;
+      let frameTopology = null;
+      if (args.frameId) {
+        frameTopology = await winEntry.engine.frameSessions.read().catch(() => null);
+        explicitFrame = (frameTopology?.frames || []).find(f => f && f.id === args.frameId && !String(f.url || '').startsWith('chrome-extension://')) || null;
+        if (!explicitFrame) {
+          throw Object.assign(Error(`找不到目标子帧：${args.frameId}`), { code: 'frame_unavailable' });
+        }
+      }
+      const fillLookupOrigin = args.origin || (explicitFrame?.url && /^https?:\/\//i.test(explicitFrame.url) ? explicitFrame.url : effectiveOrigin);
+      const found = await resolveProfileCredentialSecrets(target.id, { credentialId: args.credentialId, origin: fillLookupOrigin || undefined });
       if (!found) throw Object.assign(Error('当前环境与站点未找到可回填的凭据，请先用 action:"save" 保存或检查档案账密。'), { code: 'credential_not_found' });
       const totp = found.totpSecret ? generateTotp(found.totpSecret) : null;
       const loginName = found.username || found.email || '';
@@ -2282,17 +2332,22 @@ async function dispatchBrowser(action, args, source, client) {
         };
       }
 
-      // Universal Shadow-DOM + Cross-Origin iframe (OOPIF) piercing login field auto-fill (#B7, #H2)
-      // (never leaks plaintext password in result!)
+      // Universal Shadow-DOM + Origin-Bound Cross-Origin iframe (OOPIF) login field auto-fill (#B7, #H2, #DB-P1-1)
+      // (never leaks plaintext password in result, and never fills unauthorized third-party iframes!)
       const fillPayload = {
         username: loginName,
         password: found.password || '',
         totpCode: totp?.code || '',
       };
       const makeFillCode = payload => `(${fillLoginFieldsInDocument.toString()})(${JSON.stringify(payload)})`;
-      let fillRes = await winEntry.page.executeJavaScriptInIsolatedWorld(1024, [{ code: makeFillCode(fillPayload) }]).catch(() => ({
-        ok: false, filled: [], skipped: [], detectedFields: {},
-      }));
+      const topLiveUrl = winEntry.view?.webContents?.getURL?.() || winEntry.url || '';
+      const boundCredOrigin = found.origin || '';
+      const topAuthorized = !explicitFrame && (!boundCredOrigin || isFrameOriginAuthorizedForCredential(topLiveUrl, boundCredOrigin));
+      let fillRes = topAuthorized
+        ? await winEntry.page.executeJavaScriptInIsolatedWorld(1024, [{ code: makeFillCode(fillPayload) }]).catch(() => ({
+            ok: false, filled: [], skipped: [], detectedFields: {},
+          }))
+        : { ok: false, filled: [], skipped: [], detectedFields: {} };
       const filledSet = new Set(fillRes?.filled || []);
       const detected = { ...(fillRes?.detectedFields || {}) };
       let filledInChildFrame = false;
@@ -2301,9 +2356,22 @@ async function dispatchBrowser(action, args, source, client) {
       const missingPassword = Boolean(fillPayload.password && !filledSet.has('password'));
       const missingTotp = Boolean(fillPayload.totpCode && !filledSet.has('totp'));
       if (missingUsername || missingPassword || missingTotp) {
-        const topo = await winEntry.engine.frameSessions.read().catch(() => null);
-        const childFrames = (topo?.frames || []).filter(f => f && f.parentId && !String(f.url || '').startsWith('chrome-extension://'));
-        for (const frame of childFrames) {
+        const topo = frameTopology || await winEntry.engine.frameSessions.read().catch(() => null);
+        const candidateFrames = explicitFrame
+          ? [explicitFrame]
+          : (topo?.frames || []).filter(f => f && f.parentId && !String(f.url || '').startsWith('chrome-extension://'));
+        const allowedOriginAnchor = boundCredOrigin || topLiveUrl;
+        const authorizedFrames = candidateFrames.filter(f => {
+          if (explicitFrame && !boundCredOrigin) return true;
+          return isFrameOriginAuthorizedForCredential(f.url, allowedOriginAnchor);
+        });
+        if (explicitFrame && !authorizedFrames.length) {
+          throw Object.assign(
+            Error('安全护栏：所选凭据的所属域名与目标 iframe 来源不匹配，已阻止跨站凭据回填。请为该 iframe 域名保存独立凭据后再回填。'),
+            { code: 'credential_frame_origin_mismatch' }
+          );
+        }
+        for (const frame of authorizedFrames) {
           const remainPayload = {
             username: filledSet.has('username') ? '' : fillPayload.username,
             password: filledSet.has('password') ? '' : fillPayload.password,
@@ -2953,9 +3021,6 @@ async function dispatchWindowAction(action, args, source, client, sessionId, ent
     const act = { ...group[0] };
     if (act.type === 'navigate') {
       act.url = webUrl(act.url);
-    }
-    if (act.type === 'readClipboard') {
-      act.readSystemClipboard = () => clipboard.readText();
     }
     if (['navigate', 'reload', 'back'].includes(act.type) && !entry.temporaryProfile && !isBitProfileId(entry.profileId) &&
         chromeProvider?.getInstance(entry.profileId)?.proxyRestartRequired) {

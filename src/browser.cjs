@@ -12,7 +12,97 @@ const { Parser: HtmlParser } = require('htmlparser2');
 const { PageSignals } = require('./page-signals.cjs');
 const { FrameSessions, flattenFrames } = require('./frame-sessions.cjs');
 const { loadWithinDeadline } = require('./navigation-admission.cjs');
-const { extractionOptions, readRows, readArticle, readTable, checkSelector, selectorValue } = require('./dom-read.cjs');
+const { extractionOptions, readRows, readArticle, readTable, checkSelector, checkSelectorGone, selectorValue } = require('./dom-read.cjs');
+
+// Tab-scoped copy capture hook (#H7 / #DB2 / #DB-P1-2):
+// Captures text copied BY THIS TAB (via navigator.clipboard.writeText/write, document.execCommand('copy'), or copy events)
+// into a non-enumerable symbol slot so readClipboard works reliably on offscreen/headless Chrome and NEVER exposes
+// unrelated host desktop OS clipboard contents from other apps or profiles.
+const TAB_CLIPBOARD_HOOK_SOURCE = `(() => {
+  const INSTALLED = Symbol.for('__tm_tab_clip_installed__');
+  const SLOT = Symbol.for('__tm_tab_clip__');
+  if (window[INSTALLED]) return;
+  Object.defineProperty(window, INSTALLED, { value: true, configurable: false, enumerable: false });
+  const MAX_LEN = 16384;
+  const record = (text, source) => {
+    try {
+      const s = typeof text === 'string' ? text : String(text ?? '');
+      if (!s) return;
+      const truncated = s.length > MAX_LEN;
+      window[SLOT] = { text: truncated ? s.slice(0, MAX_LEN) : s, length: s.length, truncated, source, at: Date.now() };
+    } catch {}
+  };
+  const readActiveSelection = () => {
+    try {
+      let el = document.activeElement;
+      for (let d = 0; el && el.shadowRoot && el.shadowRoot.activeElement && d < 12; d++) {
+        el = el.shadowRoot.activeElement;
+      }
+      if (el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA') && typeof el.selectionStart === 'number') {
+        const s = el.value.slice(el.selectionStart, el.selectionEnd);
+        if (s) return s;
+      }
+      const sel = window.getSelection?.()?.toString?.() || '';
+      if (sel) return sel;
+    } catch {}
+    return '';
+  };
+  try {
+    const proto = typeof Clipboard !== 'undefined' && Clipboard.prototype;
+    if (proto && typeof proto.writeText === 'function') {
+      const origWriteText = proto.writeText;
+      proto.writeText = function writeText(text) {
+        record(text, 'clipboard.writeText');
+        return origWriteText.apply(this, arguments);
+      };
+    }
+    if (proto && typeof proto.write === 'function') {
+      const origWrite = proto.write;
+      proto.write = function write(items) {
+        try {
+          if (Array.isArray(items)) {
+            for (const item of items) {
+              if (item && typeof item.getType === 'function' && Array.isArray(item.types) && item.types.includes('text/plain')) {
+                Promise.resolve(item.getType('text/plain')).then(b => b?.text?.()).then(t => { if (t) record(t, 'clipboard.write'); }).catch(() => {});
+              }
+            }
+          }
+        } catch {}
+        return origWrite.apply(this, arguments);
+      };
+    }
+  } catch {}
+  try {
+    if (typeof Document !== 'undefined' && Document.prototype && typeof Document.prototype.execCommand === 'function') {
+      const origExec = Document.prototype.execCommand;
+      Document.prototype.execCommand = function execCommand(cmd) {
+        const isCopy = String(cmd || '').toLowerCase() === 'copy';
+        const selBefore = isCopy ? readActiveSelection() : '';
+        const res = origExec.apply(this, arguments);
+        if (isCopy && selBefore) record(selBefore, 'execCommand.copy');
+        return res;
+      };
+    }
+  } catch {}
+  try {
+    document.addEventListener('copy', (e) => {
+      const cd = e?.clipboardData;
+      if (cd && typeof cd.setData === 'function') {
+        const origSetData = cd.setData.bind(cd);
+        try {
+          cd.setData = (type, data) => {
+            if (String(type || '').toLowerCase() === 'text/plain' || String(type || '').toLowerCase() === 'text') {
+              record(data, 'copy.event');
+            }
+            return origSetData(type, data);
+          };
+        } catch {}
+      }
+      const sel = readActiveSelection();
+      if (sel) record(sel, 'copy.selection');
+    }, true);
+  } catch {}
+})();`;
 const { classifyPageResource, RESOURCE_EVIDENCE_ATTRIBUTES } = require('./page-resources.cjs');
 const { canFocus, measureFocusedCandidates, focusSignature } = require('./focused-find.cjs');
 const { uploadFiles } = require('./file-upload.cjs');
@@ -655,15 +745,17 @@ function previewDownloadedText(filePath) {
     const allLines = raw.split(/\r?\n/);
     const lines = [];
     let chars = 0;
+    let clippedLine = false;
     for (const line of allLines) {
       if (lines.length >= 6) break;
       const clipped = line.slice(0, Math.max(0, 1024 - chars));
+      if (clipped.length < line.length) clippedLine = true;
       if (!clipped && line) break;
       lines.push(clipped);
       chars += clipped.length;
       if (chars >= 1024) break;
     }
-    return { lines, truncated: size > bytesRead || allLines.length > lines.length };
+    return { lines, truncated: size > bytesRead || allLines.length > lines.length || clippedLine };
   } catch {
     return undefined;
   } finally {
@@ -1067,7 +1159,7 @@ function fieldMaskedMatch(expected) {
   return false;
 }
 
-function selectAriaOption(option, change) {
+function selectAriaOption(option, change, scopeMode = 'owned-or-expanded') {
   if (!this.isConnected || this.closest('[inert]') || this.matches(':disabled,[aria-disabled="true"]')) return null;
   const role = (this.getAttribute('role') || '').toLowerCase();
   const root = this.getRootNode();
@@ -1075,24 +1167,43 @@ function selectAriaOption(option, change) {
   const isTriggerLike = role === 'combobox' || role === 'button' ||
     Boolean(this.getAttribute('aria-haspopup')) || this.hasAttribute('aria-expanded') ||
     /dropdown|select|picker/i.test(`${this.tagName || ''} ${typeof this.className === 'string' ? this.className : ''}`);
+  const explicitExpanded = this.getAttribute('aria-expanded');
+  const isExplicitlyCollapsed = explicitExpanded === 'false';
+  const isExplicitlyExpanded = explicitExpanded === 'true';
+  let hasExplicitOwner = false;
   if (role === 'listbox' || role === 'menu') {
     containers.push(this);
+    hasExplicitOwner = true;
   } else {
     const controlled = (this.getAttribute('aria-controls') || this.getAttribute('aria-owns') || '').trim().split(/\s+/u).filter(Boolean);
     for (const id of controlled) {
       const el = root.getElementById?.(id) || this.ownerDocument.getElementById(id);
-      if (el) containers.push(el);
+      if (el) {
+        containers.push(el);
+        hasExplicitOwner = true;
+      }
     }
     if (isTriggerLike) {
       containers.push(this);
-      // Search visible document-level listbox/menu/AngularDart .pane/legacy ul portals (#B11, #H4).
-      const portals = this.ownerDocument.querySelectorAll(
-        '[role="listbox"],[role="menu"],.pane [role="listbox"],.pane [role="menu"],.pane ul,material-select-dropdown-item,.dropdown-menu,[class*="dropdown"] ul,[class*="select-menu"],[class*="popover"] ul'
+      // Only scan document-level portals when:
+      // 1) no explicit aria-controls/aria-owns container was declared, AND
+      // 2) either this trigger was JUST expanded (scopeMode === 'new-portals-only', ignoring pre-existing unrelated menus),
+      //    OR this trigger is ALREADY explicitly expanded (aria-expanded="true", e.g. async autocomplete combobox) (#DB-P2-1).
+      const canScanPortals = !hasExplicitOwner && (
+        scopeMode === 'new-portals-only' ||
+        (scopeMode === 'owned-or-expanded' && isExplicitlyExpanded)
       );
-      for (const p of portals) {
-        if (p.isConnected && !p.closest('[hidden],[inert],[aria-hidden="true"]')) {
-          const r = p.getBoundingClientRect();
-          if (r.width > 0 && r.height > 0) containers.push(p);
+      if (canScanPortals) {
+        const preSet = scopeMode === 'new-portals-only' ? window[Symbol.for('__tm_pre_portals__')] : null;
+        const portals = this.ownerDocument.querySelectorAll(
+          '[role="listbox"],[role="menu"],.pane [role="listbox"],.pane [role="menu"],.pane ul,material-select-dropdown-item,.dropdown-menu,[class*="dropdown"] ul,[class*="select-menu"],[class*="popover"] ul'
+        );
+        for (const p of portals) {
+          if (preSet && preSet.has(p)) continue;
+          if (p.isConnected && !p.closest('[hidden],[inert],[aria-hidden="true"]')) {
+            const r = p.getBoundingClientRect();
+            if (r.width > 0 && r.height > 0) containers.push(p);
+          }
         }
       }
     }
@@ -1169,8 +1280,8 @@ function selectAriaOption(option, change) {
   };
   const enabledOptions = allOptions.filter(isOptionVisible);
   if (!enabledOptions.length) {
-    // Signal caller that a collapsed combobox/dropdown trigger needs expanding before selecting options.
-    if (!change && isTriggerLike && (this.getAttribute('aria-expanded') === 'false' || this.getAttribute('aria-haspopup') || /dropdown|select/i.test(`${this.tagName || ''} ${typeof this.className === 'string' ? this.className : ''}`))) {
+    // Signal caller that a collapsed/unopened combobox/dropdown trigger needs expanding before selecting options.
+    if (!change && scopeMode !== 'new-portals-only' && isTriggerLike && (isExplicitlyCollapsed || !isExplicitlyExpanded)) {
       return { needsExpand: true };
     }
     return null;
@@ -1484,6 +1595,7 @@ class BrowserEngine {
     this.recentRevisions = new Map();
     this.lastObservedRefs = new Set();
     this.actionCounter = 0;
+    this.tabClipboardSessions = new Set();
     this.mutationPending = new Map();
     this.readPending = new Map();
     this.recentMutations = [];
@@ -1555,6 +1667,43 @@ class BrowserEngine {
     this.actionCounter++;
     if (this.actionCounter % 40 !== 0) return;
     void this.command('Runtime.releaseObjectGroup', { objectGroup: 'console' }).catch(() => {});
+  }
+
+  async ensureTabClipboardHook(sessionId = undefined) {
+    const key = sessionId || '__main__';
+    if (!this.tabClipboardSessions.has(key)) {
+      this.tabClipboardSessions.add(key);
+      await this.command('Page.addScriptToEvaluateOnNewDocument', { source: TAB_CLIPBOARD_HOOK_SOURCE }, sessionId).catch(() => {});
+    }
+    await this.command('Runtime.evaluate', { expression: TAB_CLIPBOARD_HOOK_SOURCE, returnByValue: true }, sessionId).catch(() => {});
+  }
+
+  async readTabCapturedClipboard() {
+    await this.ensureTabClipboardHook();
+    const sessions = [undefined];
+    const topo = await this.frameSessions.read().catch(() => null);
+    for (const f of topo?.frames || []) {
+      if (f?.sessionId && !sessions.includes(f.sessionId) && !String(f.url || '').startsWith('chrome-extension://')) {
+        sessions.push(f.sessionId);
+      }
+    }
+    let best = null;
+    for (const sid of sessions) {
+      if (sid) await this.ensureTabClipboardHook(sid);
+      const res = await this.command('Runtime.evaluate', {
+        expression: `(() => {
+          const slot = window[Symbol.for('__tm_tab_clip__')];
+          if (!slot || typeof slot.text !== 'string') return null;
+          return { text: slot.text, length: slot.length || slot.text.length, truncated: Boolean(slot.truncated), source: slot.source || 'tab', at: slot.at || 0 };
+        })()`,
+        returnByValue: true,
+      }, sid).catch(() => null);
+      const val = res?.result?.value;
+      if (val && typeof val.text === 'string' && val.text.length > 0 && (!best || (val.at || 0) >= (best.at || 0))) {
+        best = val;
+      }
+    }
+    return best;
   }
 
   enqueue(run) {
@@ -1970,6 +2119,9 @@ class BrowserEngine {
 
   async observe(options = {}) {
     void this.signals.start();
+    if (!this.nativeDialogs?.current && !this.contents?._openDialog) {
+      void this.ensureTabClipboardHook().catch(() => {});
+    }
     const start = performance.now();
     return this.enqueue(async () => {
       // Never deadlock 30s on Page.getFrameTree if a native JS modal dialog is currently open (#N9).
@@ -2279,6 +2431,13 @@ class BrowserEngine {
     return Boolean(route && await this.pageEval(route.id, checkSelector, [condition.selector, condition.state], route.sessionId));
   }
 
+  async selectorGoneMatches(page, selector, frameIdOpt, targetFrameId) {
+    if (!selector) return true;
+    const frameId = frameIdOpt || targetFrameId || page.frameId;
+    const route = page.framesById?.get(frameId) || (frameId === page.frameId ? { id: frameId, sessionId: page.sessionId } : null);
+    return Boolean(route && await this.pageEval(route.id, checkSelectorGone, [selector], route.sessionId));
+  }
+
   async waitForScene(since, timeoutMs, { watch = false, signal } = {}) {
     const baseline = this.cache.get(since);
     if (!baseline) throw contextError('stale_ref', 'Use a current observe cacheKey to wait for a scene change.');
@@ -2366,7 +2525,7 @@ class BrowserEngine {
               routeFrame = { frameId: frameTree.frame.id };
             }
             const okSel = !condition.selector || await this.selectorMatches(routeFrame, condition);
-            const okGone = !condition.selectorGone || await this.selectorMatches(routeFrame, { selector: condition.selectorGone, state: 'hidden', frameId: condition.frameId });
+            const okGone = !condition.selectorGone || await this.selectorGoneMatches(routeFrame, condition.selectorGone, condition.frameId);
             return okSel && okGone;
           });
           if (matched || performance.now() >= deadline) break;
@@ -2385,7 +2544,7 @@ class BrowserEngine {
           const route = condition.frameId ? page.framesById.get(condition.frameId) : null;
           const text = condition.frameId ? page.textByFrame.get(condition.frameId) || '' : page.text;
           const okSel = await this.selectorMatches(page, condition);
-          const okGone = !condition.selectorGone || await this.selectorMatches(page, { selector: condition.selectorGone, state: 'hidden', frameId: condition.frameId });
+          const okGone = !condition.selectorGone || await this.selectorGoneMatches(page, condition.selectorGone, condition.frameId);
           return (!condition.frameId || Boolean(route)) && downloads.matched &&
             (!condition.url || (route?.url || page.url).includes(condition.url)) &&
             (!condition.text || text.toLowerCase().includes(condition.text)) &&
@@ -2982,19 +3141,41 @@ class BrowserEngine {
                 functionDeclaration: `function () {
                   const vw = window.innerWidth || 1, vh = window.innerHeight || 1;
                   let cur = this;
-                  for (let d = 0; cur && d < 12; d++) {
+                  for (let d = 0; cur && d < 16; d++) {
                     if (cur.nodeType === 1) {
                       const st = getComputedStyle(cur);
                       if (st.position === 'fixed' || st.position === 'sticky') {
                         const r = cur.getBoundingClientRect();
                         const smallFixed = r.width > 0 && r.height > 0 && (r.width * r.height) < (vw * vh * 0.08);
-                        const isEdgeSticky = st.position === 'sticky' && r.width > 0 && r.width < vw * 0.55 &&
-                          (r.left <= vw * 0.35 || r.right >= vw * 0.65);
-                        const stickyEdge = isEdgeSticky ? (r.left <= vw * 0.35 ? 'left' : 'right') : null;
-                        return { smallFixed, stickyEdge, coverWidth: Math.round(r.width) };
+                        if (st.position === 'sticky') {
+                          // Find the enclosing horizontal scroll container so narrow/dual-sticky tables classify left vs right accurately (#DB3).
+                          let sc = cur.assignedSlot || cur.parentElement || cur.getRootNode?.()?.host || null;
+                          let scRect = { left: 0, right: vw, width: vw };
+                          for (let sd = 0; sc && sd < 16; sd++) {
+                            if (sc.nodeType === 1) {
+                              const scSt = getComputedStyle(sc);
+                              if (sc.scrollWidth > sc.clientWidth + 1 && !['hidden', 'visible', 'clip'].includes(scSt.overflowX)) {
+                                scRect = sc.getBoundingClientRect();
+                                break;
+                              }
+                            }
+                            sc = sc.assignedSlot || sc.parentElement || sc.getRootNode?.()?.host || null;
+                          }
+                          const isEdgeSticky = r.width > 0 && r.width < Math.max(vw, scRect.width) * 0.7;
+                          let stickyEdge = null;
+                          if (isEdgeSticky) {
+                            const hasRight = st.right !== 'auto' && st.right !== '';
+                            const hasLeft = st.left !== 'auto' && st.left !== '';
+                            if (hasRight && !hasLeft) stickyEdge = 'right';
+                            else if (hasLeft && !hasRight) stickyEdge = 'left';
+                            else stickyEdge = (r.left - scRect.left) <= (scRect.right - r.right) ? 'left' : 'right';
+                          }
+                          return { smallFixed, stickyEdge, coverWidth: Math.round(r.width) };
+                        }
+                        return { smallFixed, stickyEdge: null, coverWidth: Math.round(r.width) };
                       }
                     }
-                    cur = cur.parentElement || cur.getRootNode?.()?.host || null;
+                    cur = cur.assignedSlot || cur.parentElement || cur.getRootNode?.()?.host || null;
                   }
                   return null;
                 }`,
@@ -3039,8 +3220,10 @@ class BrowserEngine {
         };
 
         if (coverInfo?.stickyEdge) {
-          const step = Math.max(120, (coverInfo.coverWidth || 160) + 36);
-          const deltas = coverInfo.stickyEdge === 'left' ? [-step, -step * 2, step] : [step, step * 2, -step];
+          const step = Math.max(96, (coverInfo.coverWidth || 140) + 28);
+          const deltas = coverInfo.stickyEdge === 'left'
+            ? [-step, -step * 2, step, step * 2]
+            : [step, step * 2, -step, -step * 2];
           for (const deltaX of deltas) {
             const scrolled = await call(function scrollHorizontalAncestor(dx) {
               let cur = this.assignedSlot || this.parentElement || this.getRootNode?.()?.host || null;
@@ -3049,7 +3232,8 @@ class BrowserEngine {
                   const st = getComputedStyle(cur);
                   if (cur.scrollWidth > cur.clientWidth + 1 && !['hidden', 'visible', 'clip'].includes(st.overflowX)) {
                     const beforeX = cur.scrollLeft;
-                    cur.scrollBy(dx, 0);
+                    try { cur.scrollBy({ left: dx, behavior: 'instant' }); } catch { cur.scrollLeft = beforeX + dx; }
+                    if (cur.scrollLeft === beforeX) cur.scrollLeft = beforeX + dx;
                     return cur.scrollLeft !== beforeX;
                   }
                 }
@@ -3204,46 +3388,71 @@ class BrowserEngine {
         if (!changed) throw contextError('not_actionable', 'The selected option changed before it could be applied.');
         return changed;
       }
-      // Fallback for ARIA listbox / combobox controls with role="option" (#B11, #F5).
-      let ariaPre = await call(selectAriaOption, [option, false]);
-      if (ariaPre?.needsExpand) {
-        await call(function expandCombobox() { this.click(); return true; }, [], true);
-        await delay(140);
-        ariaPre = await call(selectAriaOption, [option, false]);
-      }
-      if (!ariaPre || ariaPre.needsExpand) {
-        throw contextError('not_actionable', 'Select one explicit enabled option in a native select or ARIA listbox control.');
-      }
-      await this.checkTargetDocument(target);
-      if (ariaPre.selected) return ariaPre;
-      const ariaChanged = await call(selectAriaOption, [option, true], true);
-      if (ariaChanged?.clicked) onDispatch?.();
-      if (ariaChanged?.selected) return ariaChanged;
-      // Lit / React / Vue Shadow DOM listboxes update aria-selected asynchronously on microtask/rAF (#F5).
-      if (ariaChanged?.clicked) {
-        for (const waitMs of [25, 45, 70, 100, 140, 180]) {
-          await delay(waitMs);
-          const recheck = await call(selectAriaOption, [option, false]).catch(() => null);
-          if (recheck?.selected) {
-            return { ...recheck, selected: true, changed: true };
-          }
-          if (recheck === null) {
-            const containerStillOpen = await call(function isListboxStillOpen() {
-              if (!this.isConnected) return false;
-              if (this.matches?.('[hidden],[inert],[aria-hidden="true"]')) return false;
-              const r = this.getBoundingClientRect?.();
-              if (!r || r.width === 0 || r.height === 0) return false;
-              if (this.getAttribute('aria-expanded') === 'false') return false;
-              return true;
-            }).catch(() => false);
-            if (!containerStillOpen) {
-              return { ...ariaChanged, selected: true, changed: true };
+      // Fallback for ARIA listbox / combobox controls with role="option" (#B11, #F5, #DB-P2-1).
+      let ariaScope = 'owned-or-expanded';
+      let ariaPre = await call(selectAriaOption, [option, false, ariaScope]);
+      let markedPrePortals = false;
+      try {
+        if (ariaPre?.needsExpand) {
+          await call(function snapshotExistingPortals() {
+            const sym = Symbol.for('__tm_pre_portals__');
+            const set = new Set();
+            const portals = this.ownerDocument.querySelectorAll(
+              '[role="listbox"],[role="menu"],.pane [role="listbox"],.pane [role="menu"],.pane ul,material-select-dropdown-item,.dropdown-menu,[class*="dropdown"] ul,[class*="select-menu"],[class*="popover"] ul'
+            );
+            for (const p of portals) {
+              if (p.isConnected && !p.closest('[hidden],[inert],[aria-hidden="true"]')) {
+                const r = p.getBoundingClientRect();
+                if (r.width > 0 && r.height > 0) set.add(p);
+              }
+            }
+            window[sym] = set;
+            return true;
+          }).catch(() => {});
+          markedPrePortals = true;
+          await call(function expandCombobox() { this.click(); return true; }, [], true);
+          await delay(140);
+          ariaScope = 'new-portals-only';
+          ariaPre = await call(selectAriaOption, [option, false, ariaScope]);
+        }
+        if (!ariaPre || ariaPre.needsExpand) {
+          throw contextError('not_actionable', 'Select one explicit enabled option in a native select or ARIA listbox control.');
+        }
+        await this.checkTargetDocument(target);
+        if (ariaPre.selected) return ariaPre;
+        const ariaChanged = await call(selectAriaOption, [option, true, ariaScope], true);
+        if (ariaChanged?.clicked) onDispatch?.();
+        if (ariaChanged?.selected) return ariaChanged;
+        // Lit / React / Vue Shadow DOM listboxes update aria-selected asynchronously on microtask/rAF (#F5).
+        if (ariaChanged?.clicked) {
+          for (const waitMs of [25, 45, 70, 100, 140, 180]) {
+            await delay(waitMs);
+            const recheck = await call(selectAriaOption, [option, false, ariaScope]).catch(() => null);
+            if (recheck?.selected) {
+              return { ...recheck, selected: true, changed: true };
+            }
+            if (recheck === null) {
+              const containerStillOpen = await call(function isListboxStillOpen() {
+                if (!this.isConnected) return false;
+                if (this.matches?.('[hidden],[inert],[aria-hidden="true"]')) return false;
+                const r = this.getBoundingClientRect?.();
+                if (!r || r.width === 0 || r.height === 0) return false;
+                if (this.getAttribute('aria-expanded') === 'false') return false;
+                return true;
+              }).catch(() => false);
+              if (!containerStillOpen) {
+                return { ...ariaChanged, selected: true, changed: true };
+              }
             }
           }
+          throw contextError('not_actionable', 'The selected ARIA option did not become selected after clicking.');
         }
-        throw contextError('not_actionable', 'The selected ARIA option did not become selected after clicking.');
+        throw contextError('not_actionable', 'The selected ARIA option changed before it could be applied.');
+      } finally {
+        if (markedPrePortals) {
+          await call(function clearPrePortals() { delete window[Symbol.for('__tm_pre_portals__')]; return true; }).catch(() => {});
+        }
       }
-      throw contextError('not_actionable', 'The selected ARIA option changed before it could be applied.');
     });
   }
 
@@ -3672,25 +3881,42 @@ class BrowserEngine {
       }
       if (await call(field === 'code-proxy' ? checkCodeEditor : fieldEquals, [text])) return true;
       // #H3: Masked/controlled React input fallback (e.g. Meta Ads "$50.00" currency fields that format or bounce back insertText).
+      // Recheck focus & document before sending destructive/replacement keystrokes so a focus redirect never overwrites a neighbor (#DB-P1-4).
       if (field !== 'code-proxy' && text) {
         if (await call(fieldMaskedMatch, [text])) return true;
         const isRegularInput = await call(function isControlledTextInput() {
-          return this.isConnected && (this.tagName === 'INPUT' || this.tagName === 'TEXTAREA') && (this.type || '').toLowerCase() !== 'password';
+          return this.isConnected && !this.disabled && !this.readOnly &&
+            (this.tagName === 'INPUT' || this.tagName === 'TEXTAREA') && (this.type || '').toLowerCase() !== 'password';
         }).catch(() => false);
         if (isRegularInput) {
-          await call(function focusAndSelectAll() { this.focus(); this.select?.(); return true; }).catch(() => {});
+          const focused = await call(function focusSelectAndVerify() {
+            if (!this.isConnected || this.disabled || this.readOnly) return false;
+            this.focus({ preventScroll: true });
+            const hasFocus = this.getRootNode?.().activeElement === this;
+            if (!hasFocus) return false;
+            try { this.select?.(); } catch {}
+            return this.getRootNode?.().activeElement === this;
+          }).catch(() => false);
+          if (!focused) return false;
+          await this.checkTargetDocument(target);
           const mod = process.platform === 'darwin' ? 4 : 2;
-          await this.command('Input.dispatchKeyEvent', { type: 'rawKeyDown', key: 'a', code: 'KeyA', windowsVirtualKeyCode: 65, modifiers: mod }, sessionId).catch(() => {});
-          await this.command('Input.dispatchKeyEvent', { type: 'keyUp', key: 'a', code: 'KeyA', windowsVirtualKeyCode: 65, modifiers: mod }, sessionId).catch(() => {});
-          await this.command('Input.dispatchKeyEvent', { type: 'rawKeyDown', key: 'Backspace', code: 'Backspace', windowsVirtualKeyCode: 8 }, sessionId).catch(() => {});
-          await this.command('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Backspace', code: 'Backspace', windowsVirtualKeyCode: 8 }, sessionId).catch(() => {});
+          await this.command('Input.dispatchKeyEvent', { type: 'rawKeyDown', key: 'a', code: 'KeyA', windowsVirtualKeyCode: 65, modifiers: mod }, sessionId);
+          await this.command('Input.dispatchKeyEvent', { type: 'keyUp', key: 'a', code: 'KeyA', windowsVirtualKeyCode: 65, modifiers: mod }, sessionId);
+          if (!await call(hasKeyFocus, [false]).catch(() => false)) return false;
+          await this.checkTargetDocument(target);
+          await this.command('Input.dispatchKeyEvent', { type: 'rawKeyDown', key: 'Backspace', code: 'Backspace', windowsVirtualKeyCode: 8 }, sessionId);
+          await this.command('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Backspace', code: 'Backspace', windowsVirtualKeyCode: 8 }, sessionId);
           if (text.length <= 64) {
             for (const ch of text) {
-              await this.command('Input.dispatchKeyEvent', { type: 'keyDown', key: ch, text: ch, unmodifiedText: ch }, sessionId).catch(() => {});
-              await this.command('Input.dispatchKeyEvent', { type: 'keyUp', key: ch }, sessionId).catch(() => {});
+              if (!await call(hasKeyFocus, [false]).catch(() => false)) return false;
+              await this.checkTargetDocument(target);
+              await this.command('Input.dispatchKeyEvent', { type: 'keyDown', key: ch, text: ch, unmodifiedText: ch }, sessionId);
+              await this.command('Input.dispatchKeyEvent', { type: 'keyUp', key: ch }, sessionId);
             }
           } else {
-            await this.command('Input.insertText', { text }, sessionId).catch(() => {});
+            if (!await call(hasKeyFocus, [false]).catch(() => false)) return false;
+            await this.checkTargetDocument(target);
+            await this.command('Input.insertText', { text }, sessionId);
           }
           await delay(40);
           return Boolean(await call(fieldEquals, [text]) || await call(fieldMaskedMatch, [text]));
@@ -3702,7 +3928,7 @@ class BrowserEngine {
 
   async act(options = {}, owner, { formBatch = false } = {}) {
     const run = () => this.nativeDialogs
-      ? this.nativeDialogs.runAction(options, signal => this.runAction(options, signal, formBatch))
+      ? this.nativeDialogs.runAction(options, (signal, armDialogPolicy) => this.runAction(options, signal, formBatch, armDialogPolicy))
       : this.runAction(options, undefined, formBatch);
     const { operationId } = options;
     if (operationId !== undefined) {
@@ -3734,7 +3960,7 @@ class BrowserEngine {
     return run();
   }
 
-  async runAction(options, signal, formBatch = false) {
+  async runAction(options, signal, formBatch = false, armDialogPolicy = null) {
     const start = performance.now();
     return this.enqueue(async () => {
       const { type, ref, text, url, revision, waitFor, direction, amount, match, checked, operationId, key, option } = options;
@@ -3875,32 +4101,33 @@ class BrowserEngine {
           });
         }
 
-        // Explicit one-time OS clipboard read (e.g. after clicking Copy on Cloudflare API Token / GitHub PAT, #H7)
+        // Tab-scoped clipboard read (#H7 / #DB2 / #DB-P1-2):
+        // Reads ONLY text explicitly copied within this authorized tab (never leaks host desktop OS clipboard).
         if (type === 'readClipboard') {
           attempted = dispatched = true;
-          let rawText = '';
-          if (typeof options.readSystemClipboard === 'function') {
-            rawText = String(await options.readSystemClipboard() || '');
-          } else {
-            const clip = await this.command('Runtime.evaluate', {
-              expression: '(async () => { try { return String(await navigator.clipboard.readText() || ""); } catch { return ""; } })()',
-              awaitPromise: true,
-              returnByValue: true,
-            }).catch(() => null);
-            rawText = String(clip?.result?.value || '');
+          const captured = await this.readTabCapturedClipboard();
+          if (!captured) {
+            return finish({
+              ok: false,
+              verified: false,
+              code: 'clipboard_empty_in_tab',
+              clipboard: { text: '', length: 0, truncated: false, scope: 'tab' },
+              error: 'No text has been copied in this tab yet. Click the page Copy button or trigger copy in this tab first.',
+            });
           }
           const maxLen = 16384;
-          const truncated = rawText.length > maxLen;
-          const textOut = truncated ? rawText.slice(0, maxLen) : rawText;
+          const rawText = String(captured.text || '');
+          const truncated = Boolean(captured.truncated) || rawText.length > maxLen;
+          const textOut = rawText.length > maxLen ? rawText.slice(0, maxLen) : rawText;
           return finish({
             ok: true,
             verified: true,
-            clipboard: { text: textOut, length: rawText.length, truncated },
-            feedback: textOut ? 'Read current clipboard text.' : 'Clipboard is currently empty.',
+            clipboard: { text: textOut, length: captured.length || rawText.length, truncated, scope: 'tab', source: captured.source },
+            feedback: 'Read text copied by this tab.',
           });
         }
 
-        // Quick pasteContent without touching OS clipboard (#7, #34, #H6 lossless multiline + Shadow DOM + CDP fallback)
+        // Quick pasteContent without touching OS clipboard (#7, #34, #H6, #DB4, #DB-P2-2)
         if (type === 'pasteContent' && !ref) {
           const fmt = ['html', 'tsv'].includes(options.format) ? options.format : 'text';
           const rawContent = typeof options.content === 'string' ? options.content : (typeof text === 'string' ? text : '');
@@ -3908,23 +4135,43 @@ class BrowserEngine {
           const plain = rawContent;
           const html = fmt === 'html' ? sanitizeHtmlFragment(rawContent) : fmt === 'tsv' ? tsvToHtmlTable(rawContent) : '';
           attempted = dispatched = true;
+          const readActiveEditableExpr = `(() => {
+            const NON_TEXT = new Set(['button','submit','reset','checkbox','radio','file','image','hidden','range','color']);
+            let t = document.activeElement;
+            for (let d = 0; t && t.shadowRoot && t.shadowRoot.activeElement && d < 12; d++) t = t.shadowRoot.activeElement;
+            if (!t || !t.isConnected || t.closest?.('[inert]') || t.matches?.(':disabled,[aria-disabled="true"]')) return { editable: false, text: '' };
+            const isInput = t.tagName === 'TEXTAREA' || (t.tagName === 'INPUT' && !NON_TEXT.has((t.type || 'text').toLowerCase()));
+            const editable = (isInput && !t.readOnly) || Boolean(t.isContentEditable);
+            const curText = isInput ? String(t.value ?? '') : (t.isContentEditable ? String(t.innerText ?? t.textContent ?? '') : '');
+            return { editable, text: curText };
+          })()`;
           const pasted = await this.command('Runtime.evaluate', {
             expression: `((plain, html, fmt) => {
-              let target = document.activeElement || document.body;
+              const NON_TEXT = new Set(['button','submit','reset','checkbox','radio','file','image','hidden','range','color']);
+              let target = document.activeElement;
               for (let d = 0; target && target.shadowRoot && target.shadowRoot.activeElement && d < 12; d++) {
                 target = target.shadowRoot.activeElement;
               }
-              if (!target) return { ok: false };
+              if (!target || !target.isConnected || target.closest?.('[inert]') || target.matches?.(':disabled,[aria-disabled="true"]')) {
+                return { ok: false, code: 'not_editable' };
+              }
+              const isInput = target.tagName === 'TEXTAREA' || (target.tagName === 'INPUT' && !NON_TEXT.has((target.type || 'text').toLowerCase()));
+              const editable = (isInput && !target.readOnly) || Boolean(target.isContentEditable);
+              if (!editable) return { ok: false, code: 'not_editable' };
+              const readVal = () => isInput ? String(target.value ?? '') : String(target.innerText ?? target.textContent ?? '');
+              const beforeText = readVal();
               const dt = new DataTransfer();
               dt.setData('text/plain', plain);
               if (html) dt.setData('text/html', html);
               const ev = new ClipboardEvent('paste', { bubbles: true, composed: true, cancelable: true, clipboardData: dt });
               const notCanceled = target.dispatchEvent(ev);
+              let afterText = readVal();
+              let handledByPage = !notCanceled && (afterText !== beforeText || beforeText === plain);
               let fallbackUsed = false;
               if (notCanceled) {
                 if (html && target.isContentEditable) {
                   fallbackUsed = document.execCommand('insertHTML', false, html);
-                } else if (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA') {
+                } else if (isInput) {
                   const s = target.selectionStart ?? target.value.length;
                   const e = target.selectionEnd ?? target.value.length;
                   target.setRangeText(plain, s, e, 'end');
@@ -3934,24 +4181,45 @@ class BrowserEngine {
                 } else if (target.isContentEditable) {
                   fallbackUsed = document.execCommand('insertText', false, plain);
                 }
+                afterText = readVal();
+                if (fallbackUsed && afterText === beforeText && beforeText !== plain) fallbackUsed = false;
               }
-              return { ok: true, handledByPage: !notCanceled, fallbackUsed, format: fmt };
+              return { ok: true, editable: true, handledByPage, fallbackUsed, beforeText, afterText, format: fmt };
             })(${JSON.stringify(plain)}, ${JSON.stringify(html)}, ${JSON.stringify(fmt)})`,
             returnByValue: true,
           });
-          let resVal = pasted?.result?.value || { ok: false };
-          if (resVal.ok && !resVal.handledByPage && !resVal.fallbackUsed) {
-            // Lossless CDP fallback for CodeMirror 6 / Monaco / custom editors that require native input insertion (#H6).
-            await this.command('Input.insertText', { text: plain }).catch(() => {});
-            resVal = { ...resVal, fallbackUsed: true, cdpInsertText: true };
+          let resVal = pasted?.result?.value || { ok: false, code: 'not_editable' };
+          if (!resVal.ok || !resVal.editable) {
+            return finish({
+              ok: false,
+              verified: false,
+              code: 'not_editable',
+              error: 'pasteContent requires an editable focused input, textarea, or contenteditable target.',
+            });
+          }
+          if (!resVal.handledByPage && !resVal.fallbackUsed) {
+            // Lossless CDP fallback for CodeMirror 6 / Monaco / editors that swallow synthetic paste without inserting (#H6, #DB4, #DB-P2-2).
+            const focusCheck = await this.command('Runtime.evaluate', { expression: readActiveEditableExpr, returnByValue: true }).catch(() => null);
+            if (!focusCheck?.result?.value?.editable) {
+              return finish({ ok: false, verified: false, code: 'not_editable', error: 'Editable focus moved before native paste fallback.' });
+            }
+            await this.command('Input.insertText', { text: plain });
+            const postCheck = await this.command('Runtime.evaluate', { expression: readActiveEditableExpr, returnByValue: true }).catch(() => null);
+            const postText = String(postCheck?.result?.value?.text ?? '');
+            const cdpConfirmed = postText !== resVal.beforeText || (resVal.beforeText === plain && postText === plain);
+            resVal = { ok: cdpConfirmed, handledByPage: false, fallbackUsed: cdpConfirmed, cdpInsertText: cdpConfirmed, format: fmt };
+          } else {
+            resVal = { ok: true, handledByPage: resVal.handledByPage, fallbackUsed: resVal.fallbackUsed, format: fmt };
           }
           const afterPaste = await this.readCurrent(false, false, options.frameId).catch(() => null);
+          const pasteVerified = Boolean(resVal.handledByPage || resVal.fallbackUsed);
           return finish({
-            ok: Boolean(resVal.ok),
-            verified: Boolean(resVal.handledByPage || resVal.fallbackUsed),
+            ok: pasteVerified,
+            verified: pasteVerified,
+            ...(!pasteVerified ? { code: 'paste_unconfirmed', error: 'The editor did not accept the pasted content.' } : {}),
             paste: resVal,
             ...(afterPaste ? { revision: afterPaste.revision, snapshot: this.snapshot(afterPaste, { scope: options.scope, limit: options.limit, frameId: options.frameId, geometry: options.geometry }) } : {}),
-            feedback: 'Dispatched isolated synthetic paste without touching OS clipboard.',
+            feedback: pasteVerified ? 'Dispatched isolated synthetic paste without touching OS clipboard.' : 'Paste was dispatched, but the editable target did not change.',
           });
         }
 
@@ -4076,17 +4344,25 @@ class BrowserEngine {
             if (!textEvidence) return false;
           }
           const okSel = await this.selectorMatches(page, condition, refFrame);
-          const okGone = !condition.selectorGone || await this.selectorMatches(page, { selector: condition.selectorGone, state: 'hidden', frameId: condition.frameId }, refFrame);
+          const okGone = !condition.selectorGone || await this.selectorGoneMatches(page, condition.selectorGone, condition.frameId, refFrame);
           return (!condition.frameId || Boolean(route)) && downloads.matched
             && (!condition.text || target?.record || content.toLowerCase().includes(condition.text))
             && (!condition.textGone || !content.toLowerCase().includes(condition.textGone))
             && (!condition.url || (route?.url || page.url).includes(condition.url))
             && okSel && okGone;
         };
+        const isDisappearanceOnly = Boolean(
+          explicit &&
+          (condition.textGone || condition.selectorGone || ['hidden', 'detached'].includes(condition.state)) &&
+          !condition.text && !condition.url && !condition.download && !condition.response &&
+          !condition.openedWindow && !condition.targetText &&
+          !(condition.selector && !['hidden', 'detached'].includes(condition.state))
+        );
         // A parked tab's visible input lease restores the same viewport used
         // for its screenshot. Compare revisions after acquiring that surface.
         if (visualPointer) releaseSurface = await this.nativeSurface?.();
         await this.signals.start();
+        await this.ensureTabClipboardHook();
         const last = this.currentRevision;
         beforeSignals = this.signals.version;
         if (type === 'click' && ref && !match && explicit && !condition.url && !options.geometry) {
@@ -4226,38 +4502,108 @@ class BrowserEngine {
             const plain = rawContent;
             const html = fmt === 'html' ? sanitizeHtmlFragment(rawContent) : fmt === 'tsv' ? tsvToHtmlTable(rawContent) : '';
             attempted = dispatched = true;
-            let pasted = await this.withNode(target, call => call(function syntheticPaste(p, h, f) {
-              this.focus?.({ preventScroll: false });
-              const dt = new DataTransfer();
-              dt.setData('text/plain', p);
-              if (h) dt.setData('text/html', h);
-              const ev = new ClipboardEvent('paste', { bubbles: true, composed: true, cancelable: true, clipboardData: dt });
-              const notCanceled = this.dispatchEvent(ev);
-              let fallbackUsed = false;
-              if (notCanceled) {
-                if (h && this.isContentEditable) fallbackUsed = document.execCommand('insertHTML', false, h);
-                else if (this.tagName === 'INPUT' || this.tagName === 'TEXTAREA') {
-                  const s = this.selectionStart ?? this.value.length;
-                  const e = this.selectionEnd ?? this.value.length;
-                  this.setRangeText(p, s, e, 'end');
-                  this.dispatchEvent(new InputEvent('input', { bubbles: true, composed: true, inputType: 'insertFromPaste', data: p }));
-                  this.dispatchEvent(new Event('change', { bubbles: true, composed: true }));
-                  fallbackUsed = true;
-                } else if (this.isContentEditable) fallbackUsed = document.execCommand('insertText', false, p);
+            let pasted = await this.withNode(target, async call => {
+              const first = await call(function syntheticPaste(p, h, f) {
+                const NON_TEXT = new Set(['button', 'submit', 'reset', 'checkbox', 'radio', 'file', 'image', 'hidden', 'range', 'color']);
+                if (!this.isConnected || this.closest?.('[inert]') || this.matches?.(':disabled,[aria-disabled="true"]')) {
+                  return { ok: false, code: 'not_editable' };
+                }
+                const isEditableNode = el => {
+                  if (!el || !el.isConnected || el.closest?.('[inert]') || el.matches?.(':disabled,[aria-disabled="true"]')) return false;
+                  const isInp = el.tagName === 'TEXTAREA' || (el.tagName === 'INPUT' && !NON_TEXT.has((el.type || 'text').toLowerCase()));
+                  return (isInp && !el.readOnly) || Boolean(el.isContentEditable);
+                };
+                this.focus?.({ preventScroll: false });
+                let dest = this;
+                if (!isEditableNode(dest)) {
+                  let active = document.activeElement;
+                  for (let d = 0; active && active.shadowRoot && active.shadowRoot.activeElement && d < 12; d++) {
+                    active = active.shadowRoot.activeElement;
+                  }
+                  if (active && (this.contains(active) || active.getRootNode?.()?.host === this) && isEditableNode(active)) {
+                    dest = active;
+                  } else {
+                    return { ok: false, code: 'not_editable' };
+                  }
+                }
+                const isInput = dest.tagName === 'TEXTAREA' || (dest.tagName === 'INPUT' && !NON_TEXT.has((dest.type || 'text').toLowerCase()));
+                const readVal = () => isInput ? String(dest.value ?? '') : String(dest.innerText ?? dest.textContent ?? '');
+                const beforeText = readVal();
+                const dt = new DataTransfer();
+                dt.setData('text/plain', p);
+                if (h) dt.setData('text/html', h);
+                const ev = new ClipboardEvent('paste', { bubbles: true, composed: true, cancelable: true, clipboardData: dt });
+                const notCanceled = dest.dispatchEvent(ev);
+                let afterText = readVal();
+                let handledByPage = !notCanceled && (afterText !== beforeText || beforeText === p);
+                let fallbackUsed = false;
+                if (notCanceled) {
+                  if (h && dest.isContentEditable) fallbackUsed = document.execCommand('insertHTML', false, h);
+                  else if (isInput) {
+                    const s = dest.selectionStart ?? dest.value.length;
+                    const e = dest.selectionEnd ?? dest.value.length;
+                    dest.setRangeText(p, s, e, 'end');
+                    dest.dispatchEvent(new InputEvent('input', { bubbles: true, composed: true, inputType: 'insertFromPaste', data: p }));
+                    dest.dispatchEvent(new Event('change', { bubbles: true, composed: true }));
+                    fallbackUsed = true;
+                  } else if (dest.isContentEditable) fallbackUsed = document.execCommand('insertText', false, p);
+                  afterText = readVal();
+                  if (fallbackUsed && afterText === beforeText && beforeText !== p) fallbackUsed = false;
+                }
+                return { ok: true, editable: true, handledByPage, fallbackUsed, beforeText, afterText, format: f };
+              }, [plain, html, fmt]);
+              if (!first?.ok || !first.editable) return first;
+              if (!first.handledByPage && !first.fallbackUsed) {
+                const stillFocused = await call(function verifyEditableFocus() {
+                  const NON_TEXT = new Set(['button', 'submit', 'reset', 'checkbox', 'radio', 'file', 'image', 'hidden', 'range', 'color']);
+                  let active = document.activeElement;
+                  for (let d = 0; active && active.shadowRoot && active.shadowRoot.activeElement && d < 12; d++) {
+                    active = active.shadowRoot.activeElement;
+                  }
+                  if (!active || !active.isConnected) return false;
+                  const isInp = active.tagName === 'TEXTAREA' || (active.tagName === 'INPUT' && !NON_TEXT.has((active.type || 'text').toLowerCase()));
+                  return (isInp && !active.readOnly) || Boolean(active.isContentEditable);
+                }).catch(() => false);
+                if (!stillFocused) return { ok: false, code: 'not_editable' };
+                await this.checkTargetDocument(target);
+                await this.command('Input.insertText', { text: plain }, target.sessionId);
+                const postText = await call(function readAfterCdpPaste() {
+                  const NON_TEXT = new Set(['button', 'submit', 'reset', 'checkbox', 'radio', 'file', 'image', 'hidden', 'range', 'color']);
+                  let dest = this;
+                  const isInpSelf = dest.tagName === 'TEXTAREA' || (dest.tagName === 'INPUT' && !NON_TEXT.has((dest.type || 'text').toLowerCase()));
+                  if (!isInpSelf && !dest.isContentEditable) {
+                    let active = document.activeElement;
+                    for (let d = 0; active && active.shadowRoot && active.shadowRoot.activeElement && d < 12; d++) {
+                      active = active.shadowRoot.activeElement;
+                    }
+                    if (active) dest = active;
+                  }
+                  const isInp = dest.tagName === 'TEXTAREA' || (dest.tagName === 'INPUT' && !NON_TEXT.has((dest.type || 'text').toLowerCase()));
+                  return isInp ? String(dest.value ?? '') : String(dest.innerText ?? dest.textContent ?? '');
+                }).catch(() => '');
+                const cdpConfirmed = postText !== first.beforeText || (first.beforeText === plain && postText === plain);
+                return { ok: cdpConfirmed, editable: true, handledByPage: false, fallbackUsed: cdpConfirmed, cdpInsertText: cdpConfirmed, format: fmt };
               }
-              return { ok: true, handledByPage: !notCanceled, fallbackUsed, format: f };
-            }, [plain, html, fmt]));
-            if (pasted?.ok && !pasted.handledByPage && !pasted.fallbackUsed) {
-              await this.command('Input.insertText', { text: plain }, target.sessionId).catch(() => {});
-              pasted = { ...pasted, fallbackUsed: true, cdpInsertText: true };
+              return { ok: true, editable: true, handledByPage: first.handledByPage, fallbackUsed: first.fallbackUsed, format: fmt };
+            });
+            if (!pasted?.editable) {
+              return finish({
+                ok: false,
+                verified: false,
+                code: 'not_editable',
+                error: 'pasteContent requires an editable input, textarea, or contenteditable target.',
+              });
             }
             const afterPaste = await this.readCurrent(false, false, before.scopedFrameId).catch(() => null);
+            const pasteVerified = Boolean(pasted?.handledByPage || pasted?.fallbackUsed);
+            const { editable: _ed, ...publicPaste } = pasted;
             return finish({
-              ok: Boolean(pasted?.ok),
-              verified: Boolean(pasted?.handledByPage || pasted?.fallbackUsed),
-              paste: pasted,
+              ok: pasteVerified,
+              verified: pasteVerified,
+              ...(!pasteVerified ? { code: 'paste_unconfirmed', error: 'The editor did not accept the pasted content.' } : {}),
+              paste: publicPaste,
               ...(afterPaste ? { revision: afterPaste.revision, snapshot: this.snapshot(afterPaste, { ...snapshotOptions, since: options.fullAfter ? undefined : options.since || baseline.cacheKey }) } : {}),
-              feedback: 'Dispatched isolated synthetic paste onto target.',
+              feedback: pasteVerified ? 'Dispatched isolated synthetic paste onto target.' : 'Paste was dispatched, but the editable target did not change.',
             });
           }
           if (selectingFiles) {
@@ -4341,12 +4687,15 @@ class BrowserEngine {
           boundField = field.name || condition.targetField;
         }
         const alreadyMatched = explicit && await matches(before, liveBefore);
+        // For disappearance-only waitFor (e.g. click Save -> spinner appears -> spinner disappears),
+        // initial absence means we must wait for post-dispatch appearance followed by disappearance (#DB-P2-3).
+        const waitAppearThenDisappear = Boolean(isDisappearanceOnly && alreadyMatched);
         if (condition.targetText && alreadyMatched) {
           return finish({ ok: true, verified: true, state: 'already_satisfied', changed: false,
             target: resolvedMatch,
             feedback: 'The target row already has the requested state.', snapshot: baseline });
         }
-        if (match && alreadyMatched) return finish({ ok: false, verified: false, code: 'condition_already_present',
+        if (match && alreadyMatched && !waitAppearThenDisappear) return finish({ ok: false, verified: false, code: 'condition_already_present',
           error: 'The expected condition is already present. Inspect the state before clicking.', target: resolvedMatch });
         const storedAction = operationId && this.actionReceipts.get(operationId);
         if (storedAction && liveBefore) {
@@ -4377,6 +4726,7 @@ class BrowserEngine {
         let initialScroll, scrollFrame, wheelRoute, wheelBefore;
         let beforeOverlaysCount = 0;
         let verified = false;
+        // Arm dialogAction policy ONLY right before verified input dispatch (never before ref/stale validation, #DB-P1-3).
         if (visualPointer) {
           if (type === 'clickAt') {
             const preOv = await this.pageEval(before.frameId, detectCoveringOverlays, [], undefined).catch(() => null);
@@ -4391,32 +4741,34 @@ class BrowserEngine {
             wheelBefore = await this.pageEval(route.frameId, scrollChain, [route.point], route.sessionId).catch(() => null);
             await this.visualPoints(options, before.revision);
             attempted = dispatched = true;
+            armDialogPolicy?.();
             await this.command('Input.dispatchMouseEvent', { ...route.point, type: 'mouseWheel',
               deltaX: options.deltaX ?? 0, deltaY: options.deltaY ?? 0 }, route.sessionId);
           } else {
             await sendPointer((method, params) => this.command(method, params, route.sessionId), type, route.point, {
-              to, onDispatch: () => { attempted = dispatched = true; markPopupInput(); }, beforeRepeat: () => this.visualPoints(options, before.revision),
+              to, onDispatch: () => { attempted = dispatched = true; armDialogPolicy?.(); markPopupInput(); }, beforeRepeat: () => this.visualPoints(options, before.revision),
             });
           }
           verified = type === 'hoverAt';
         } else if (editsFocus) {
-          verified = await this.editFocus(options, () => { attempted = dispatched = true; }, signal);
+          verified = await this.editFocus(options, () => { attempted = dispatched = true; armDialogPolicy?.(); }, signal);
         } else if (type === 'press') {
           const frame = before.framesById.get(options.frameId || before.frameId);
           if (!target && !frame) throw contextError('frame_unavailable', 'The requested keyboard frame is no longer available.');
           attempted = true;
+          armDialogPolicy?.();
           verified = await this.press(target || { document: documentKey(frame), sessionId: frame.sessionId }, key, markPopupInput);
         } else if (type === 'selectOption') {
           attempted = true;
-          selection = await this.selectOption(target, option, () => { dispatched = true; });
+          selection = await this.selectOption(target, option, () => { dispatched = true; armDialogPolicy?.(); });
           verified = selection.selected;
         } else if (target) {
           attempted = true;
           const liveCheck = liveBefore && { identity: rowIdentity(liveBefore), expected: condition.targetText,
             field: boundField, previous: stateField(liveBefore, boundField)?.value };
-          verified = type === 'fill' ? await this.fill(target, text, nativeInput)
+          verified = type === 'fill' ? (armDialogPolicy?.(), await this.fill(target, text, nativeInput))
             : await this.click(target, nativeInput, priorChecked, liveCheck, type === 'hover', type,
-              type === 'click' || alternatePointer ? () => { dispatched = true; markPopupInput(); } : undefined,
+              type === 'click' || alternatePointer ? () => { dispatched = true; armDialogPolicy?.(); markPopupInput(); } : undefined,
               modifierMask(options.modifiers), () => { clickScrolled = true; });
           if (verified?.alreadySatisfied) {
             rowAfter = recordFields(verified.row);
@@ -4427,14 +4779,17 @@ class BrowserEngine {
         } else if (type === 'navigate') {
           const destination = originUrl(url);
           attempted = true;
+          armDialogPolicy?.();
           await loadWithinDeadline(this.contents, destination, options.timeoutMs);
           verified = true;
         } else if (type === 'back') {
           if (!this.contents.navigationHistory.canGoBack()) throw contextError('no_history', 'No previous page is available.');
           attempted = true;
+          armDialogPolicy?.();
           this.contents.navigationHistory.goBack();
         } else if (type === 'reload') {
           attempted = true;
+          armDialogPolicy?.();
           const reloadRequestedAt = performance.now();
           const reloadWait = typeof this.contents.once === 'function' ? new Promise(resolve => {
             const timer = setTimeout(() => { cleanup(); resolve(); }, 5000);
@@ -4586,8 +4941,19 @@ class BrowserEngine {
           }
           return false;
         };
-        const confirmed = async () => await matches(after) && (!alreadyMatched || (type === 'fill' && verified)
-          || (['navigate', 'back', 'reload'].includes(type) && newDocument()));
+        let sawDisappearanceTargetPresent = !waitAppearThenDisappear;
+        const confirmed = async () => {
+          const nowMatched = await matches(after);
+          if (waitAppearThenDisappear) {
+            if (!nowMatched) {
+              sawDisappearanceTargetPresent = true;
+              return false;
+            }
+            return sawDisappearanceTargetPresent;
+          }
+          return nowMatched && (!alreadyMatched || (type === 'fill' && verified)
+            || (['navigate', 'back', 'reload'].includes(type) && newDocument()));
+        };
         const priorModals = new Set(before.elements.filter(entry => isVisibleDialog(entry) && entry.data.state?.modal === true)
           .map(entry => entry.data.ref));
         const newModal = () => after.elements.find(entry => isVisibleDialog(entry) && entry.data.state?.modal === true && !priorModals.has(entry.data.ref));
@@ -4623,7 +4989,7 @@ class BrowserEngine {
           return true;
         };
         let outcome = await readOutcome();
-        const conditionCanVerify = (!alreadyMatched || Boolean(closingDialog) ||
+        const conditionCanVerify = (!alreadyMatched || waitAppearThenDisappear || Boolean(closingDialog) ||
           ['fill', 'navigate', 'back', 'reload'].includes(type)) &&
           (explicit || type === 'wheelAt' || (!visualPointer && !alternatePointer && !editsFocus));
         const maxWriteDeadline = Math.max(deadline, performance.now() + 2600);
@@ -4635,7 +5001,8 @@ class BrowserEngine {
           }
           const now = performance.now();
           if (now >= extendedDeadline) break;
-          await this.signals.wait(version, Math.min(this.signals.ready ? 350 : 100, extendedDeadline - now), signal);
+          const pollSlice = waitAppearThenDisappear && !sawDisappearanceTargetPresent ? 60 : (this.signals.ready ? 350 : 100);
+          await this.signals.wait(version, Math.min(pollSlice, extendedDeadline - now), signal);
           version = this.signals.version;
           after = await this.readCurrent(false, false, before.scopedFrameId);
           modal = newModal();

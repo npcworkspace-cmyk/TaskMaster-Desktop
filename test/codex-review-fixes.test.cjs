@@ -565,6 +565,7 @@ test('Live Chrome 158 E2E: P1-5, P1-6, P1-10, P2-2, P2-3, P2-11, P2-12, P2-13, P
     assert.equal(cap.marks.some(m => m.name === 'Outside Crop'), false, 'Out-of-crop buttons must be excluded from marks');
 
     // P2-17: operationId conflict detects changed pasteContent content / format and click modifiers
+    await page.sendCommand('Runtime.evaluate', { expression: 'document.getElementById("editor").focus()', returnByValue: true });
     const opPaste1 = await engine.act({ type: 'pasteContent', content: 'first', format: 'text', operationId: 'op-paste-1' });
     assert.equal(opPaste1.ok, true);
     const opPasteConflict = await engine.act({ type: 'pasteContent', content: 'second', format: 'text', operationId: 'op-paste-1' });

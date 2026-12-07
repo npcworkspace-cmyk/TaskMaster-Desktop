@@ -108,6 +108,42 @@ function checkSelector(selector, state) {
   return state === 'hidden' ? !visible : visible;
 }
 
+// Verify EVERY matching element (across document and open Shadow DOM) is absent or invisible (#DB-P2-4).
+function checkSelectorGone(selector) {
+  const isVisibleEl = el => {
+    if (!el || !el.isConnected) return false;
+    let cur = el;
+    for (let d = 0; cur && d < 24; d++) {
+      if (cur.nodeType === 1) {
+        if (cur.matches?.('[hidden],[inert],[aria-hidden="true"]')) return false;
+        const st = getComputedStyle(cur);
+        if (st.display === 'none' || st.visibility === 'hidden' || Number(st.opacity) === 0) return false;
+      }
+      cur = cur.assignedSlot || cur.parentElement || cur.getRootNode?.()?.host || null;
+    }
+    const r = el.getBoundingClientRect();
+    return Boolean(r.width > 0 && r.height > 0);
+  };
+  const roots = [document];
+  const seenRoots = new Set([document]);
+  for (let i = 0; i < roots.length && roots.length < 512; i++) {
+    const root = roots[i];
+    let matches = [];
+    try { matches = root.querySelectorAll(selector); } catch { return false; }
+    for (const el of matches) {
+      if (isVisibleEl(el)) return false;
+    }
+    const all = root.querySelectorAll ? root.querySelectorAll('*') : [];
+    for (const node of all) {
+      if (node.shadowRoot && !seenRoots.has(node.shadowRoot)) {
+        seenRoots.add(node.shadowRoot);
+        roots.push(node.shadowRoot);
+      }
+    }
+  }
+  return true;
+}
+
 // Selector-free Readability-style clean Markdown article extractor (#M8, pierces open Shadow DOM & <slot> #F8).
 function readArticle({ maxChars = 24000 } = {}) {
   const skipTags = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'SVG', 'CANVAS', 'IFRAME', 'NAV', 'FOOTER', 'ASIDE', 'HEADER', 'TEMPLATE', 'BUTTON', 'INPUT', 'TEXTAREA', 'SELECT']);
@@ -352,4 +388,4 @@ function readTable({ selector = '', offset = 0, limit = 100 } = {}) {
   return { mode: 'table', headers, rows, count: dataRows.length, next: next < dataRows.length ? next : null };
 }
 
-module.exports = { extractionOptions, readRows, readArticle, readTable, checkSelector, selectorValue };
+module.exports = { extractionOptions, readRows, readArticle, readTable, checkSelector, checkSelectorGone, selectorValue };

@@ -232,20 +232,18 @@ class NativeDialogs {
     const policy = options?.dialogAction === 'accept'
       ? { accept: true, promptText: typeof options.promptText === 'string' ? options.promptText.slice(0, 500) : '', handled: [] }
       : null;
-    if (this.current) {
-      if (policy?.accept && dialogTypes.has(this.current.info.type)) {
-        const prev = this.current;
-        const pText = prev.info.type === 'prompt' ? policy.promptText : '';
-        policy.handled.push({ ...prev.info, state: 'accepted', ...(pText ? { promptText: pText } : {}) });
-        await this.accept(prev, pText);
-      } else {
-        return receipt(this.current, false);
-      }
-    }
+    // Never auto-accept a pre-existing dialog that predates the requested action (#DB-P1-3).
+    if (this.current) return receipt(this.current, false);
     this.clear();
     this.running++;
     const prevPolicy = this.activeDialogPolicy;
-    this.activeDialogPolicy = policy;
+    let policyArmed = false;
+    const armDialogPolicy = () => {
+      if (policy && !policyArmed && !interruption.signal.aborted) {
+        policyArmed = true;
+        this.activeDialogPolicy = policy;
+      }
+    };
     const interruption = new AbortController();
     let opened;
     const notice = Promise.withResolvers();
@@ -257,7 +255,7 @@ class NativeDialogs {
     this.waiters.add(onDialog);
     const work = Promise.resolve().then(async () => {
       if (this.promptBinding) await Promise.all([...this.promptSessions.keys()].map(sessionId => this.preparePromptSession(sessionId)));
-      return perform(interruption.signal);
+      return perform(interruption.signal, armDialogPolicy);
     }).finally(() => {
       this.running--;
       if (this.activeDialogPolicy === policy) this.activeDialogPolicy = prevPolicy;
