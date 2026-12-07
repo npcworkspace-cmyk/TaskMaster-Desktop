@@ -163,8 +163,50 @@ async function captureRegion({ engine, options = {} }) {
     });
     const injectExpr = `((crop) => {
       document.getElementById('__tm_som_overlay__')?.remove();
-      const sel = 'button,a[href],input:not([type="hidden"]),select,textarea,[role="button"],[role="link"],[role="textbox"],[role="checkbox"],[role="tab"],[role="menuitem"],[role="combobox"]';
-      const nodes = Array.from(document.querySelectorAll(sel));
+      const semanticSel = 'button,a[href],input:not([type="hidden"]),select,textarea,[role="button"],[role="link"],[role="textbox"],[role="checkbox"],[role="switch"],[role="radio"],[role="tab"],[role="menuitem"],[role="option"],[role="combobox"],[role="listbox"]';
+
+      function deepElementFromPoint(x, y) {
+        let el = document.elementFromPoint(x, y);
+        for (let depth = 0; el && el.shadowRoot && depth < 12; depth++) {
+          const inner = el.shadowRoot.elementFromPoint(x, y);
+          if (!inner || inner === el) break;
+          el = inner;
+        }
+        return el;
+      }
+
+      function hitBelongsTo(hit, target) {
+        for (let node = hit, depth = 0; node && depth < 64; depth++) {
+          if (node === target) return true;
+          node = node.assignedSlot || node.parentNode || (node.nodeType === 11 ? node.host : null);
+        }
+        return false;
+      }
+
+      function collectNodes(root, out = [], depth = 0) {
+        if (!root || depth > 12 || out.length > 800) return out;
+        const all = root.querySelectorAll ? root.querySelectorAll('*') : [];
+        for (const el of all) {
+          if (out.length > 800) break;
+          if (el.id === '__tm_som_overlay__') continue;
+          const isSemantic = el.matches && el.matches(semanticSel);
+          let isHeuristic = false;
+          if (!isSemantic && el.hasAttribute && el.hasAttribute('tabindex')) {
+            const ti = Number.parseInt(el.getAttribute('tabindex'), 10);
+            if (Number.isInteger(ti) && ti >= 0 && !el.querySelector(semanticSel)) {
+              const st = getComputedStyle(el);
+              if (st.cursor === 'pointer' && (el.innerText || el.getAttribute('aria-label') || '').trim()) {
+                isHeuristic = true;
+              }
+            }
+          }
+          if (isSemantic || isHeuristic) out.push(el);
+          if (el.shadowRoot) collectNodes(el.shadowRoot, out, depth + 1);
+        }
+        return out;
+      }
+
+      const nodes = collectNodes(document);
       const host = document.createElement('div');
       host.id = '__tm_som_overlay__';
       host.style.cssText = 'position:fixed;inset:0;pointer-events:none;z-index:2147483647;overflow:hidden;';
@@ -182,7 +224,18 @@ async function captureRegion({ engine, options = {} }) {
         const iy2 = Math.min(r.bottom, cBottom);
         if (ix2 - ix1 < 2 || iy2 - iy1 < 2) continue;
         const st = getComputedStyle(el);
-        if (st.visibility === 'hidden' || st.display === 'none' || Number(st.opacity) === 0) continue;
+        if (st.visibility === 'hidden' || st.display === 'none' || Number(st.opacity) === 0 || st.pointerEvents === 'none') continue;
+        // Filter occluded background controls behind modals/backdrops via Shadow-piercing hit test (#B10).
+        const samplePoints = [
+          [(ix1 + ix2) / 2, (iy1 + iy2) / 2],
+          [ix1 + (ix2 - ix1) * 0.25, (iy1 + iy2) / 2],
+          [ix1 + (ix2 - ix1) * 0.75, (iy1 + iy2) / 2],
+        ];
+        const visibleHit = samplePoints.find(([px, py]) => {
+          const hit = deepElementFromPoint(px, py);
+          return hit && (hitBelongsTo(hit, el) || hitBelongsTo(el, hit));
+        });
+        if (!visibleHit) continue;
         const mark = marks.length + 1;
         const badge = document.createElement('div');
         badge.textContent = String(mark);
@@ -190,7 +243,7 @@ async function captureRegion({ engine, options = {} }) {
           'px;background:#dc2626;color:#fff;font:700 11px/1 monospace;padding:2px 4px;border-radius:3px;box-shadow:0 1px 2px rgba(0,0,0,.45);';
         host.appendChild(badge);
         const name = (el.getAttribute('aria-label') || el.innerText || el.getAttribute('placeholder') || el.getAttribute('name') || '').replace(/\\s+/g, ' ').trim().slice(0, 60);
-        const role = el.getAttribute('role') || el.tagName.toLowerCase();
+        const role = el.getAttribute('role') || (el.matches && el.matches(semanticSel) ? el.tagName.toLowerCase() : 'button');
         marks.push({
           mark, role, name,
           rect: { x: Math.round(r.left), y: Math.round(r.top), width: Math.round(r.width), height: Math.round(r.height) },

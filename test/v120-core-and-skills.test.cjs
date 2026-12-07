@@ -1,0 +1,601 @@
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const fsp = require('node:fs/promises');
+const http = require('node:http');
+const os = require('node:os');
+const path = require('node:path');
+const { createDeflateRaw } = require('node:zlib');
+const { Readable } = require('node:stream');
+const { spawn } = require('node:child_process');
+
+const { BrowserEngine } = require('../src/browser.cjs');
+const { captureRegion } = require('../src/visual.cjs');
+const { projectBrowserResponse } = require('../src/browser-response.cjs');
+const { NativeChromeProvider } = require('../src/chrome-runtime.cjs');
+const { BitBrowserProvider } = require('../src/bitbrowser-provider.cjs');
+const {
+  generateTotp,
+  loadProfileCredentials,
+  originMatchScore,
+  fillLoginFieldsInDocument,
+} = require('../src/profile-credentials.cjs');
+const {
+  openSiteSkills,
+  buildSampleSkillTemplate,
+  domainMatches,
+} = require('../src/site-skills.cjs');
+const { startGateway } = require('../src/gateway.cjs');
+const { makeClient, toolsFor, serveMcp } = require('../tools/taskmaster.cjs');
+
+// Minimal pure-Node ZIP builder (STORE method, valid CRC32) for testing .zip Site Skill import & Zip-Slip rejection
+function crc32(buf) {
+  let c = 0xffffffff;
+  for (let i = 0; i < buf.length; i++) {
+    c ^= buf[i];
+    for (let j = 0; j < 8; j++) c = (c >>> 1) ^ (0xedb88320 & -(c & 1));
+  }
+  return (c ^ 0xffffffff) >>> 0;
+}
+
+function buildZipBuffer(entries) {
+  const locals = [];
+  const centrals = [];
+  let offset = 0;
+  for (const { name, content } of entries) {
+    const nameBuf = Buffer.from(name, 'utf8');
+    const dataBuf = Buffer.isBuffer(content) ? content : Buffer.from(String(content), 'utf8');
+    const crc = crc32(dataBuf);
+    const local = Buffer.alloc(30 + nameBuf.length);
+    local.writeUInt32LE(0x04034b50, 0);
+    local.writeUInt16LE(20, 4);
+    local.writeUInt16LE(0, 6);
+    local.writeUInt16LE(0, 8); // store
+    local.writeUInt32LE(crc, 14);
+    local.writeUInt32LE(dataBuf.length, 18);
+    local.writeUInt32LE(dataBuf.length, 22);
+    local.writeUInt16LE(nameBuf.length, 26);
+    local.writeUInt16LE(0, 28);
+    nameBuf.copy(local, 30);
+
+    const central = Buffer.alloc(46 + nameBuf.length);
+    central.writeUInt32LE(0x02014b50, 0);
+    central.writeUInt16LE(20, 4);
+    central.writeUInt16LE(20, 6);
+    central.writeUInt16LE(0, 8);
+    central.writeUInt16LE(0, 10);
+    central.writeUInt32LE(crc, 16);
+    central.writeUInt32LE(dataBuf.length, 20);
+    central.writeUInt32LE(dataBuf.length, 24);
+    central.writeUInt16LE(nameBuf.length, 28);
+    central.writeUInt16LE(0, 30);
+    central.writeUInt16LE(0, 32);
+    central.writeUInt32LE(offset, 42);
+    nameBuf.copy(central, 46);
+
+    locals.push(local, dataBuf);
+    centrals.push(central);
+    offset += local.length + dataBuf.length;
+  }
+  const centralBuf = Buffer.concat(centrals);
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054b50, 0);
+  eocd.writeUInt16LE(entries.length, 8);
+  eocd.writeUInt16LE(entries.length, 10);
+  eocd.writeUInt32LE(centralBuf.length, 12);
+  eocd.writeUInt32LE(offset, 16);
+  return Buffer.concat([...locals, centralBuf, eocd]);
+}
+
+test('v1.2.0 #B7: RFC 6238 TOTP generation & encrypted ProfileCredentialsStore CRUD', async () => {
+  // RFC 6238 official test vector: secret "12345678901234567890" (Base32: GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ) at T=59s -> 287082 (6 digits)
+  const rfcSecret = 'GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ';
+  const rfcTotp = generateTotp(rfcSecret, { timeMs: 59 * 1000, step: 30, digits: 6 });
+  assert.equal(rfcTotp.code, '287082');
+  assert.equal(rfcTotp.remainingSeconds, 1);
+
+  // Also supports otpauth:// URI format
+  const uriTotp = generateTotp(`otpauth://totp/Reddit:alice?secret=${rfcSecret}&issuer=Reddit`, { timeMs: 59 * 1000 });
+  assert.equal(uriTotp.code, '287082');
+
+  // Origin matching prefers exact origin > same host > registrable host
+  assert.ok(originMatchScore('https://www.reddit.com', 'https://www.reddit.com/login/') > originMatchScore('https://old.reddit.com', 'https://www.reddit.com/login/'));
+  assert.ok(originMatchScore('https://old.reddit.com', 'https://www.reddit.com/login/') > 0);
+  assert.equal(originMatchScore('https://example.com', 'https://www.reddit.com'), 0);
+
+  const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'tm-v120-creds-'));
+  try {
+    const storePath = path.join(dir, 'profile-credentials.json');
+    const store = await loadProfileCredentials(storePath, null);
+    const saved = await store.save('prof-1', {
+      origin: 'https://www.reddit.com/login/',
+      platform: 'reddit',
+      username: 'alice_shreddit',
+      password: 'SuperSecretPassword!42',
+      totpSecret: rfcSecret,
+      email: 'alice@example.com',
+    });
+    assert.equal(saved.hasPassword, true);
+    assert.equal(saved.hasTotp, true);
+    assert.equal(saved.password, undefined, 'save() must never echo plaintext password');
+    assert.equal(saved.totpSecret, undefined, 'save() must never echo raw totpSecret');
+
+    // Disk file must NOT contain plaintext password
+    const rawDisk = await fsp.readFile(storePath, 'utf8');
+    assert.doesNotMatch(rawDisk, /SuperSecretPassword!42/);
+    assert.doesNotMatch(rawDisk, /GEZDGNBVGY3TQOJQ/);
+
+    // Explicit includeSecrets returns decrypted credentials + live 6-digit TOTP
+    const revealed = store.get('prof-1', { origin: 'https://www.reddit.com', includeSecrets: true });
+    assert.equal(revealed.password, 'SuperSecretPassword!42');
+    assert.equal(revealed.totpSecret, rfcSecret);
+    assert.match(revealed.totpCode, /^\d{6}$/);
+
+    const del = await store.remove('prof-1', saved.credentialId);
+    assert.equal(del.deleted, true);
+    assert.equal(store.list('prof-1').length, 0);
+  } finally {
+    await fsp.rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('v1.2.0 #B7: BitBrowserProvider getProfileDetail (/browser/detail) & syncCredentialToProfile (/browser/update/partial)', async () => {
+  const calls = [];
+  const fetchImpl = async (url, init) => {
+    const body = JSON.parse(init?.body || '{}');
+    calls.push({ url, body });
+    if (url.endsWith('/browser/detail')) {
+      return {
+        status: 200,
+        async json() {
+          return {
+            success: true,
+            data: {
+              id: 'bit-acc-1',
+              seq: 12,
+              name: 'Reddit-01',
+              groupName: 'Social',
+              platform: 'reddit',
+              url: 'https://www.reddit.com',
+              remark: 'Healthy account',
+              userName: 'reddit_user_1',
+              password: 'BitPassword999',
+              faSecretKey: 'GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ',
+              proxyType: 'socks5',
+              host: '198.51.100.7',
+              port: 1080,
+              credentialsEnableService: true,
+              syncCookies: true,
+              browserFingerPrint: { coreVersion: '134', os: 'Win32' },
+            },
+          };
+        },
+      };
+    }
+    if (url.endsWith('/browser/update/partial')) {
+      return { status: 200, async json() { return { success: true, data: {} }; } };
+    }
+    return { status: 200, async json() { return { success: true, data: {} }; } };
+  };
+
+  const provider = new BitBrowserProvider({ baseUrl: 'http://127.0.0.1:54345', minIntervalMs: 0, fetchImpl });
+  const detail = await provider.getProfileDetail('bit-acc-1');
+  assert.equal(detail.id, 'bit:bit-acc-1');
+  assert.equal(detail.platform, 'reddit');
+  assert.equal(detail.url, 'https://www.reddit.com');
+  assert.equal(detail.browserFlags.credentialsEnableService, true);
+  assert.equal(detail.browserFlags.syncCookies, true);
+  assert.equal(detail.proxySummary.proxyType, 'socks5');
+  assert.equal(detail.credential.username, 'reddit_user_1');
+  assert.equal(detail.credential.password, 'BitPassword999');
+  assert.equal(detail.credential.totpSecret, 'GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ');
+
+  const synced = await provider.syncCredentialToProfile('bit-acc-1', {
+    username: 'reddit_user_2',
+    password: 'NewPassword!88',
+    totpSecret: 'JBSWY3DPEHPK3PXP',
+  });
+  assert.equal(synced.synced, true);
+  const partialCall = calls.find(c => c.url.endsWith('/browser/update/partial'));
+  assert.deepEqual(partialCall.body, {
+    ids: ['bit-acc-1'],
+    userName: 'reddit_user_2',
+    password: 'NewPassword!88',
+    faSecretKey: 'JBSWY3DPEHPK3PXP',
+  });
+});
+
+test('v1.2.0 Site Skills: built-in reddit.json, JSON/ZIP import, Zip-Slip defense, export round-trip & MCP dynamic resources', async () => {
+  const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'tm-v120-skills-'));
+  try {
+    const builtinDir = path.join(__dirname, '..', 'src', 'site-skills');
+    const userDir = path.join(dir, 'user-skills');
+    const skills = await openSiteSkills({ builtinDir, userDir });
+
+    // Built-in Reddit skill matches www.reddit.com & old.reddit.com automatically
+    const redditMatch = skills.matchUrl('https://www.reddit.com/r/programming/submit');
+    assert.equal(redditMatch?.id, 'reddit');
+    assert.equal(redditMatch?.uri, 'taskmaster://site-skills/reddit');
+    assert.ok(skills.renderMarkdown('reddit').includes('https://www.reddit.com/login/'));
+    assert.equal(skills.matchUrl('https://unrelated-example.org/'), null);
+
+    // Import standalone JSON file
+    const jsonPath = path.join(dir, 'x-skill.json');
+    await fsp.writeFile(jsonPath, JSON.stringify({
+      schemaVersion: 1,
+      id: 'x-twitter',
+      name: 'X (Twitter) Playbook',
+      version: '1.2.0',
+      domains: ['x.com', '*.x.com'],
+      summary: 'X 登录与发推防风控指引',
+      rules: [{ when: '登录', do: '使用 browser_credentials(action: "fill") 自动填入账密与 2FA' }],
+    }), 'utf8');
+    const importedJson = await skills.importFromFile(jsonPath);
+    assert.equal(importedJson.id, 'x-twitter');
+    assert.equal(skills.matchUrl('https://x.com/home')?.id, 'x-twitter');
+
+    // Import ZIP archive with manifest + extra SKILL.md
+    const zipPath = path.join(dir, 'amazon-skill.zip');
+    await fsp.writeFile(zipPath, buildZipBuffer([
+      {
+        name: 'site-skill.json',
+        content: JSON.stringify({
+          schemaVersion: 1,
+          id: 'amazon',
+          name: 'Amazon Seller Playbook',
+          domains: ['sellercentral.amazon.com'],
+          summary: 'Amazon 后台自动运营规程',
+          rules: [{ when: '2FA', do: '调用 browser_credentials(action: "totp") 算码' }],
+        }),
+      },
+      { name: 'SKILL.md', content: '### Extra Tips\nAlways check marketplace selector first.' },
+    ]));
+    const importedZip = await skills.importFromFile(zipPath);
+    assert.equal(importedZip.id, 'amazon');
+    assert.ok(skills.renderMarkdown('amazon').includes('Always check marketplace selector first.'));
+    assert.equal(skills.matchUrl('https://sellercentral.amazon.com/home')?.id, 'amazon');
+
+    // Reject malicious Zip-Slip archive
+    const evilZip = path.join(dir, 'evil.zip');
+    await fsp.writeFile(evilZip, buildZipBuffer([
+      { name: '../escaped.json', content: '{}' },
+    ]));
+    await assert.rejects(() => skills.importFromFile(evilZip), err => err.code === 'unsafe_zip_path');
+
+    // Export shareable JSON round-trip & toggle disable/enable
+    const exported = JSON.parse(skills.exportJson('amazon'));
+    assert.equal(exported.id, 'amazon');
+    assert.equal(exported.builtin, undefined);
+    await skills.setEnabled('amazon', false);
+    assert.equal(skills.matchUrl('https://sellercentral.amazon.com/home'), null);
+    await skills.setEnabled('amazon', true);
+    assert.equal(skills.matchUrl('https://sellercentral.amazon.com/home')?.id, 'amazon');
+
+    // Dynamic MCP resources/list & resources/read via gateway
+    const endpointFile = path.join(dir, 'endpoint.json');
+    const gw = await startGateway({
+      endpointFile,
+      dispatch: async (action, args) => {
+        if (action === 'siteSkills') {
+          if (args.mode === 'list') return skills.list();
+          return { id: args.id, text: skills.renderMarkdown(args.id) };
+        }
+        return { ok: true };
+      },
+    });
+    const client = makeClient(endpointFile, { identity: { id: 'mcp-site-test', name: 'SiteSkillTest' } });
+    try {
+      const chunks = [];
+      const outStream = { destroyed: false, writableEnded: false, write: s => chunks.push(s), on() {}, off() {} };
+      const reqs = [
+        JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-11-25' } }),
+        JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'resources/list' }),
+        JSON.stringify({ jsonrpc: '2.0', id: 3, method: 'resources/read', params: { uri: 'taskmaster://site-skills/amazon' } }),
+      ].join('\n') + '\n';
+      await serveMcp(client, Readable.from([reqs]), outStream, { toolset: 'interactive' });
+      const msgs = chunks.map(c => JSON.parse(c.trim()));
+      const resList = msgs.find(m => m.id === 2).result.resources;
+      assert.ok(resList.some(r => r.uri === 'taskmaster://site-skills/reddit'));
+      assert.ok(resList.some(r => r.uri === 'taskmaster://site-skills/amazon'));
+      const resRead = msgs.find(m => m.id === 3).result.contents[0];
+      assert.ok(resRead.text.includes('Amazon Seller Playbook'));
+    } finally {
+      client.close();
+      await gw.close();
+    }
+  } finally {
+    await fsp.rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('v1.2.0 MCP toolset budget & schema: interactive strictly 25 tools with browser_credentials, switch & role-only find', () => {
+  const interactive = toolsFor('interactive');
+  assert.equal(interactive.length, 25, `interactive must remain strictly 25 tools, got ${interactive.length}`);
+  assert.ok(interactive.some(t => t.tool.name === 'browser_credentials'));
+  assert.equal(interactive.some(t => t.tool.name === 'browser_fanout'), false);
+
+  const full = toolsFor('full');
+  assert.ok(full.some(t => t.tool.name === 'browser_set_viewport'));
+  assert.ok(full.some(t => t.tool.name === 'browser_credentials'));
+
+  const findTool = interactive.find(t => t.tool.name === 'browser_find').tool;
+  assert.deepEqual(findTool.inputSchema.required, ['id'], 'browser_find query must be optional for pure role filtering');
+
+  const actTool = interactive.find(t => t.tool.name === 'browser_act').tool;
+  assert.ok(actTool.inputSchema.properties.match.properties.role.enum.includes('switch'));
+});
+
+test('v1.2.0 Real Chrome E2E: #B1 #B2 #B3 #B4 #B6 #B7-fill #B8 #B9 #B10 #B11 #B12 #B13 #B14 #B15 #B18 #B19', async t => {
+  const testHtml = `<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>Shreddit Complex Test</title>
+<style>
+  body { margin: 0; font-family: sans-serif; height: 2200px; }
+  .menu-item { display: inline-block; padding: 8px 14px; cursor: pointer; background: #eee; margin: 6px; }
+  .scroll-wrap { width: 280px; height: 120px; overflow-y: auto; border: 1px solid #999; margin: 8px; }
+  .inner-list { padding: 4px; }
+  .inner-row { height: 40px; }
+  .partial-wrap { position: relative; display: inline-block; margin: 10px; }
+  #partialBtn { width: 180px; height: 40px; }
+  #miniBadge { position: absolute; left: 76px; top: 8px; width: 28px; height: 24px; background: rgba(255,0,0,0.4); z-index: 50; }
+  #extOverlay { position: fixed; inset: 0; background: rgba(0,0,0,0.5); z-index: 99999; display: none; }
+  #extClose { position: fixed; right: 24px; top: 24px; width: 64px; height: 32px; z-index: 100000; }
+  #modalBackdrop { position: fixed; inset: 0; background: rgba(0,0,0,0.55); z-index: 5000; display: none; }
+  #bgBehindModal { position: fixed; left: 30px; top: 30px; z-index: 1; }
+</style>
+</head>
+<body>
+  <button id="bgBehindModal">Background Nav</button>
+  <ul role="menu">
+    <li role="presentation"><div id="logoutDiv" tabindex="0" class="menu-item" onclick="window.__logoutClicked = true; document.getElementById('statusOut').textContent = 'Logged Out'">Log Out</div></li>
+  </ul>
+
+  <div class="partial-wrap">
+    <button id="partialBtn" onclick="window.__partialClicked = true; document.getElementById('statusOut').textContent = 'Partial Hit OK'">Chat messages</button>
+    <div id="miniBadge" role="none"></div>
+  </div>
+
+  <button id="asyncPostBtn" onclick="fetch('/api/save-edit', { method: 'POST', body: '{}' })">Save Edit</button>
+  <button id="nonDropBtn">No Drop Target</button>
+  <button id="realDropBtn">Real Drop Zone</button>
+  <span id="dropStatus"></span>
+
+  <div id="ariaSwitch" role="switch" tabindex="0" aria-checked="false" aria-label="Dark mode switch"
+       onclick="this.setAttribute('aria-checked', this.getAttribute('aria-checked') === 'true' ? 'false' : 'true')">Dark mode</div>
+
+  <div id="ariaListbox" role="listbox" aria-label="Sort comments">
+    <div role="option" data-value="top" aria-selected="true" onclick="selectOpt(this)">Top</div>
+    <div role="option" data-value="new" aria-selected="false" onclick="selectOpt(this)">New</div>
+  </div>
+
+  <div class="scroll-wrap" id="scrollParent">
+    <div class="inner-list" role="listbox" id="innerNonScrollList" aria-label="Inner list">
+      <div class="inner-row">Row 1</div><div class="inner-row">Row 2</div><div class="inner-row">Row 3</div>
+      <div class="inner-row">Row 4</div><div class="inner-row">Row 5</div><div class="inner-row">Row 6</div>
+    </div>
+  </div>
+
+  <div id="shadowHost"></div>
+  <input id="radioA" type="radio" name="rgrp" aria-label="Option Alpha">
+  <input id="radioB" type="radio" name="rgrp" aria-label="Option Beta">
+  <div id="statusOut" role="status"></div>
+
+  <div id="extOverlay"><button id="extClose" onclick="document.getElementById('extOverlay').style.display='none'; window.__extClosed = true;">Dismiss Ext</button></div>
+  <div id="modalBackdrop"></div>
+
+  <script>
+    function selectOpt(el) {
+      for (const o of el.parentElement.querySelectorAll('[role="option"]')) o.setAttribute('aria-selected', 'false');
+      el.setAttribute('aria-selected', 'true');
+    }
+    const realDrop = document.getElementById('realDropBtn');
+    realDrop.addEventListener('dragover', e => e.preventDefault());
+    realDrop.addEventListener('drop', e => { e.preventDefault(); document.getElementById('dropStatus').textContent = 'Dropped OK'; });
+
+    // Open Shadow DOM containing login form + password input + JS-triggered file chooser
+    const host = document.getElementById('shadowHost');
+    const sr = host.attachShadow({ mode: 'open' });
+    sr.innerHTML = \`
+      <style>
+        .sh-btn { padding: 6px 12px; cursor: pointer; }
+      </style>
+      <input id="shUser" name="username" type="text" placeholder="Username">
+      <input id="shPass" name="password" type="password" placeholder="Password">
+      <input id="shTotp" name="otp" type="text" placeholder="6-digit 2FA code">
+      <button id="shUploadTrigger" class="sh-btn">Select Shadow Image</button>
+    \`;
+    sr.getElementById('shUploadTrigger').addEventListener('click', () => {
+      const dynInput = document.createElement('input');
+      dynInput.type = 'file';
+      dynInput.addEventListener('change', () => {
+        window.__shadowUploaded = dynInput.files?.[0]?.name || '';
+        document.getElementById('statusOut').textContent = 'Uploaded:' + window.__shadowUploaded;
+      });
+      dynInput.click();
+    });
+  </script>
+</body>
+</html>`;
+
+  const server = http.createServer((req, res) => {
+    if (req.url === '/api/save-edit' && req.method === 'POST') {
+      setTimeout(() => {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end('{"ok":true}');
+      }, 120);
+      return;
+    }
+    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+    res.end(testHtml);
+  });
+  await new Promise(r => server.listen(0, '127.0.0.1', r));
+  const baseUrl = `http://127.0.0.1:${server.address().port}/`;
+
+  const tmpRoot = await fsp.mkdtemp(path.join(os.tmpdir(), 'tm-v120-chrome-'));
+  const chrome = new NativeChromeProvider({ userDataRoot: tmpRoot });
+  const uploadSample = path.join(tmpRoot, 'avatar.png');
+  await fsp.writeFile(uploadSample, Buffer.from([137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13]));
+
+  try {
+    const { page } = await chrome.openTab('v120-e2e', { url: baseUrl, launchMode: 'headless' });
+    const engine = new BrowserEngine({ view: { webContents: page }, id: 'v120-tab' });
+
+    // #B1 & #B13: Heuristic clickable Log Out div detected + geometry:true returns rect
+    const obsGeom = await engine.observe({ scope: 'all', geometry: true });
+    const logoutEl = obsGeom.elements.find(e => e.name === 'Log Out');
+    assert.ok(logoutEl, '#B1: div[tabindex=0][cursor:pointer] Log Out must be captured');
+    assert.ok(['menuitem', 'button'].includes(logoutEl.role));
+    assert.ok(logoutEl.rect && logoutEl.rect.width > 0 && logoutEl.rect.height > 0, '#B13: geometry:true must attach rect');
+
+    // Default projection strips routine rect
+    const projected = projectBrowserResponse('observe', obsGeom, false, false);
+    assert.equal(projected.elements.find(e => e.name === 'Log Out')?.rect, undefined);
+
+    // #B19: Pure role find (no query) finds radio buttons
+    const radios = await engine.find({ role: 'radio' });
+    assert.equal(radios.elements.length, 2, '#B19: find({ role: "radio" }) without query must return both radios');
+
+    // #B12: Partial occlusion multi-point CDP hit-test clicks around #miniBadge covering exact center!
+    const partialBtn = obsGeom.elements.find(e => e.name === 'Chat messages');
+    assert.ok(partialBtn);
+    const partialClick = await engine.act({ type: 'click', ref: partialBtn.ref, revision: obsGeom.revision });
+    assert.equal(partialClick.ok, true, `#B12: partially covered button must succeed via offset sampling: ${JSON.stringify(partialClick)}`);
+    const wasPartialHit = (await page.sendCommand('Runtime.evaluate', { expression: 'Boolean(window.__partialClicked)', returnByValue: true }))?.result?.value;
+    assert.equal(wasPartialHit, true);
+
+    // #B11: ARIA role="switch" via setChecked & ARIA role="listbox" via selectOption
+    const swRes = await engine.act({ type: 'setChecked', match: { name: 'Dark mode switch', role: 'switch' }, checked: true });
+    assert.equal(swRes.ok, true);
+    assert.equal(swRes.verified, true, `#B11: setChecked on role=switch must verify: ${JSON.stringify(swRes)}`);
+
+    const fresh1 = await engine.observe({ scope: 'all' });
+    const listboxEl = fresh1.elements.find(e => e.role === 'listbox' && e.name === 'Sort comments');
+    assert.ok(listboxEl);
+    const selRes = await engine.act({ type: 'selectOption', ref: listboxEl.ref, revision: fresh1.revision, option: { label: 'New' } });
+    assert.equal(selRes.ok, true);
+    assert.equal(selRes.verified, true, `#B11: selectOption on ARIA listbox must succeed: ${JSON.stringify(selRes)}`);
+    assert.equal(selRes.selection.ariaListbox, true);
+
+    // #B8: Async POST 200 without DOM change verifies via 2xx write mutation!
+    const fresh2 = await engine.observe({ scope: 'all' });
+    const asyncBtn = fresh2.elements.find(e => e.name === 'Save Edit');
+    const asyncRes = await engine.act({ type: 'click', ref: asyncBtn.ref, revision: fresh2.revision });
+    assert.equal(asyncRes.verified, true, `#B8: 2xx POST mutation must verify action: ${JSON.stringify(asyncRes)}`);
+    assert.ok(asyncRes.diff?.mutations?.some(m => m.method === 'POST' && m.status === 200));
+
+    // #B3: Shadow DOM JS-created file chooser succeeds via uploadChooser!
+    const fresh3 = await engine.observe({ scope: 'all' });
+    const shUploadBtn = fresh3.elements.find(e => e.name === 'Select Shadow Image');
+    assert.ok(shUploadBtn, 'Shadow DOM upload button should be observable');
+    const upRes = await engine.act({ type: 'uploadChooser', ref: shUploadBtn.ref, revision: fresh3.revision, files: [uploadSample] });
+    assert.equal(upRes.ok, true);
+    assert.equal(upRes.verified, true, `#B3: Shadow DOM JS uploadChooser must succeed: ${JSON.stringify(upRes)}`);
+
+    // #B4: dropFiles returns verified:false on non-drop button and verified:true on real drop zone!
+    const fresh4 = await engine.observe({ scope: 'all' });
+    const nonDrop = fresh4.elements.find(e => e.name === 'No Drop Target');
+    const badDrop = await engine.act({ type: 'dropFiles', ref: nonDrop.ref, revision: fresh4.revision, files: [uploadSample] });
+    assert.equal(badDrop.verified, false, `#B4: non-drop target must NOT return verified:true: ${JSON.stringify(badDrop)}`);
+    assert.equal(badDrop.outcome.state, 'unhandled');
+
+    const fresh4b = await engine.observe({ scope: 'all' });
+    const realDrop = fresh4b.elements.find(e => e.name === 'Real Drop Zone');
+    const okDrop = await engine.act({ type: 'dropFiles', ref: realDrop.ref, revision: fresh4b.revision, files: [uploadSample] });
+    assert.equal(okDrop.verified, true, `#B4: real drop target must return verified:true: ${JSON.stringify(okDrop)}`);
+
+    // #B6: observe(focus:true) issues focusId on Shadow DOM input[type=password] and type succeeds without leaking plaintext!
+    const fresh5 = await engine.observe({ scope: 'all' });
+    const passEl = fresh5.elements.find(e => e.name === 'Password');
+    assert.ok(passEl, 'Shadow DOM password field should be observable');
+    await engine.act({ type: 'click', ref: passEl.ref, revision: fresh5.revision });
+    const focusedPass = await engine.observe({ focus: true });
+    assert.ok(focusedPass.focus?.focusId, '#B6: password input MUST receive focusId');
+    const typedPass = await engine.act({ type: 'type', focusId: focusedPass.focus.focusId, text: 'MyPass!123' });
+    assert.equal(typedPass.ok, true);
+    assert.equal(typedPass.verified, true);
+    assert.doesNotMatch(JSON.stringify(typedPass), /MyPass!123/, 'Password plaintext MUST remain redacted in receipt/snapshot');
+
+    // #B7 Shadow DOM remember-password autofill helper
+    const filledShadow = await page.executeJavaScriptInIsolatedWorld(1026, [{
+      code: `(${fillLoginFieldsInDocument.toString()})(${JSON.stringify({ username: 'bob_shadow', password: 'FilledSecret!99', totpCode: '654321' })})`,
+    }]);
+    assert.equal(filledShadow.ok, true);
+    assert.deepEqual(filledShadow.filled, ['username', 'password', 'totp']);
+    assert.doesNotMatch(JSON.stringify(filledShadow), /FilledSecret!99/);
+
+    // #B9: Focus shift alone does NOT change revision; scrollIntoView returns fresh revision!
+    const revBeforeFocus = await engine.observe({ scope: 'visible' });
+    await page.sendCommand('Runtime.evaluate', { expression: 'document.getElementById("logoutDiv").focus()' });
+    const revAfterFocus = await engine.observe({ scope: 'visible' });
+    assert.equal(revAfterFocus.revision, revBeforeFocus.revision, '#B9: pure focus shift must NOT invalidate revision');
+
+    const svRes = await engine.act({ type: 'scrollIntoView', ref: logoutEl.ref, revision: revAfterFocus.revision });
+    assert.equal(svRes.ok, true);
+    assert.ok(svRes.revision && svRes.snapshot?.revision, '#B9: scrollIntoView must return fresh revision');
+
+    // #B15: scrollContainer on non-scrollable inner listbox walks up to scrollable parent & reports accurate direction feedback
+    const fresh6 = await engine.observe({ scope: 'all' });
+    const innerList = fresh6.elements.find(e => e.name === 'Inner list');
+    assert.ok(innerList);
+    const scUp = await engine.act({ type: 'scrollContainer', ref: innerList.ref, revision: fresh6.revision, direction: 'up' });
+    assert.equal(scUp.scroll.usedAncestor, true, '#B15: must climb to scrollable ancestor');
+    assert.match(scUp.feedback, /top/i, '#B15: scrolling up at top must report top, NOT bottom');
+    const scDown = await engine.act({ type: 'scrollContainer', ref: innerList.ref, revision: scUp.revision, direction: 'down', amount: 80 });
+    assert.equal(scDown.scroll.moved, true);
+    assert.ok(scDown.revision, '#B9: scrollContainer must return fresh revision');
+
+    // #B10: capture(annotate:true) pierces Shadow DOM AND filters occluded elements behind modal backdrop!
+    await page.sendCommand('Runtime.evaluate', { expression: 'document.getElementById("modalBackdrop").style.display="block"' });
+    const fresh7 = await engine.observe({ scope: 'visible' });
+    const capBlocked = await captureRegion({ engine, options: { revision: fresh7.revision, annotate: true, maxWidth: 640 } });
+    assert.equal(capBlocked.marks.some(m => m.name === 'Background Nav'), false, '#B10: occluded Background Nav must NOT be annotated');
+    await page.sendCommand('Runtime.evaluate', { expression: 'document.getElementById("modalBackdrop").style.display="none"' });
+    const fresh7b = await engine.observe({ scope: 'visible' });
+    const capShadow = await captureRegion({ engine, options: { revision: fresh7b.revision, annotate: true, maxWidth: 640 } });
+    assert.ok(capShadow.marks.some(m => m.name === 'Select Shadow Image' || m.name === 'Log Out'), '#B10: Shadow DOM & heuristic clickable elements must be annotated');
+
+    // #B2: High z-index overlay detected in observe.blockers AND clickAt/wheelAt work cleanly without browser_error!
+    await page.sendCommand('Runtime.evaluate', { expression: 'document.getElementById("extOverlay").style.display="block"' });
+    const obsExt = await engine.observe({ scope: 'visible' });
+    assert.ok(Array.isArray(obsExt.blockers) && obsExt.blockers.some(b => b.id === 'extOverlay'), '#B2: high z-index overlay surfaced in blockers');
+    const capExt = await captureRegion({ engine, options: { revision: obsExt.revision, maxWidth: 640 } });
+    const whRes = await engine.act({ type: 'wheelAt', captureId: capExt.captureId, point: { x: 100, y: 100 }, deltaY: 120 });
+    assert.equal(whRes.ok, true, `#B2: wheelAt on overlay must NOT throw browser_error: ${JSON.stringify(whRes)}`);
+
+    // #B19: Truncation prioritizes focused and newly added elements over older elements!
+    const preExpand = await engine.observe({ scope: 'all', limit: 3 });
+    assert.equal(preExpand.truncated, true);
+    await page.sendCommand('Runtime.evaluate', {
+      expression: `(() => {
+        const box = document.createElement('div');
+        box.innerHTML = '<input id="dynReplyInput" aria-label="Dynamic Reply Box"><button id="dynReplySubmit">Submit Dynamic Reply</button>';
+        document.body.appendChild(box);
+        document.getElementById('dynReplyInput').focus();
+      })()`,
+    });
+    const postExpand = await engine.observe({ scope: 'all', limit: 3 });
+    assert.equal(postExpand.truncated, true);
+    assert.ok(postExpand.elements.some(e => e.name === 'Dynamic Reply Box'), '#B19: newly added & focused element MUST survive truncation');
+    assert.ok(postExpand.elements.some(e => e.name === 'Submit Dynamic Reply'), '#B19: newly added button MUST survive truncation');
+
+    // #B18: setViewport(reset: true) restores full native viewport height cleanly!
+    const initMetrics = await page.sendCommand('Page.getLayoutMetrics');
+    const nativeH = initMetrics.cssVisualViewport?.clientHeight || initMetrics.cssLayoutViewport?.clientHeight;
+    const narrow = await engine.setViewport({ width: 390, height: 844 });
+    assert.ok(narrow.viewport.width <= 390 && narrow.viewport.width >= 360, `Expected ~390px viewport (accounting for scrollbar), got ${narrow.viewport.width}`);
+    const restored = await engine.setViewport({ reset: true });
+    assert.equal(restored.viewport.overridden, false);
+    assert.ok(Math.abs(restored.viewport.height - nativeH) <= 4, `#B18: reset height ${restored.viewport.height} should match native ${nativeH}`);
+
+    // #B14: reload waits for DOM load and returns non-empty elements!
+    const rel = await engine.act({ type: 'reload' });
+    assert.equal(rel.ok, true);
+    assert.ok(rel.snapshot.elements.length > 0, '#B14: reload must return rendered elements, not []');
+  } finally {
+    await chrome.shutdownAll().catch(() => {});
+    server.close();
+    await fsp.rm(tmpRoot, { recursive: true, force: true });
+  }
+});

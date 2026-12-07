@@ -653,10 +653,40 @@
     } catch {}
   }
 
+  function renderSiteSkills() {
+    const skills = state.data?.siteSkills || [];
+    const wrap = $('siteSkillsList');
+    if (!wrap) return;
+    if (!skills.length) {
+      wrap.innerHTML = '<div class="muted-text" style="margin:0">暂无站点技能，点击右上角「+ 导入技能」导入 .json 或 .zip。</div>';
+      return;
+    }
+    wrap.innerHTML = skills.map(s => {
+      const domains = (s.domains || []).slice(0, 3).join(', ');
+      const tag = s.builtin ? '内置' : '已导入';
+      return `
+        <div class="list-row">
+          <div style="min-width:0">
+            <div>
+              <strong>${escapeHtml(s.name)}</strong>
+              <span class="table-group-sub" style="margin-left:8px">${escapeHtml(tag)} · v${escapeHtml(s.version || '1.0.0')} · ${escapeHtml(domains)}</span>
+            </div>
+            <div class="muted-text" style="margin:2px 0 0">${escapeHtml(s.summary || '')}</div>
+          </div>
+          <div class="btn-row" style="margin:0;flex-shrink:0">
+            <button class="btn btn-xs btn-ghost" data-skill-toggle="${escapeHtml(s.id)}" data-skill-next="${s.enabled ? '0' : '1'}" type="button">${s.enabled ? '已启用' : '已停用'}</button>
+            <button class="btn btn-xs btn-secondary" data-skill-export="${escapeHtml(s.id)}" type="button">导出共享</button>
+            ${s.builtin ? '' : `<button class="btn btn-xs btn-danger" data-skill-del="${escapeHtml(s.id)}" type="button">删除</button>`}
+          </div>
+        </div>`;
+    }).join('');
+  }
+
   // --- Settings & Clean Deduplicated Logs ---
   function syncSettingsForm() {
     const s = state.data?.settings || {};
     if ($('chromePathInput')) $('chromePathInput').value = s.customChromePath || '';
+    if ($('allowAgentSecretsCheck')) $('allowAgentSecretsCheck').checked = s.allowAgentReadSecrets !== false;
   }
 
   async function loadLogs() {
@@ -774,6 +804,7 @@
     populateProfileSelects();
     renderProfiles();
     renderJobs();
+    renderSiteSkills();
     syncBitForm();
     syncSettingsForm();
   }
@@ -1242,7 +1273,41 @@
     if (delBtn) { await req('macroDelete', { id: delBtn.dataset.macroDel }); showToast('已删除宏'); void renderMacros(); }
   });
 
+  // Site Skills import / export / toggle / delete
+  $('siteSkillImportBtn')?.addEventListener('click', async () => {
+    const r = await req('siteSkillImportDialog');
+    if (r) showToast(`已导入站点技能「${r.name}」(${(r.domains || []).join(', ')})`);
+  });
+  $('siteSkillTemplateBtn')?.addEventListener('click', async () => {
+    await req('siteSkillExportTemplate', { copy: true });
+    showToast('已复制 Site Skill JSON 模板到剪贴板');
+  });
+  $('siteSkillsList')?.addEventListener('click', async e => {
+    const toggleBtn = e.target.closest('[data-skill-toggle]');
+    if (toggleBtn) {
+      const enabled = toggleBtn.dataset.skillNext === '1';
+      await req('siteSkillToggle', { id: toggleBtn.dataset.skillToggle, enabled });
+      showToast(enabled ? '已启用该站点技能' : '已停用该站点技能');
+      return;
+    }
+    const exportBtn = e.target.closest('[data-skill-export]');
+    if (exportBtn) {
+      const r = await req('siteSkillExport', { id: exportBtn.dataset.skillExport });
+      if (r?.exported) showToast('已导出 Site Skill JSON，可直接发给他人导入');
+      return;
+    }
+    const delBtn = e.target.closest('[data-skill-del]');
+    if (delBtn) {
+      await req('siteSkillDelete', { id: delBtn.dataset.skillDel });
+      showToast('已删除站点技能');
+    }
+  });
+
   // Settings & Backup Handlers
+  $('allowAgentSecretsCheck')?.addEventListener('change', async e => {
+    await req('settingsSave', { allowAgentReadSecrets: e.target.checked });
+    showToast(e.target.checked ? '已允许 Agent 读取凭据明文' : '已关闭明文读取（仅允许免明文自动回填）');
+  });
   $('chooseChromeBtn').addEventListener('click', async () => {
     const r = await req('chooseChromeExecutable');
     if (r) showToast('已更新 Chrome 路径');

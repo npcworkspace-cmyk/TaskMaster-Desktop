@@ -24,7 +24,7 @@ const CLICK_MATCH_ROLES = ['button', 'link', 'disclosuretriangle'];
 const PROFILE_VALUE_LIMIT = 80;
 const COLLECTION_REASON_LIMIT = 400;
 const AGENT_NAME_LIMIT = 64;
-const ACTIONS = new Set(['list', 'profiles', 'updateProfile', 'open', 'close', 'finishTask', 'disconnectTaskSession', 'service', 'requestCollection', 'waitCollection',
+const ACTIONS = new Set(['list', 'profiles', 'updateProfile', 'credentials', 'siteSkills', 'open', 'close', 'finishTask', 'disconnectTaskSession', 'service', 'requestCollection', 'waitCollection',
   'observe', 'find', 'wait', 'capture', 'setViewport', 'extract', 'feed', 'pageErrors', 'act', 'batch', 'status', 'requestVerification', 'waitHandoff', 'resumeVerification',
   'crawl', 'fanout', 'crawlRows', 'jobs', 'waitJob', 'jobResult', 'submitJob', 'resumeJob', 'stopJob', 'cancelJob', 'scriptVersions', 'rerunScript', 'diagnostic']);
 
@@ -145,8 +145,11 @@ function validateServiceAction(action, args) {
     }
   }
   if (action === 'profiles') {
-    const allowed = ['group', 'provider', 'search', 'openOnly', 'refresh', 'includeNotes', 'limit', 'offset'];
+    const allowed = ['profile', 'detail', 'includeSecrets', 'group', 'provider', 'search', 'openOnly', 'refresh', 'includeNotes', 'limit', 'offset'];
     if (Object.keys(args).some(key => !allowed.includes(key)) ||
+        (args.profile !== undefined && (!nonemptyText(args.profile) || args.profile.length > PROFILE_VALUE_LIMIT)) ||
+        (args.detail !== undefined && typeof args.detail !== 'boolean') ||
+        (args.includeSecrets !== undefined && typeof args.includeSecrets !== 'boolean') ||
         (args.group !== undefined && (typeof args.group !== 'string' || args.group.length > 100)) ||
         (args.provider !== undefined && !['all', 'chrome', 'bitbrowser'].includes(args.provider)) ||
         (args.search !== undefined && (typeof args.search !== 'string' || args.search.length > 120)) ||
@@ -155,7 +158,51 @@ function validateServiceAction(action, args) {
         (args.includeNotes !== undefined && typeof args.includeNotes !== 'boolean') ||
         (args.limit !== undefined && (!Number.isSafeInteger(args.limit) || args.limit < 1 || args.limit > 500)) ||
         (args.offset !== undefined && (!Number.isSafeInteger(args.offset) || args.offset < 0 || args.offset > 10000))) {
-      return 'profiles accepts optional group, provider, search, openOnly, refresh, includeNotes, limit (1–500) and offset.';
+      return 'profiles accepts optional profile, detail, includeSecrets, group, provider, search, openOnly, refresh, includeNotes, limit (1–500) and offset.';
+    }
+  }
+  if (action === 'credentials') {
+    const allowed = [
+      'action', 'profile', 'id', 'credentialId', 'origin', 'platform', 'username', 'password',
+      'totpSecret', 'email', 'phone', 'recoveryNotes', 'includeSecrets', 'syncToProvider',
+      'usernameRef', 'passwordRef', 'totpRef', 'mode',
+    ];
+    const op = args.action;
+    if (Object.keys(args).some(key => !allowed.includes(key)) ||
+        !['list', 'get', 'save', 'delete', 'fill', 'totp'].includes(op) ||
+        (args.profile !== undefined && (!nonemptyText(args.profile) || args.profile.length > PROFILE_VALUE_LIMIT)) ||
+        (args.id !== undefined && (!nonemptyText(args.id) || args.id.length > 128)) ||
+        (args.credentialId !== undefined && (!nonemptyText(args.credentialId) || args.credentialId.length > 128)) ||
+        (args.origin !== undefined && (typeof args.origin !== 'string' || args.origin.length > 400)) ||
+        (args.platform !== undefined && (typeof args.platform !== 'string' || args.platform.length > 120)) ||
+        (args.username !== undefined && (typeof args.username !== 'string' || args.username.length > 200)) ||
+        (args.password !== undefined && (typeof args.password !== 'string' || args.password.length > 512)) ||
+        (args.totpSecret !== undefined && (typeof args.totpSecret !== 'string' || args.totpSecret.length > 512)) ||
+        (args.email !== undefined && (typeof args.email !== 'string' || args.email.length > 200)) ||
+        (args.phone !== undefined && (typeof args.phone !== 'string' || args.phone.length > 64)) ||
+        (args.recoveryNotes !== undefined && (typeof args.recoveryNotes !== 'string' || args.recoveryNotes.length > 500)) ||
+        (args.includeSecrets !== undefined && typeof args.includeSecrets !== 'boolean') ||
+        (args.syncToProvider !== undefined && typeof args.syncToProvider !== 'boolean') ||
+        (args.usernameRef !== undefined && (!nonemptyText(args.usernameRef) || args.usernameRef.length > 64)) ||
+        (args.passwordRef !== undefined && (!nonemptyText(args.passwordRef) || args.passwordRef.length > 64)) ||
+        (args.totpRef !== undefined && (!nonemptyText(args.totpRef) || args.totpRef.length > 64)) ||
+        (args.mode !== undefined && !['fill', 'type'].includes(args.mode))) {
+      return 'credentials requires action (list|get|save|delete|fill|totp) and valid profile/window/credential fields.';
+    }
+    if (op === 'fill' && !args.id) {
+      return 'credentials action:"fill" requires the target window id.';
+    }
+    if (op === 'delete' && !args.credentialId) {
+      return 'credentials action:"delete" requires credentialId.';
+    }
+  }
+  if (action === 'siteSkills') {
+    const allowed = ['mode', 'id'];
+    if (Object.keys(args).some(key => !allowed.includes(key)) ||
+        !['list', 'read'].includes(args.mode) ||
+        (args.mode === 'read' && (!nonemptyText(args.id) || args.id.length > 80)) ||
+        (args.mode === 'list' && args.id !== undefined)) {
+      return 'siteSkills expects mode: list or mode: read with id.';
     }
   }
   if (action === 'updateProfile') {
@@ -347,9 +394,9 @@ async function startGateway({ dispatch, endpointFile = defaultEndpointFile(), on
         return;
       }
       if (action === 'act' && browserArgs.type === 'setChecked') {
-        if (!validMatch(browserArgs.match, ['checkbox']) || typeof browserArgs.checked !== 'boolean' ||
+        if (!validMatch(browserArgs.match, ['checkbox', 'switch']) || typeof browserArgs.checked !== 'boolean' ||
             Object.hasOwn(browserArgs, 'ref') || Object.hasOwn(browserArgs, 'waitFor')) {
-          invalid('Use a named checkbox and a boolean checked value for setChecked. The action verifies its own outcome.');
+          invalid('Use a named checkbox or switch and a boolean checked value for setChecked. The action verifies its own outcome.');
           return;
         }
       } else if (Object.hasOwn(browserArgs, 'checked')) {

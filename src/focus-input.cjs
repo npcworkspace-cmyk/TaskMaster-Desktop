@@ -25,7 +25,11 @@ function activeNode() {
 function editorState(checkText) {
   if (!this.isConnected || this.getRootNode().activeElement !== this ||
       this.matches(':disabled,[readonly],[aria-disabled="true"],[aria-readonly="true"]') || this.closest('[inert]')) return null;
-  if (this.matches('input[type=password]')) return null;
+  if (this.matches('input[type=password]')) {
+    return checkText
+      ? { protected: true, length: this.value.length, start: this.selectionStart, end: this.selectionEnd }
+      : { protected: true };
+  }
   if (this.editContext) {
     return checkText ? { value: this.editContext.text.slice(0, 80000),
       start: this.editContext.selectionStart, end: this.editContext.selectionEnd } : {};

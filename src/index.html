@@ -217,7 +217,7 @@
               <button class="seg-btn active" data-subtab="proxies" type="button">网络代理</button>
               <button class="seg-btn" data-subtab="extensions" type="button">扩展插件</button>
               <button class="seg-btn" data-subtab="passwords" type="button">密码迁移</button>
-              <button class="seg-btn" data-subtab="jobs" type="button">任务与宏</button>
+              <button class="seg-btn" data-subtab="jobs" type="button">任务 · 宏 · 技能</button>
             </div>
           </div>
 
@@ -348,6 +348,19 @@
               </div>
               <div id="macrosList" class="jobs-list"></div>
             </div>
+            <div class="card">
+              <div class="card-head-row">
+                <div>
+                  <h3>站点技能（Site Skills）</h3>
+                  <p class="muted-text">按域名自动触发（本机 Chrome 与比特浏览器通用），支持导入 <code>.json</code> 说明文件或 <code>.zip</code> 技能包并一键导出共享。</p>
+                </div>
+                <div class="btn-row" style="margin:0">
+                  <button id="siteSkillTemplateBtn" class="btn btn-ghost btn-sm" type="button">复制模板</button>
+                  <button id="siteSkillImportBtn" class="btn btn-primary btn-sm" type="button">+ 导入技能</button>
+                </div>
+              </div>
+              <div id="siteSkillsList" class="jobs-list"></div>
+            </div>
           </div>
         </section>
 
@@ -374,6 +387,12 @@
               <details class="card disclosure-card">
                 <summary>备份与高级选项</summary>
                 <div class="disclosure-body">
+                  <div class="form-row">
+                    <label class="mini-check" style="font-size:13px;color:var(--text)">
+                      <input id="allowAgentSecretsCheck" type="checkbox" checked>
+                      允许 AI Agent 通过凭据接口读取明文密码与 2FA 密钥（关闭后仅允许免明文自动回填）
+                    </label>
+                  </div>
                   <div class="form-row">
                     <label>自定义 Chrome 路径（留空自动检测）</label>
                     <div class="form-row-inline" style="margin-bottom:0">

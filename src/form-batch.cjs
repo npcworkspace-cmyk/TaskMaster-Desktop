@@ -6,7 +6,7 @@ const MAX_FORM_OPTION = 200;
 const FORM_TARGET_ROLES = {
   fill: ['textbox', 'searchbox', 'combobox'],
   selectOption: ['combobox', 'listbox'],
-  setChecked: ['checkbox'],
+  setChecked: ['checkbox', 'switch'],
   click: ['button', 'link', 'tab', 'menuitem', 'option', 'radio', 'switch', 'disclosuretriangle'],
 };
 const targetValues = { fill: 'text', selectOption: 'option', setChecked: 'checked' };

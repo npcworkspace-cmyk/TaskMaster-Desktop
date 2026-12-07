@@ -2,6 +2,7 @@
 'use strict';
 
 const http = require('node:http');
+const fsSync = require('node:fs');
 const fs = require('node:fs/promises');
 const path = require('node:path');
 const readline = require('node:readline');
@@ -20,7 +21,23 @@ const { currentFocusActions, MAX_FOCUS_TEXT } = require('../src/focus-input.cjs'
 const { FORM_TARGET_ROLES, MAX_FORM_STEPS, MAX_FORM_TEXT, MAX_FORM_OPTION, validFormBatch } = require('../src/form-batch.cjs');
 const { PROFILE_LEASE_ACTIONS } = require('../src/agent-profile-leases.cjs');
 const { mcpGuides } = require('./mcp-guides.cjs');
+const { validateSkillManifest, renderSkillMarkdown } = require('../src/site-skills.cjs');
 const { version } = require('../package.json');
+
+function loadBuiltinSiteSkillsSync() {
+  const builtinDir = path.join(__dirname, '..', 'src', 'site-skills');
+  if (!fsSync.existsSync(builtinDir)) return [];
+  const items = [];
+  for (const file of fsSync.readdirSync(builtinDir)) {
+    if (!file.toLowerCase().endsWith('.json')) continue;
+    try {
+      const raw = JSON.parse(fsSync.readFileSync(path.join(builtinDir, file), 'utf8'));
+      const validated = validateSkillManifest(raw, { fallbackName: path.basename(file, '.json') });
+      items.push({ ...validated, uri: `taskmaster://site-skills/${validated.id}`, enabled: true });
+    } catch {}
+  }
+  return items;
+}
 
 const PROTOCOLS = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05'];
 const TASK_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,79}$/;
@@ -145,7 +162,10 @@ const tools = [
   tool('browser_list', 'list', 'List windows as an array, 20 by default. To see more, increase offset by the number returned and stop after a short page. mode is realtime or collection. batchEnabled aliases collectionEnabled.', {
     profile: { ...string, description: 'Filter by Profile ID or name' }, offset: integer(0, 10000), limit: { ...integer(1, 100), default: 20 },
   }, [], true),
-  tool('browser_profiles', 'profiles', 'List Profiles with optional group/provider/search/openOnly filters, live BitBrowser refresh, pagination, and occupancy. Large lists (>30) omit notes by default unless includeNotes:true.', {
+  tool('browser_profiles', 'profiles', 'List Profiles with optional filters, OR pass profile + detail:true to read full provider-agnostic Profile metadata (platform, url, proxy summary, browser flags, notes, and bound credentials summary).', {
+    profile: { type: 'string', minLength: 1, maxLength: PROFILE_VALUE_LIMIT, description: 'Single profile ID/name when reading full detail' },
+    detail: { type: 'boolean', description: 'When true with profile, returns full ProfileDetail (including BitBrowser /browser/detail or Chrome metadata & credential summary)' },
+    includeSecrets: { type: 'boolean', description: 'With detail:true, include plaintext password/TOTP if permitted in settings' },
     group: { type: 'string', maxLength: 100, description: 'Filter by group name' },
     provider: { enum: ['all', 'chrome', 'bitbrowser'], description: 'Filter by engine provider' },
     search: { type: 'string', maxLength: 120, description: 'Search by name, seq, group, ID, or notes' },
@@ -155,6 +175,26 @@ const tools = [
     limit: integer(1, 500),
     offset: integer(0, 10000),
   }, [], true),
+  tool('browser_credentials', 'credentials', 'Unified credential & remember-password vault across Chrome, BitBrowser, and all engines: list/get/save/delete credentials, generate live 6-digit TOTP codes, or directly fill login/password/2FA inputs (including Shadow DOM) without relying on Chrome native save-password bubbles.', {
+    action: { enum: ['list', 'get', 'save', 'delete', 'fill', 'totp'], description: 'Operation to perform' },
+    profile: { type: 'string', minLength: 1, maxLength: PROFILE_VALUE_LIMIT, description: 'Target Profile name or ID (optional when window id is given)' },
+    id: { type: 'string', description: 'Window ID (required for fill; optional for other actions to infer profile & origin)' },
+    credentialId: { type: 'string', description: 'Specific credentialId to get, update, delete, or fill' },
+    origin: { type: 'string', maxLength: 400, description: 'Site origin or URL (e.g. https://www.reddit.com)' },
+    platform: { type: 'string', maxLength: 120, description: 'Platform label (e.g. reddit)' },
+    username: { type: 'string', maxLength: 200, description: 'Account username or login ID' },
+    password: { type: 'string', maxLength: 512, description: 'Account password (stored encrypted)' },
+    totpSecret: { type: 'string', maxLength: 512, description: 'Base32 2FA/TOTP secret or otpauth:// URI (stored encrypted)' },
+    email: { type: 'string', maxLength: 200, description: 'Optional bound email' },
+    phone: { type: 'string', maxLength: 64, description: 'Optional bound phone number' },
+    recoveryNotes: { type: 'string', maxLength: 500, description: 'Optional recovery notes' },
+    includeSecrets: { type: 'boolean', description: 'For list: include plaintext secrets if permitted' },
+    syncToProvider: { type: 'boolean', description: 'For save on BitBrowser: also sync username/password/2FA back to BitBrowser archive via /browser/update/partial' },
+    usernameRef: { type: 'string', description: 'Optional explicit ref for username field on fill' },
+    passwordRef: { type: 'string', description: 'Optional explicit ref for password field on fill' },
+    totpRef: { type: 'string', description: 'Optional explicit ref for 2FA/TOTP field on fill' },
+    mode: { enum: ['fill', 'type'], description: 'Fill method: fast fill (default) or character-by-character type' },
+  }, ['action']),
   tool('browser_update_profile', 'updateProfile', 'Update ONLY notes/remark and/or group for one or 1–50 Profiles (never touches proxy, IP, fingerprint, extensions, or deletion). Refreshes local cache automatically.', {
     profile: { type: 'string', minLength: 1, maxLength: PROFILE_VALUE_LIMIT, description: 'Single profile name or ID' },
     profiles: { type: 'array', minItems: 1, maxItems: 50, items: { type: 'string', minLength: 1, maxLength: PROFILE_VALUE_LIMIT }, description: 'Batch of 1–50 profile names or IDs' },
@@ -189,13 +229,13 @@ const tools = [
     focus: { type: 'boolean', description: 'Also check the active editor and return focus.focusId for type or pasteImage.' },
     includeExtensions: { type: 'boolean', description: 'Include chrome-extension:// sidebars (isolated by default).' },
   }, ['id'], true),
-  tool('browser_find', 'find', 'Find controls or text by name and context.', {
+  tool('browser_find', 'find', 'Find controls or text by name, context, or pure role filter (query may be omitted when role is given).', {
     id, query: string, role: string, scope: string, frameId, limit: integer(1, 120), geometry,
     exact: { type: 'boolean', description: 'Match the full normalized accessible name' },
     context: groupName,
     task: { type: 'boolean', description: 'Read a user task with record evidence and page context.' },
     focused: { type: 'boolean', description: 'Read geometry only for matched button/link controls when preparing a click. Use observe for a whole-page revision.' },
-  }, ['id', 'query'], true),
+  }, ['id'], true),
   tool('browser_wait', 'wait', 'Wait for text, a URL, selector state, a download, or a scene change since an observe or find cacheKey.', {
     id, condition: waitCondition, frameId, timeoutMs: integer(1, 180000), since: string, scope: string, limit: integer(1, 120), geometry, receiptOnly,
   }, ['id', 'condition'], true),
@@ -256,9 +296,9 @@ const tools = [
     revision: { ...actionProperties.revision, description: 'Current snapshot revision. Required for upload.' },
     waitFor: { ...actionProperties.waitFor,
       description: actionProperties.waitFor.description + ' Omit for setChecked and file selection, which verify their own outcome.' },
-    match: { type: 'object', description: 'Match one exact target. A named click uses waitFor. For setChecked provide role checkbox, the exact name, and row context when names repeat.',
+    match: { type: 'object', description: 'Match one exact target. A named click uses waitFor. For setChecked provide role checkbox or switch, the exact name, and row context when names repeat.',
       additionalProperties: false, required: ['name', 'role'], properties: {
-        name: { type: 'string', minLength: 1, maxLength: 200 }, role: { enum: [...CLICK_MATCH_ROLES, 'checkbox'] },
+        name: { type: 'string', minLength: 1, maxLength: 200 }, role: { enum: [...CLICK_MATCH_ROLES, 'checkbox', 'switch'] },
         context: groupName, frameId: { ...frameId, maxLength: 128 },
       } },
     checked: { type: 'boolean', description: 'Required desired checkbox state for setChecked. Use with match and omit ref and waitFor.' },
@@ -345,8 +385,8 @@ const tools = [
 ];
 
 const toolsets = {
-  interactive: new Set(['list', 'profiles', 'updateProfile', 'open', 'close', 'finishTask', 'service', 'requestCollection', 'waitCollection',
-    'observe', 'find', 'wait', 'capture', 'setViewport', 'diagnostic', 'extract', 'feed', 'pageErrors', 'act', 'batch', 'status', 'jobs', 'requestVerification', 'waitHandoff', 'resumeVerification']),
+  interactive: new Set(['list', 'profiles', 'updateProfile', 'credentials', 'open', 'close', 'finishTask', 'service', 'requestCollection', 'waitCollection',
+    'observe', 'find', 'wait', 'capture', 'diagnostic', 'extract', 'feed', 'pageErrors', 'act', 'batch', 'status', 'jobs', 'requestVerification', 'waitHandoff', 'resumeVerification']),
   crawl: new Set(['list', 'profiles', 'updateProfile', 'open', 'close', 'finishTask', 'service', 'requestCollection', 'waitCollection',
     'feed', 'status', 'crawl', 'fanout', 'crawlRows', 'jobs', 'waitJob', 'diagnostic', 'resumeJob', 'stopJob', 'cancelJob', 'requestVerification', 'waitHandoff', 'resumeVerification']),
   full: null,
@@ -445,15 +485,23 @@ function makeClient(endpointFile, { launch, identity: defaultIdentity } = {}) {
     });
   }
 
-  const SAFE_REPLAY_ACTIONS = new Set(['list', 'profiles', 'service', 'status', 'observe', 'find', 'extract', 'jobs', 'crawlRows', 'diagnostic']);
+  const SAFE_REPLAY_ACTIONS = new Set(['list', 'profiles', 'siteSkills', 'service', 'status', 'observe', 'find', 'extract', 'jobs', 'crawlRows', 'diagnostic']);
 
-  async function send(action, args, identity = defaultIdentity, { connectedOnly = false, signal } = {}) {
+  async function send(action, args, identity = defaultIdentity, { connectedOnly = false, noLaunch = false, signal } = {}) {
     signal?.throwIfAborted();
     const body = JSON.stringify({ action, args });
     if (Buffer.byteLength(body) > MAX_REQUEST) throw Error('Command exceeds the input limit');
 
     for (let attempt = 0; attempt < 2; attempt++) {
-      const endpoint = connectedOnly ? connectedEndpoint : await resolveEndpoint();
+      let endpoint;
+      if (connectedOnly) {
+        endpoint = connectedEndpoint;
+      } else if (noLaunch) {
+        try { endpoint = JSON.parse(fsSync.readFileSync(endpointFile, 'utf8')); }
+        catch { endpoint = null; }
+      } else {
+        endpoint = await resolveEndpoint();
+      }
       signal?.throwIfAborted();
       if (!endpoint) throw Error('There is no active TaskMaster Desktop connection');
       connectedEndpoint = endpoint;
@@ -467,7 +515,7 @@ function makeClient(endpointFile, { launch, identity: defaultIdentity } = {}) {
           resetTransport();
           throw error;
         }
-        const retryable = !connectedOnly && !signal?.aborted && attempt === 0 && (beforeHandler || midFlightDrop);
+        const retryable = !connectedOnly && !noLaunch && !signal?.aborted && attempt === 0 && (beforeHandler || midFlightDrop);
         if (!retryable) throw error;
         // Desktop likely restarted with a fresh port/token; reset keep-alive sockets and reconnect transparently.
         resetTransport();
@@ -476,7 +524,11 @@ function makeClient(endpointFile, { launch, identity: defaultIdentity } = {}) {
     }
   }
 
-  return { send, close: () => connection.destroy() };
+  return {
+    send,
+    hasEndpoint: () => Boolean(endpointFile && fsSync.existsSync(endpointFile)),
+    close: () => connection.destroy(),
+  };
 }
 
 async function serveMcp(client, input = process.stdin, output = process.stdout, { toolset = 'full', agentName, terminate } = {}) {
@@ -578,12 +630,42 @@ async function serveMcp(client, input = process.stdin, output = process.stdout, 
     if (method === 'ping') return result({});
     if (!initialized) return error(-32002, 'Initialize the server first');
     if (method === 'tools/list') return result({ tools: catalog });
-    if (method === 'resources/list') return result({ resources: [...resources].map(([uri, { name }]) =>
-      ({ uri, name, mimeType: 'text/markdown' })) });
+    if (method === 'resources/list') {
+      const staticItems = [...resources].map(([uri, { name }]) => ({ uri, name, mimeType: 'text/markdown' }));
+      let dynamicSkills = null;
+      if (client.hasEndpoint?.()) {
+        dynamicSkills = await client.send('siteSkills', { mode: 'list' }, identity, { noLaunch: true }).catch(() => null);
+      }
+      const list = Array.isArray(dynamicSkills) ? dynamicSkills : loadBuiltinSiteSkillsSync();
+      const skillItems = list
+        .filter(s => s?.enabled !== false && s?.uri)
+        .map(s => ({
+          uri: s.uri,
+          name: `Site Skill: ${s.name} (${(s.domains || []).join(', ')})`,
+          description: s.summary || '',
+          mimeType: 'text/markdown',
+        }));
+      return result({ resources: [...staticItems, ...skillItems] });
+    }
     if (method === 'resources/read') {
-      const resource = resources.get(params?.uri);
-      return resource ? result({ contents: [{ uri: params.uri, mimeType: 'text/markdown', text: resource.text }] }) :
-        error(-32002, 'Unknown TaskMaster Desktop resource');
+      const uri = String(params?.uri || '');
+      const resource = resources.get(uri);
+      if (resource) return result({ contents: [{ uri, mimeType: 'text/markdown', text: resource.text }] });
+      if (uri.startsWith('taskmaster://site-skills/')) {
+        const skillId = uri.slice('taskmaster://site-skills/'.length);
+        let fetched = null;
+        if (client.hasEndpoint?.()) {
+          fetched = await client.send('siteSkills', { mode: 'read', id: skillId }, identity, { noLaunch: true }).catch(() => null);
+        }
+        if (fetched?.text) {
+          return result({ contents: [{ uri, mimeType: 'text/markdown', text: fetched.text }] });
+        }
+        const builtin = loadBuiltinSiteSkillsSync().find(s => s.id === skillId);
+        if (builtin) {
+          return result({ contents: [{ uri, mimeType: 'text/markdown', text: renderSkillMarkdown(builtin) }] });
+        }
+      }
+      return error(-32002, 'Unknown TaskMaster Desktop resource');
     }
     if (method !== 'tools/call') return error(-32601, 'Method not found');
 

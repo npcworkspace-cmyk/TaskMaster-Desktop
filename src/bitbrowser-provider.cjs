@@ -368,6 +368,97 @@ class BitBrowserProvider extends EventEmitter {
     };
   }
 
+  // Read complete BitBrowser profile detail via official POST /browser/detail (#B7 adapter).
+  // Maps vendor fields cleanly into TaskMaster's provider-agnostic ProfileDetail + Credential model.
+  async getProfileDetail(bitProfileId) {
+    const id = String(bitProfileId || '').trim();
+    if (!id) throw new Error('请指定比特环境 ID。');
+    const row = await this.apiRequest('/browser/detail', { id }, { timeoutMs: 10_000 });
+    if (!row || typeof row !== 'object') {
+      throw Object.assign(new Error(`无法读取比特环境详情：${id}`), { code: 'bitbrowser_detail_unavailable' });
+    }
+    const fp = row.browserFingerPrint || {};
+    const rawCore = fp.coreVersion ?? row.coreVersion ?? row.kernelVersion ?? null;
+    const coreMajor = parseCoreMajor(rawCore);
+    const coreProduct = String(row.coreProduct || fp.coreProduct || 'chrome').toLowerCase();
+    const proxyType = String(row.proxyType || 'noproxy').toLowerCase();
+    const proxySummary = proxyType === 'noproxy'
+      ? { mode: 'direct', proxyType }
+      : {
+          mode: 'provider_managed',
+          proxyType,
+          ...(row.host && { host: String(row.host) }),
+          ...(row.port && { port: Number(row.port) || row.port }),
+          ...(row.ipCheckService && { ipCheckService: String(row.ipCheckService) }),
+          ...(row.city && { city: String(row.city) }),
+          ...(row.country && { country: String(row.country) }),
+        };
+    const credential = (row.userName || row.password || row.faSecretKey) ? {
+      credentialId: `bit:${id}`,
+      origin: String(row.url || row.platform || '').trim(),
+      platform: String(row.platform || '').trim(),
+      username: String(row.userName || '').trim(),
+      password: String(row.password || ''),
+      totpSecret: String(row.faSecretKey || '').trim(),
+      source: 'bitbrowser',
+    } : null;
+
+    return {
+      id: `bit:${id}`,
+      rawBitId: id,
+      provider: 'bitbrowser',
+      seq: Number.isSafeInteger(row.seq) ? row.seq : null,
+      name: String(row.name || row.seq || id).trim(),
+      group: String(row.groupName || row.groupId || '').trim(),
+      groupId: row.groupId ? String(row.groupId) : '',
+      platform: String(row.platform || '').trim(),
+      url: String(row.url || '').trim(),
+      notes: String(row.remark || '').trim(),
+      coreProduct,
+      coreVersion: rawCore ? String(rawCore) : null,
+      coreMajor,
+      proxySummary,
+      browserFlags: {
+        credentialsEnableService: Boolean(row.credentialsEnableService),
+        syncCookies: Boolean(row.syncCookies),
+        syncTabs: Boolean(row.syncTabs),
+        syncIndexedDb: Boolean(row.syncIndexedDb),
+        syncLocalStorage: Boolean(row.syncLocalStorage),
+        syncBookmarks: Boolean(row.syncBookmarks),
+        syncExtensions: Boolean(row.syncExtensions),
+        clearCacheFilesBeforeLaunch: Boolean(row.clearCacheFilesBeforeLaunch),
+        clearCookiesBeforeLaunch: Boolean(row.clearCookiesBeforeLaunch),
+        workbench: row.workbench || undefined,
+      },
+      extra: {
+        os: fp.os || row.os || undefined,
+        ostype: fp.ostype || undefined,
+        createdTime: row.createdTime || undefined,
+        lastOpenTime: row.lastOpenTime || undefined,
+      },
+      credential,
+    };
+  }
+
+  // Sync account credential fields back to BitBrowser via official POST /browser/update/partial (#B7).
+  // NEVER modifies proxy, IP, or fingerprint settings.
+  async syncCredentialToProfile(bitProfileId, { username, password, totpSecret, platform, url, remark } = {}) {
+    const id = String(bitProfileId || '').trim();
+    if (!id) throw new Error('请指定比特环境 ID。');
+    const body = { ids: [id] };
+    if (typeof username === 'string') body.userName = username.slice(0, 200);
+    if (typeof password === 'string') body.password = password.slice(0, 256);
+    if (typeof totpSecret === 'string') body.faSecretKey = totpSecret.slice(0, 256);
+    if (typeof platform === 'string' && platform.trim()) body.platform = platform.trim().slice(0, 120);
+    if (typeof url === 'string' && url.trim()) body.url = url.trim().slice(0, 400);
+    if (typeof remark === 'string') body.remark = remark.slice(0, 500);
+    if (Object.keys(body).length <= 1) {
+      return { synced: false };
+    }
+    await this.apiRequest('/browser/update/partial', body, { timeoutMs: 12_000 });
+    return { synced: true, id };
+  }
+
   // Read-only paginated list of ALL BitBrowser profiles (never mutates IP/fingerprint/proxy).
   async listProfiles({ pageSize = 100, maxPages = 50 } = {}) {
     const profiles = [];

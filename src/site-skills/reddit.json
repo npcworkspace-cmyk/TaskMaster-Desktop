@@ -1,0 +1,35 @@
+{
+  "schemaVersion": 1,
+  "id": "reddit",
+  "name": "Reddit Web (Shreddit) 实战操作技能",
+  "version": "1.0.0",
+  "domains": ["reddit.com", "*.reddit.com", "old.reddit.com"],
+  "summary": "独立 /login/ 页登录防 reCAPTCHA 401、网页端无原生 Poll、图文/视频/评论最佳组合路径",
+  "priority": 100,
+  "rules": [
+    {
+      "when": "登录 / 掉线重登",
+      "do": "不要点首页右上角内联 Log In 弹窗（极易触发 reCAPTCHA Enterprise 返回 HTTP 401）。请直接访问 https://www.reddit.com/login/（timeoutMs: 45000），然后调用 browser_credentials(action: 'fill') 自动填入账密与 2FA 验证码，再点击登录按钮提交；登录成功后可调用 browser_credentials(action: 'save') 更新凭据。"
+    },
+    {
+      "when": "发布投票帖（Poll）",
+      "do": "Reddit 官方已暂停桌面/网页端创建原生投票帖（仅限 iOS/Android App），切勿反复尝试寻找 Poll 按钮；网页端仅支持对已有 Poll 执行投票操作。"
+    },
+    {
+      "when": "发帖（纯文本 / 图文 / 视频 / 链接）与切换 Markdown",
+      "do": "进入目标社区或 /submit 页后，先选好社区与帖子类型 Tab，使用 browser_act(uploadChooser) 上传图片或视频文件（支持 Shadow DOM 文件选择器），确认正文与标题已渲染后再单独点击 Post，并通过返回回执确认 2xx 写请求或跳转至新帖链接，避免重复发帖。"
+    },
+    {
+      "when": "评论、二级回复与编辑保存",
+      "do": "点击 Reply 展开评论框后，等待新增输入框出现再 fill；提交评论/编辑 Save 后先查看 receipt.verified 与 diff.mutations（2xx 写请求即代表已成功提交），切勿在 pending_async 状态下盲目重复点击导致重复评论。"
+    },
+    {
+      "when": "批量巡检或切换账号",
+      "do": "通过 browser_profiles(profile, detail: true) 或 browser_credentials(action: 'list') 核对当前环境绑定账号，任务结束后务必调用 browser_finish_task(taskId) 或 browser_close(id) 自动回收浏览器窗口。"
+    }
+  ],
+  "notes": [
+    "Reddit 2026 Web (Shreddit) 大量使用 open Shadow DOM 与 Web Components，常规提取优先使用 browser_extract(mode: 'article') 或 selector+fields。",
+    "若页面弹出人机验证（reCAPTCHA / Arkose），立刻调用 browser_request_verification 交由人工完成。"
+  ]
+}

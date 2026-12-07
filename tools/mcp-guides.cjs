@@ -2,7 +2,10 @@
 
 const start = [
   'Get a window ID from browser_list. Filter by profile and use offset to read past the first 20 windows.',
-  'Use browser_profiles to choose a Profile. For a temporary task, choose a unique taskId and pass it to every browser_open for that task. Reuse the tab IDs returned for this task.',
+  'Use browser_profiles to choose a Profile, or pass profile + detail:true to read full Profile metadata (platform, url, proxy, flags, notes, and bound credentials).',
+  'For sign-in, re-login, 2FA/TOTP, or remembering passwords across both Chrome and BitBrowser, use browser_credentials (action: list|get|save|delete|fill|totp). Prefer action:"fill" to inject credentials (including Shadow DOM login forms and live 6-digit TOTP codes) directly without printing passwords.',
+  'When browser_open, navigate, or observe returns a siteSkill object ({ domain, uri, summary }) for a site you have not read yet in this task, immediately call resources/read on siteSkill.uri once and follow its site-specific playbook (applies equally to Chrome and BitBrowser).',
+  'For a temporary task, choose a unique taskId and pass it to every browser_open for that task. Reuse the tab IDs returned for this task.',
   'A persistent Profile can belong to one MCP connection at a time. If profile_busy names another Agent, keep the requested login isolated and report the idle alternatives. Switch only when the user has authorized the alternative Profile.',
   'For a task without an existing login, browser_open with ephemeral:true and taskId uses one in-memory Profile shared by that task’s ephemeral tabs. Omit profile and newProfile. Finish releases the temporary Profile after the tabs close.',
   'TaskMaster Desktop has a durable local task ledger. Call browser_jobs with recoverableOnly:true when the user asks what can be continued, or without the filter when reviewing tasks they might cancel. Start with a small limit.',

@@ -21,6 +21,8 @@ const { NetworkJsonTap } = require('./network-json.cjs');
 const { PageErrorTap } = require('./page-errors.cjs');
 const { startGateway } = require('./gateway.cjs');
 const { loadProfiles } = require('./profiles.cjs');
+const { loadProfileCredentials, generateTotp, normalizeOrigin, originMatchScore, fillLoginFieldsInDocument } = require('./profile-credentials.cjs');
+const { openSiteSkills, buildSampleSkillTemplate } = require('./site-skills.cjs');
 const { writeJson } = require('./profile-data.cjs');
 const { loadProfileProxies, parseStaticProxyLines } = require('./profile-proxies.cjs');
 const { probeBridgeExit } = require('./proxy-bridge.cjs');
@@ -84,12 +86,12 @@ const agentProfileLeases = createAgentProfileLeases();
 const navigationAdmission = createNavigationAdmission();
 
 let host, jobs, crawls, crawlBrowser, gateway, demo, demoBase, tray, floatingHud;
-let profiles, profileProxies, library, extensionCatalog, chromeStore, activityLog;
+let profiles, profileProxies, profileCredentials, siteSkills, library, extensionCatalog, chromeStore, activityLog;
 let chromeProvider, bitBrowser, macroRecorder;
 let bitProfiles = [];
 let bitReachable = false;
 let bitConfig = { enabled: false, baseUrl: 'http://127.0.0.1:54345', hasToken: false, maxConcurrentWindows: 8, keepOpenIds: [], keepOpenGroups: [] };
-let appSettings = { customChromePath: '', defaultLaunchMode: 'behind', copilotOverlay: false };
+let appSettings = { customChromePath: '', defaultLaunchMode: 'behind', copilotOverlay: false, allowAgentReadSecrets: true };
 let chromeDetection = { available: false, selected: null, candidates: [] };
 const passwordCsvImporter = new PasswordCsvImportManager();
 let cleaning, suspendBlocker;
@@ -256,6 +258,17 @@ function describeLiveAction(action, args = {}) {
       return { verb: '查询环境', detail: args.group ? `分组「${args.group}」` : args.refresh ? '实时刷新全部环境' : '获取环境列表' };
     case 'updateProfile':
       return { verb: '更新标签', detail: [args.group && `分组→${args.group}`, args.notes !== undefined && '更新备注'].filter(Boolean).join(' · ') };
+    case 'credentials': {
+      const opLabel = {
+        list: '查看环境凭据清单',
+        get: '读取凭据详情',
+        save: '保存/更新加密凭据',
+        delete: '删除已存凭据',
+        fill: '自动回填登录框与 2FA',
+        totp: '生成实时 2FA 动态码',
+      }[args.action] || '凭据操作';
+      return { verb: '凭据管理', detail: opLabel };
+    }
     case 'observe':
       return { verb: '读取页面', detail: args.since ? '读取页面增量变化' : '扫描页面可交互元素' };
     case 'find':
@@ -330,6 +343,13 @@ function summarizeLiveResult(action, result) {
   if (action === 'updateProfile' && Number.isInteger(result.updated)) {
     return `已更新 ${result.updated} 个环境`;
   }
+  if (action === 'credentials') {
+    if (Array.isArray(result.filled) && result.filled.length) return `已安全填入 ${result.filled.join(' / ')}`;
+    if (result.saved) return result.syncedToProvider ? '已保存并同步到比特档案' : '已加密保存到凭据库';
+    if (result.deleted) return '已删除凭据';
+    if (result.totpCode) return '已生成 6 位动态码';
+    if (Array.isArray(result.credentials)) return `共 ${result.credentials.length} 条凭据`;
+  }
   if (result.ok === false && result.error) return String(result.error).slice(0, 80);
   if (result.verified === false && result.error) return String(result.error).slice(0, 80);
   return '';
@@ -393,7 +413,7 @@ function consumeTaskBitProfiles(sessionId, taskId, disconnect) {
   return found;
 }
 
-const SILENT_LIVE_ACTIONS = new Set(['list', 'service', 'status', 'waitHandoff', 'waitCollection', 'disconnectTaskSession']);
+const SILENT_LIVE_ACTIONS = new Set(['list', 'service', 'status', 'waitHandoff', 'waitCollection', 'disconnectTaskSession', 'siteSkills']);
 
 function loggedOperation(source, action, args, client, run) {
   const privateTab = args.ephemeral === true || windows.get(args.id)?.temporaryProfile;
@@ -596,6 +616,7 @@ function publicWindow(entry) {
   const meta = entry.temporaryProfile ? null : findProfileMeta(profileId);
   const browserDialog = entry.engine.nativeDialogs?.last;
   const proxyExit = !entry.temporaryProfile && proxyExitFor(profileId);
+  const boundTaskId = entry.taskScope?.taskId || '';
   return {
     id, title, url, profileId,
     provider: provider || (isBitProfileId(profileId) ? 'bitbrowser' : 'chrome'),
@@ -613,7 +634,9 @@ function publicWindow(entry) {
     handoffRevision: entry.handoff.revision,
     ...(entry.privateLogin && { privateLogin: true }),
     status: browserDialog ? 'dialog' : humanLock ? 'locked' : status,
-    task, download, navigation,
+    ...(boundTaskId && { taskId: boundTaskId }),
+    task: task || boundTaskId,
+    download, navigation,
     ...(browserDialog && { dialog: browserDialog }),
   };
 }
@@ -983,7 +1006,8 @@ async function createWindow({ url = 'about:blank', profileId, restore = false, w
         if (waitForLoad) await loaded;
       }
       if (!entry.temporaryProfile) saveWindows();
-      return publicWindow(entry);
+      const matchedSkill = siteSkills?.matchUrl(entry.url || destination);
+      return { ...publicWindow(entry), ...(matchedSkill && { siteSkill: matchedSkill }) };
     } catch (error) {
       // Prevent half-open orphan BitBrowser windows if setup threw before returning to caller.
       if (entry && windows.has(entry.id)) {
@@ -1235,6 +1259,7 @@ async function runFormBatch(entry, steps) {
   const originalUrl = page.getURL();
   let completed = 0;
   let code;
+  let navigated = false;
   for (const step of steps) {
     if (entry.humanLock) { code = 'human_locked'; break; }
     if (entry.handoff.verification || entry.engine.nativeDialogs?.current) { code = 'dialog'; break; }
@@ -1245,17 +1270,33 @@ async function runFormBatch(entry, steps) {
     results.push(result);
     if (result.ok !== true || result.verified !== true) { code = result.code || 'unverified_step'; break; }
     completed++;
-    if (result.blocker || result.dialog || result.snapshot?.dialogs?.length || entry.engine.nativeDialogs?.current) {
+    // Only interrupt on NEW dialogs that appeared during this step (#B5), not pre-existing open modals!
+    if (result.blocker || result.dialog || result.diff?.addedDialogs?.length || entry.engine.nativeDialogs?.current) {
       code = 'dialog';
       break;
     }
-    if (entry.navigationVersion !== navigationVersion || page.getURL() !== originalUrl || result.openedWindow) {
+    const didNavigate = entry.navigationVersion !== navigationVersion || page.getURL() !== originalUrl || Boolean(result.openedWindow);
+    if (didNavigate) {
+      // Allow expected navigation on the FINAL step (#B16, e.g. [fill, press Enter]).
+      if (completed === steps.length) {
+        navigated = true;
+        break;
+      }
       code = 'navigation_changed';
       break;
     }
   }
   const verified = completed === steps.length && !code;
-  return { microBatch: true, ok: verified, verified, completed, requested: steps.length, results, ...(code && { code }) };
+  return {
+    microBatch: true,
+    ok: verified,
+    verified,
+    completed,
+    requested: steps.length,
+    results,
+    ...(navigated && { navigated: true, url: page.getURL(), title: page.getTitle() }),
+    ...(code && { code }),
+  };
 }
 
 function acquireJobFeed(entry, verifiedHandoff) {
@@ -1346,6 +1387,7 @@ async function deleteProfile(id) {
   }
   await closeProfile(id);
   await profileProxies.save({ profileId: id, mode: 'system' });
+  await profileCredentials?.removeForProfile(id).catch(() => {});
   await library.removeProfile(id);
   collectionProfiles.delete(id);
   for (const record of affected) closedTabs.delete(record.id);
@@ -1550,10 +1592,159 @@ function publicState() {
       connectedCount: bitBrowser ? bitBrowser.listConnectedProfileIds().length : 0,
     },
     settings: { ...appSettings },
+    siteSkills: siteSkills ? siteSkills.list() : [],
     platform: process.platform,
     profiles: items,
     defaultProfileId: defaultId,
     memory: { freeMB: Math.round(freemem() / mib), totalMB: Math.round(totalmem() / mib) },
+  };
+}
+
+async function collectProfileCredentials(profileId, { origin, includeSecrets = false } = {}) {
+  const canReveal = Boolean(includeSecrets && appSettings.allowAgentReadSecrets !== false);
+  const vaultItems = profileCredentials ? profileCredentials.list(profileId, { origin, includeSecrets: canReveal }) : [];
+  const merged = [...vaultItems];
+
+  if (isBitProfileId(profileId) && bitConfig.enabled && bitBrowser) {
+    try {
+      const detail = await bitBrowser.getProfileDetail(rawBitId(profileId));
+      const c = detail?.credential;
+      if (c && (c.username || c.password || c.totpSecret)) {
+        const alreadyInVault = merged.some(v =>
+          v.source === 'bitbrowser' ||
+          (c.username && v.username && v.username.toLowerCase() === c.username.toLowerCase() &&
+            (!c.origin || !v.origin || originMatchScore(v.origin, c.origin) > 0)));
+        if (!alreadyInVault) {
+          const totp = c.totpSecret ? generateTotp(c.totpSecret) : null;
+          const record = {
+            credentialId: c.credentialId,
+            profileId,
+            origin: normalizeOrigin(c.origin) || c.origin || '',
+            platform: c.platform || '',
+            username: c.username || '',
+            hasPassword: Boolean(c.password),
+            hasTotp: Boolean(c.totpSecret),
+            source: 'bitbrowser',
+            ...(canReveal && c.password ? { password: c.password } : {}),
+            ...(canReveal && c.totpSecret ? { totpSecret: c.totpSecret } : {}),
+            ...(canReveal && totp ? { totpCode: totp.code, totpRemainingSeconds: totp.remainingSeconds } : {}),
+          };
+          if (!origin || !record.origin || originMatchScore(record.origin, origin) > 0) {
+            merged.push(record);
+          }
+        }
+      }
+    } catch {}
+  }
+  return merged;
+}
+
+async function resolveProfileCredentialSecrets(profileId, { credentialId, origin } = {}) {
+  const rawVault = profileCredentials ? profileCredentials.list(profileId, { includeSecrets: true }) : [];
+  const candidates = [...rawVault];
+  if (isBitProfileId(profileId) && bitConfig.enabled && bitBrowser) {
+    try {
+      const detail = await bitBrowser.getProfileDetail(rawBitId(profileId));
+      const c = detail?.credential;
+      if (c && (c.username || c.password || c.totpSecret)) {
+        candidates.push({
+          credentialId: c.credentialId,
+          profileId,
+          origin: normalizeOrigin(c.origin) || c.origin || '',
+          platform: c.platform || '',
+          username: c.username || '',
+          password: c.password || '',
+          totpSecret: c.totpSecret || '',
+          hasPassword: Boolean(c.password),
+          hasTotp: Boolean(c.totpSecret),
+          source: 'bitbrowser',
+        });
+      }
+    } catch {}
+  }
+  if (!candidates.length) return null;
+  if (credentialId) return candidates.find(c => c.credentialId === credentialId) || null;
+  if (origin) {
+    const scored = candidates
+      .map(c => ({ c, score: originMatchScore(c.origin || c.platform, origin) }))
+      .filter(x => x.score > 0)
+      .sort((a, b) => b.score - a.score);
+    if (scored.length) return scored[0].c;
+  }
+  if (candidates.length === 1) return candidates[0];
+  return candidates.find(c => c.source === 'bitbrowser') || candidates[0];
+}
+
+async function buildProfileDetail(target, { includeSecrets = false } = {}) {
+  const canReveal = Boolean(includeSecrets && appSettings.allowAgentReadSecrets !== false);
+  const credentials = await collectProfileCredentials(target.id, { includeSecrets: canReveal });
+  const runningTabs = [...windows.values()].filter(e => e.profileId === target.id).length;
+  if (isBitProfileId(target.id)) {
+    let detail = null;
+    if (bitConfig.enabled && bitBrowser) {
+      detail = await bitBrowser.getProfileDetail(rawBitId(target.id)).catch(() => null);
+    }
+    const { credential: _rawCred, ...rest } = detail || {};
+    return {
+      id: target.id,
+      rawBitId: rawBitId(target.id),
+      provider: 'bitbrowser',
+      name: detail?.name || target.name,
+      group: detail?.group ?? target.group ?? '',
+      platform: detail?.platform || '',
+      url: detail?.url || '',
+      notes: detail?.notes ?? target.notes ?? '',
+      coreProduct: detail?.coreProduct || target.coreProduct || 'chrome',
+      coreVersion: detail?.coreVersion || target.coreVersion || null,
+      coreMajor: detail?.coreMajor || target.coreMajor || null,
+      open: Boolean(bitBrowser?.getConnection(rawBitId(target.id)) || runningTabs > 0 || target.running),
+      tabCount: runningTabs,
+      keepOpenAfterTask: bitBrowser ? bitBrowser.shouldKeepOpen(rawBitId(target.id), detail?.group || target.group) : false,
+      proxySummary: detail?.proxySummary || { mode: 'provider_managed' },
+      browserFlags: detail?.browserFlags || {},
+      extra: detail?.extra || {},
+      allowAgentReadSecrets: appSettings.allowAgentReadSecrets !== false,
+      credentials,
+      ...rest,
+      id: target.id,
+      credentials,
+    };
+  }
+  const meta = profiles.get(target.id) || target;
+  const proxyStatus = profileProxies?.status(target.id);
+  const extensions = library?.extensionStatus(target.id) || [];
+  return {
+    id: target.id,
+    provider: 'chrome',
+    name: meta.name,
+    group: meta.group || '',
+    notes: meta.notes || '',
+    tags: meta.tags || [],
+    color: meta.color || '',
+    launchMode: meta.launchMode || appSettings.defaultLaunchMode || 'behind',
+    lang: meta.lang || '',
+    timezone: meta.timezone || '',
+    muted: meta.muted === true,
+    assetDiet: meta.assetDiet === true,
+    startupUrls: meta.startupUrls || [],
+    open: Boolean(chromeProvider?.getInstance(target.id) || runningTabs > 0),
+    tabCount: runningTabs,
+    mode: collectionProfiles.has(target.id) ? 'collection' : 'realtime',
+    proxySummary: proxyStatus ? {
+      mode: proxyStatus.mode || 'system',
+      protocol: proxyStatus.protocol || undefined,
+      egressStatus: proxyStatus.egressStatus || 'inactive',
+      ...(proxyStatus.egress && { egress: proxyStatus.egress }),
+      ...(proxyStatus.restartRequired && { restartRequired: true }),
+    } : { mode: 'system' },
+    browserFlags: {
+      muted: meta.muted === true,
+      assetDiet: meta.assetDiet === true,
+      launchMode: meta.launchMode || appSettings.defaultLaunchMode || 'behind',
+    },
+    extensions: extensions.map(ext => ({ id: ext.id, name: ext.name, version: ext.version })),
+    allowAgentReadSecrets: appSettings.allowAgentReadSecrets !== false,
+    credentials,
   };
 }
 
@@ -1635,6 +1826,15 @@ async function dispatchBrowser(action, args, source, client) {
         throw error;
       }
       emit('state', publicState());
+    }
+    if (args.detail === true || args.profile) {
+      const target = resolveAnyProfile(args.profile);
+      if (!target) throw Error(`找不到环境：${args.profile || '默认资料'}`);
+      if (external) checkAgentProfile(target.id, sessionId);
+      if (args.includeSecrets === true && appSettings.allowAgentReadSecrets === false) {
+        throw Object.assign(Error('当前设置已关闭「允许 Agent 读取凭据明文」，请改用 browser_credentials(action:"fill") 免明文回填，或在设置中开启。'), { code: 'secret_read_disabled' });
+      }
+      return buildProfileDetail(target, { includeSecrets: args.includeSecrets === true });
     }
     const base = publicProfiles(sessionId);
     const allItems = base.profiles;
@@ -1724,6 +1924,160 @@ async function dispatchBrowser(action, args, source, client) {
       ...(args.notes !== undefined && { notes: args.notes }),
       ...(args.group !== undefined && { group: args.group }),
     };
+  }
+  if (action === 'siteSkills') {
+    if (args.mode === 'list') return siteSkills ? siteSkills.list() : [];
+    const text = siteSkills ? siteSkills.renderMarkdown(args.id) : null;
+    if (!text) throw Object.assign(Error(`找不到 Site Skill：${args.id}`), { code: 'site_skill_not_found' });
+    return { id: args.id, text };
+  }
+  if (action === 'credentials') {
+    const op = args.action;
+    const winEntry = args.id ? entryFor(args.id) : null;
+    if (winEntry) checkEntry(winEntry);
+    const target = winEntry
+      ? findProfileMeta(winEntry.profileId)
+      : resolveAnyProfile(args.profile);
+    if (!target) throw Error(`找不到环境：${args.profile || '默认资料'}`);
+    if (external && !winEntry) checkAgentProfile(target.id, sessionId);
+    const effectiveOrigin = args.origin || (winEntry?.url && /^https?:\/\//i.test(winEntry.url) ? winEntry.url : '');
+
+    if (op === 'list') {
+      const wantSecrets = args.includeSecrets === true;
+      if (wantSecrets && appSettings.allowAgentReadSecrets === false) {
+        throw Object.assign(Error('当前设置已关闭「允许 Agent 读取凭据明文」，请改用 action:"fill" 免明文回填或在设置中开启。'), { code: 'secret_read_disabled' });
+      }
+      const credentials = await collectProfileCredentials(target.id, { origin: effectiveOrigin || undefined, includeSecrets: wantSecrets });
+      return {
+        profileId: target.id,
+        profileName: target.name,
+        provider: target.provider,
+        allowAgentReadSecrets: appSettings.allowAgentReadSecrets !== false,
+        credentials,
+      };
+    }
+    if (op === 'get') {
+      if (appSettings.allowAgentReadSecrets === false) {
+        throw Object.assign(Error('当前设置已关闭「允许 Agent 读取凭据明文」，请改用 action:"fill" 免明文回填或在设置中开启。'), { code: 'secret_read_disabled' });
+      }
+      const found = await resolveProfileCredentialSecrets(target.id, { credentialId: args.credentialId, origin: effectiveOrigin || undefined });
+      if (!found) throw Object.assign(Error('该环境未找到匹配的已保存凭据。'), { code: 'credential_not_found' });
+      const totp = found.totpSecret ? generateTotp(found.totpSecret) : null;
+      return {
+        ...found,
+        ...(totp ? { totpCode: totp.code, totpRemainingSeconds: totp.remainingSeconds } : {}),
+      };
+    }
+    if (op === 'totp') {
+      const found = await resolveProfileCredentialSecrets(target.id, { credentialId: args.credentialId, origin: effectiveOrigin || undefined });
+      if (!found?.totpSecret) throw Object.assign(Error('该凭据未配置 2FA / TOTP 密钥。'), { code: 'totp_not_configured' });
+      const totp = generateTotp(found.totpSecret);
+      if (!totp) throw Object.assign(Error('2FA / TOTP 密钥格式无效。'), { code: 'invalid_totp_secret' });
+      return {
+        credentialId: found.credentialId,
+        profileId: target.id,
+        username: found.username || '',
+        origin: found.origin || '',
+        totpCode: totp.code,
+        remainingSeconds: totp.remainingSeconds,
+        period: totp.period,
+      };
+    }
+    if (op === 'save') {
+      const saved = await profileCredentials.save(target.id, {
+        credentialId: args.credentialId,
+        origin: effectiveOrigin || undefined,
+        platform: args.platform,
+        username: args.username,
+        password: args.password,
+        totpSecret: args.totpSecret,
+        email: args.email,
+        phone: args.phone,
+        recoveryNotes: args.recoveryNotes,
+        source: 'tmd_vault',
+      });
+      let syncedToProvider = false;
+      if (args.syncToProvider === true && isBitProfileId(target.id) && bitConfig.enabled) {
+        const res = await bitBrowser.syncCredentialToProfile(rawBitId(target.id), {
+          username: args.username,
+          password: args.password,
+          totpSecret: args.totpSecret,
+          platform: args.platform,
+          url: args.origin || effectiveOrigin || undefined,
+        });
+        syncedToProvider = Boolean(res?.synced);
+      }
+      return { ok: true, saved: true, syncedToProvider, credential: saved };
+    }
+    if (op === 'delete') {
+      return profileCredentials.remove(target.id, args.credentialId);
+    }
+    if (op === 'fill') {
+      if (!winEntry) throw Error('自动回填凭据需要提供目标窗口 id。');
+      if (winEntry.humanLock && source !== 'human') {
+        throw Object.assign(Error('用户正在手动操作此窗口（人工接管锁已开启），请等待解锁后再继续。'), { code: 'human_locked' });
+      }
+      const found = await resolveProfileCredentialSecrets(target.id, { credentialId: args.credentialId, origin: effectiveOrigin || undefined });
+      if (!found) throw Object.assign(Error('当前环境与站点未找到可回填的凭据，请先用 action:"save" 保存或检查档案账密。'), { code: 'credential_not_found' });
+      const totp = found.totpSecret ? generateTotp(found.totpSecret) : null;
+      const loginName = found.username || found.email || '';
+
+      // Explicit ref mode (supports both fast fill & character-by-character type)
+      if (args.usernameRef || args.passwordRef || args.totpRef) {
+        const filled = [];
+        const fillOne = async (refName, label, value) => {
+          if (!refName || !value) return;
+          const snap = await winEntry.engine.observe({ scope: 'all' });
+          if (args.mode === 'type') {
+            await winEntry.engine.act({ type: 'click', ref: refName, revision: snap.revision });
+            const focused = await winEntry.engine.observe({ focus: true });
+            if (focused.focus?.focusId) {
+              const r = await winEntry.engine.act({ type: 'type', focusId: focused.focus.focusId, text: value });
+              if (r?.ok) filled.push(label);
+              return;
+            }
+          }
+          const r = await winEntry.engine.act({ type: 'fill', ref: refName, revision: snap.revision, text: value });
+          if (r?.ok) filled.push(label);
+        };
+        await fillOne(args.usernameRef, 'username', loginName);
+        await fillOne(args.passwordRef, 'password', found.password);
+        await fillOne(args.totpRef, 'totp', totp?.code);
+        const afterSnap = await winEntry.engine.observe({ scope: 'visible' }).catch(() => null);
+        return {
+          ok: filled.length > 0,
+          verified: filled.length > 0,
+          filled,
+          credentialId: found.credentialId,
+          username: loginName,
+          hasTotpUsed: filled.includes('totp'),
+          protected: true,
+          ...(afterSnap?.revision && { revision: afterSnap.revision }),
+        };
+      }
+
+      // Universal Shadow-DOM-piercing login field auto-fill (never leaks plaintext password in result!)
+      const script = { code: `(${fillLoginFieldsInDocument.toString()})(${JSON.stringify({
+        username: loginName,
+        password: found.password || '',
+        totpCode: totp?.code || '',
+      })})` };
+      const fillRes = await winEntry.page.executeJavaScriptInIsolatedWorld(1024, [script]);
+      const afterSnap = await winEntry.engine.observe({ scope: 'visible' }).catch(() => null);
+      return {
+        ok: Boolean(fillRes?.ok),
+        verified: Boolean(fillRes?.ok),
+        filled: fillRes?.filled || [],
+        skipped: fillRes?.skipped || [],
+        detectedFields: fillRes?.detectedFields || {},
+        credentialId: found.credentialId,
+        username: loginName,
+        hasTotpUsed: Boolean(fillRes?.filled?.includes('totp')),
+        protected: true,
+        ...(afterSnap?.revision && { revision: afterSnap.revision }),
+      };
+    }
+    throw Error('未知的凭据操作类型。');
   }
   if (action === 'service') {
     return {
@@ -2131,7 +2485,13 @@ async function dispatchWindowAction(action, args, source, client, sessionId, ent
       return action === 'submitJob' ? jobs.submit(args) : jobs.resume(args, { verifiedHandoff, priorApproval: true });
     });
   }
-  if (action === 'observe') return readPage(() => entry.engine.observe(args));
+  if (action === 'observe') {
+    return readPage(async () => {
+      const snap = await entry.engine.observe(args);
+      const matchedSkill = siteSkills?.matchUrl(snap?.url || entry.url);
+      return matchedSkill ? { ...snap, siteSkill: matchedSkill } : snap;
+    });
+  }
   if (action === 'find') return readPage(() => entry.engine.find(args));
   if (action === 'extract') return readPage(() => entry.engine.extract(args));
   if (action === 'fanout') {
@@ -2265,6 +2625,11 @@ async function dispatchWindowAction(action, args, source, client, sessionId, ent
       status: result?.ok === false ? 'failed' : 'ready',
       task: result?.error || (typeof result?.feedback === 'string' ? result.feedback : ''),
     });
+    const landedUrl = (act.type === 'navigate' ? entry.view.webContents.getURL() : result?.diff?.urlChanged) || '';
+    const matchedSkill = landedUrl ? siteSkills?.matchUrl(landedUrl) : null;
+    if (matchedSkill && result && typeof result === 'object') {
+      result = { ...result, siteSkill: matchedSkill };
+    }
     return action === 'batch' && group.length === 1 ? { results: [result] } : result;
   });
   if (scope) (entry.pendingInputs ||= new Map()).set(operation, scope);
@@ -2425,9 +2790,63 @@ async function handleShellRequest(action, args) {
         appSettings.defaultLaunchMode = args.defaultLaunchMode;
       }
       if (typeof args.copilotOverlay === 'boolean') appSettings.copilotOverlay = args.copilotOverlay;
+      if (typeof args.allowAgentReadSecrets === 'boolean') appSettings.allowAgentReadSecrets = args.allowAgentReadSecrets;
       await saveJson(dataPath('app-settings.json'), appSettings);
       emit('state', publicState());
       return { settings: { ...appSettings }, chrome: chromeDetection };
+    }
+    case 'siteSkillsList': return siteSkills ? siteSkills.list() : [];
+    case 'siteSkillImportDialog': {
+      const choice = await dialog.showOpenDialog(host, {
+        title: '导入 Site Skill（JSON 说明文件或 ZIP 压缩包）',
+        properties: ['openFile'],
+        filters: [{ name: 'Site Skill (JSON / ZIP)', extensions: ['json', 'zip'] }],
+      });
+      if (choice.canceled || !choice.filePaths[0]) return null;
+      const imported = await siteSkills.importFromFile(choice.filePaths[0]);
+      emit('state', publicState());
+      return imported;
+    }
+    case 'siteSkillImportFile': {
+      const imported = await siteSkills.importFromFile(args.filePath);
+      emit('state', publicState());
+      return imported;
+    }
+    case 'siteSkillToggle': {
+      const toggled = await siteSkills.setEnabled(args.id, Boolean(args.enabled));
+      emit('state', publicState());
+      return toggled;
+    }
+    case 'siteSkillDelete': {
+      const deleted = await siteSkills.remove(args.id);
+      emit('state', publicState());
+      return deleted;
+    }
+    case 'siteSkillExport': {
+      const jsonText = siteSkills.exportJson(args.id);
+      const choice = await dialog.showSaveDialog(host, {
+        title: '导出并共享 Site Skill (JSON)',
+        defaultPath: `${args.id || 'site-skill'}.json`,
+        filters: [{ name: 'Site Skill JSON', extensions: ['json'] }],
+      });
+      if (choice.canceled || !choice.filePath) return null;
+      await saveJson(choice.filePath, JSON.parse(jsonText));
+      return { exported: true, path: choice.filePath };
+    }
+    case 'siteSkillExportTemplate': {
+      const tpl = buildSampleSkillTemplate();
+      if (args.copy === true) {
+        clipboard.writeText(JSON.stringify(tpl, null, 2) + '\n');
+        return { copied: true };
+      }
+      const choice = await dialog.showSaveDialog(host, {
+        title: '保存 Site Skill JSON 说明模板',
+        defaultPath: 'site-skill-template.json',
+        filters: [{ name: 'Site Skill JSON', extensions: ['json'] }],
+      });
+      if (choice.canceled || !choice.filePath) return null;
+      await saveJson(choice.filePath, tpl);
+      return { saved: true, path: choice.filePath };
     }
     case 'chooseChromeExecutable': {
       const choice = await dialog.showOpenDialog(host, {
@@ -3142,6 +3561,11 @@ async function start() {
 
   await serveDemo();
   profiles = await loadProfiles(dataPath('profiles.json'));
+  profileCredentials = await loadProfileCredentials(dataPath('profile-credentials.json'), safeStorage);
+  siteSkills = await openSiteSkills({
+    builtinDir: path.join(__dirname, 'site-skills'),
+    userDir: dataPath('site-skills'),
+  });
   profileProxies = await loadProfileProxies(dataPath('profile-proxies.json'), safeStorage, {
     allowLoopback: isSmoke,
     allowAuthenticatedSocks5: true,

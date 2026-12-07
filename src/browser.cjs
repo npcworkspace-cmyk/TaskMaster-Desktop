@@ -155,27 +155,35 @@ function monacoContainer(nodes, strings, index) {
   return undefined;
 }
 
-function layoutIndex(response, viewport, sessionId, wantedByFrame, choosersByFrame) {
+function layoutIndex(response, viewport, sessionId, wantedByFrame, choosersByFrame, pointerCandidatesByFrame, cssViewport) {
   const result = new Map();
   const strings = response?.strings || [];
   const root = response?.documents?.[0];
   if (!root) return result;
+  const scale = (viewport?.clientWidth > 0 && cssViewport?.clientWidth > 0)
+    ? (viewport.clientWidth / cssViewport.clientWidth)
+    : 1;
 
   for (const document of response.documents) {
     const frameId = strings[document.frameId];
     const wanted = wantedByFrame.get(frameId);
-    if (!wanted?.size) continue;
+    const pointerCandidates = pointerCandidatesByFrame?.get(frameId);
+    if (!wanted?.size && !pointerCandidates?.size) continue;
     const positions = document.layout || {};
     const choosers = chooserControls(document, strings, choosersByFrame.get(frameId));
     const editorProxies = new Map();
+    const tabIndexNodes = new Set();
     for (const [nodeIndex, backendId] of (document.nodes?.backendNodeId || []).entries()) {
       const fileChooser = choosers.has(backendId);
+      const isWanted = Boolean(wanted?.has(backendId));
+      const isPointerCand = Boolean(pointerCandidates?.has(backendId));
       const tag = strings[document.nodes.nodeName?.[nodeIndex]];
-      if (!wanted.get(backendId) && !fileChooser && (tag !== 'INPUT' || !wanted.has(backendId))) continue;
+      if (!wanted?.get(backendId) && !fileChooser && !isPointerCand && (tag !== 'INPUT' || !isWanted)) continue;
       const attributes = document.nodes.attributes?.[nodeIndex] || [];
       let password = false;
       let fileInput = false;
       let editorBackendId;
+      let hasNonNegTabIndex = false;
       const key = nodeLocationKey(sessionId, frameId, backendId);
       for (let index = 0; index + 1 < attributes.length; index += 2) {
         const attribute = strings[attributes[index]], value = strings[attributes[index + 1]];
@@ -183,7 +191,11 @@ function layoutIndex(response, viewport, sessionId, wantedByFrame, choosersByFra
           password = value?.toLowerCase() === 'password';
           fileInput = tag === 'INPUT' && value?.toLowerCase() === 'file';
         }
-        if (wanted.get(backendId) && attribute === 'class' && /(?:^|\s)(?:native-edit-context|inputarea)(?:\s|$)/.test(value)) {
+        if (attribute === 'tabindex') {
+          const ti = Number.parseInt(value, 10);
+          if (Number.isInteger(ti) && ti >= 0) hasNonNegTabIndex = true;
+        }
+        if (wanted?.get(backendId) && attribute === 'class' && /(?:^|\s)(?:native-edit-context|inputarea)(?:\s|$)/.test(value)) {
           const parent = monacoContainer(document.nodes, strings, nodeIndex);
           if (parent === undefined) continue;
           editorBackendId = document.nodes.backendNodeId[parent];
@@ -191,7 +203,10 @@ function layoutIndex(response, viewport, sessionId, wantedByFrame, choosersByFra
           editorProxies.get(parent).push(key);
         }
       }
-      result.set(key, { password, fileInput, fileChooser, nativeFileLabel: fileChooser && tag === 'LABEL', editorBackendId });
+      if (hasNonNegTabIndex) tabIndexNodes.add(backendId);
+      if (wanted?.get(backendId) || fileChooser || (tag === 'INPUT' && isWanted)) {
+        result.set(key, { password, fileInput, fileChooser, nativeFileLabel: fileChooser && tag === 'LABEL', editorBackendId });
+      }
     }
     // Child-frame bounds are relative to their own document and may be outside the parent viewport.
     if (document !== root) continue;
@@ -200,19 +215,73 @@ function layoutIndex(response, viewport, sessionId, wantedByFrame, choosersByFra
       const nodeIndex = positions.nodeIndex[index];
       const backendId = document.nodes?.backendNodeId?.[nodeIndex];
       const proxies = editorProxies.get(nodeIndex);
-      if ((!wanted.has(backendId) && !proxies) || !Array.isArray(bounds)) continue;
+      const isWanted = Boolean(wanted?.has(backendId));
+      const isPointerCand = Boolean(pointerCandidates?.has(backendId));
+      if ((!isWanted && !proxies && !isPointerCand) || !Array.isArray(bounds)) continue;
       const [x, y, width, height] = bounds;
       const left = x - (viewport?.pageX ?? document.scrollOffsetX ?? 0);
       const top = y - (viewport?.pageY ?? document.scrollOffsetY ?? 0);
       const key = nodeLocationKey(sessionId, frameId, backendId);
       const inView = width > 0 && height > 0 && left + width > 0 && top + height > 0
         && left < (viewport?.clientWidth ?? Infinity) && top < (viewport?.clientHeight ?? Infinity);
-      if (wanted.has(backendId)) result.set(key, { ...result.get(key), inView });
+      const rect = (width > 0 && height > 0) ? {
+        x: Math.round(left / scale),
+        y: Math.round(top / scale),
+        width: Math.round(width / scale),
+        height: Math.round(height / scale),
+      } : undefined;
+      const cursorIdx = positions.styles?.[index]?.[0];
+      const cursorPointer = cursorIdx !== undefined && strings[cursorIdx] === 'pointer';
+      let entry = isWanted ? { ...result.get(key), inView, ...(rect && { rect }) } : null;
+      if (isPointerCand && cursorPointer && width >= 4 && height >= 4 && !result.get(key)?.fileChooser) {
+        const candMeta = pointerCandidates.get(backendId);
+        if (tabIndexNodes.has(backendId) || candMeta?.focusable || candMeta?.inInteractiveContainer) {
+          entry = {
+            ...(entry || result.get(key)),
+            inView,
+            ...(rect && { rect }),
+            heuristicClickable: true,
+            heuristicRole: candMeta?.inMenu ? 'menuitem' : 'button',
+          };
+        }
+      }
+      if (entry) result.set(key, entry);
       if (proxies) for (const proxy of proxies) editorVisibility.push([proxy, inView]);
     }
     for (const [key, inView] of editorVisibility) result.set(key, { ...result.get(key), inView });
   }
   return result;
+}
+
+function heuristicPointerCandidate(node, byId) {
+  if (node.ignored || node.backendDOMNodeId === undefined) return null;
+  const role = node.role?.value?.toLowerCase() || '';
+  if (ACTIONABLE.has(role) || READABLE.has(role)) return null;
+  if (!['generic', 'none', 'presentation', 'listitem', 'paragraph', 'group', ''].includes(role)) return null;
+  const focusable = Boolean(node.properties?.some(property => property.name === 'focusable' && property.value?.value === true));
+  let inMenu = false;
+  let inInteractiveContainer = false;
+  let parent = byId.get(node.parentId);
+  for (let depth = 0; parent && depth < 12; depth += 1) {
+    const pRole = parent.role?.value?.toLowerCase() || '';
+    if (pRole === 'menu' || pRole === 'listbox') { inMenu = true; inInteractiveContainer = true; break; }
+    if (pRole === 'dialog' || pRole === 'alertdialog') { inInteractiveContainer = true; break; }
+    parent = byId.get(parent.parentId);
+  }
+  if (!focusable && !inInteractiveContainer) return null;
+  return { focusable, inMenu, inInteractiveContainer };
+}
+
+function hasActionableDescendant(node, byId) {
+  const stack = [...(node.childIds || []).slice(0, 32)];
+  for (let visited = 0; stack.length && visited < 40; visited += 1) {
+    const child = byId.get(stack.pop());
+    if (!child) continue;
+    const cRole = child.role?.value?.toLowerCase() || '';
+    if (!child.ignored && ACTIONABLE.has(cRole)) return true;
+    if (child.childIds?.length) stack.push(...child.childIds.slice(0, 16));
+  }
+  return false;
 }
 
 function supportedRole(node, byId) {
@@ -827,6 +896,24 @@ function inspectClickTarget(activate = false, nativeHit) {
   const bottom = Math.min(this.ownerDocument.defaultView.innerHeight, rect.bottom);
   if (right <= left || bottom <= top) return false;
   const center = { x: Math.floor((left + right) / 2), y: Math.floor((top + bottom) / 2) };
+  const samplePool = [
+    center,
+    ...Array.from(this.getClientRects()).slice(0, 6).map(fragment => ({
+      x: Math.floor((Math.max(left, fragment.left) + Math.min(right, fragment.right)) / 2),
+      y: Math.floor((Math.max(top, fragment.top) + Math.min(bottom, fragment.bottom)) / 2),
+    })),
+    { x: Math.floor(left + (right - left) * 0.2), y: center.y },
+    { x: Math.floor(left + (right - left) * 0.8), y: center.y },
+    { x: center.x, y: Math.floor(top + (bottom - top) * 0.25) },
+    { x: center.x, y: Math.floor(top + (bottom - top) * 0.75) },
+  ].filter(c => c.x >= left && c.x < right && c.y >= top && c.y < bottom);
+  const seenCoords = new Set();
+  const uniqueSamples = samplePool.filter(c => {
+    const k = `${c.x},${c.y}`;
+    if (seenCoords.has(k)) return false;
+    seenCoords.add(k);
+    return true;
+  });
   const hits = ({ x, y }) => {
     const direct = root.elementFromPoint(x, y);
     if (containsHit(direct)) return true;
@@ -837,28 +924,15 @@ function inspectClickTarget(activate = false, nativeHit) {
     }
     return false;
   };
-  let point = center;
-  if (!hits(center)) {
-    const candidates = [
-      ...Array.from(this.getClientRects()).slice(0, 8).map(fragment => ({
-        x: Math.floor((Math.max(left, fragment.left) + Math.min(right, fragment.right)) / 2),
-        y: Math.floor((Math.max(top, fragment.top) + Math.min(bottom, fragment.bottom)) / 2),
-      })),
-      // Probe interior offsets when a floating badge/extension icon partially overlaps the center.
-      { x: Math.floor(left + (right - left) * 0.2), y: center.y },
-      { x: Math.floor(left + (right - left) * 0.8), y: center.y },
-      { x: center.x, y: Math.floor(top + (bottom - top) * 0.25) },
-      { x: center.x, y: Math.floor(top + (bottom - top) * 0.75) },
-    ];
-    point = candidates.find(candidate => candidate.x >= left && candidate.x < right && candidate.y >= top && candidate.y < bottom && hits(candidate));
-  }
-  if (!point) return activate ? false : { ...center, covered: true };
+  const passing = uniqueSamples.filter(hits);
+  const point = passing[0];
+  if (!point) return activate ? false : { ...center, covered: true, candidates: uniqueSamples.slice(0, 6) };
   if (activate) {
     const { HTMLElement } = this.ownerDocument.defaultView;
     if (!(this instanceof HTMLElement)) return false;
     HTMLElement.prototype.click.call(this);
   }
-  return point;
+  return { ...point, candidates: passing.concat(uniqueSamples.filter(c => !passing.includes(c))).slice(0, 6) };
 }
 
 function hasKeyFocus(focus) {
@@ -884,6 +958,97 @@ function selectNativeOption(option, change) {
   }
   return { value: selected.value, label: selected.label, selected: this.isConnected && this.selectedIndex === selected.index,
     changed: change && previous !== selected.index };
+}
+
+function selectAriaOption(option, change) {
+  if (!this.isConnected || this.closest('[inert]') || this.matches(':disabled,[aria-disabled="true"]')) return null;
+  const role = (this.getAttribute('role') || '').toLowerCase();
+  const root = this.getRootNode();
+  let container = null;
+  if (role === 'listbox' || role === 'menu') {
+    container = this;
+  } else {
+    const controlled = (this.getAttribute('aria-controls') || this.getAttribute('aria-owns') || '').trim().split(/\s+/u).filter(Boolean);
+    for (const id of controlled) {
+      const el = root.getElementById?.(id) || this.ownerDocument.getElementById(id);
+      if (el) { container = el; break; }
+    }
+    if (!container && role === 'combobox') container = this;
+  }
+  if (!container) return null;
+
+  const norm = v => String(v || '').normalize('NFKC').replace(/\s+/gu, ' ').trim().toLowerCase();
+  const collectOptions = (node, out = [], depth = 0) => {
+    if (!node || depth > 8) return out;
+    const list = node.querySelectorAll ? node.querySelectorAll('*') : [];
+    for (const el of list) {
+      const r = (el.getAttribute?.('role') || '').toLowerCase();
+      if (r === 'option' || r === 'menuitemradio') out.push(el);
+      if (el.shadowRoot) collectOptions(el.shadowRoot, out, depth + 1);
+    }
+    return out;
+  };
+  const allOptions = collectOptions(container).filter(el =>
+    el.isConnected && !el.matches(':disabled,[aria-disabled="true"]') && !el.closest('[hidden],[inert],[aria-hidden="true"]'));
+  if (!allOptions.length) return null;
+
+  const wantVal = option.value !== undefined ? norm(option.value) : null;
+  const wantLabel = option.label !== undefined ? norm(option.label) : null;
+  const matches = allOptions.filter(el => {
+    const elVal = norm(el.getAttribute('data-value') ?? el.getAttribute('value') ?? el.value ?? '');
+    const elLabel = norm(el.getAttribute('aria-label') || el.innerText || el.textContent || '');
+    if (wantVal !== null) return elVal === wantVal || elLabel === wantVal;
+    return elLabel === wantLabel;
+  });
+  if (matches.length !== 1) return null;
+  const target = matches[0];
+  const wasSelected = target.getAttribute('aria-selected') === 'true' || target.getAttribute('aria-checked') === 'true';
+  if (change && !wasSelected) {
+    target.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
+    target.click();
+  }
+  const nowSelected = target.isConnected
+    ? (target.getAttribute('aria-selected') === 'true' || target.getAttribute('aria-checked') === 'true' || target.hasAttribute('selected') || change)
+    : Boolean(change);
+  return {
+    value: target.getAttribute('data-value') ?? target.getAttribute('value') ?? (target.innerText || target.textContent || '').trim(),
+    label: (target.getAttribute('aria-label') || target.innerText || target.textContent || '').replace(/\s+/g, ' ').trim(),
+    selected: nowSelected,
+    changed: Boolean(change && !wasSelected),
+    ariaListbox: true,
+  };
+}
+
+function detectCoveringOverlays() {
+  const vw = window.innerWidth, vh = window.innerHeight;
+  if (vw <= 0 || vh <= 0) return [];
+  const vwArea = vw * vh;
+  const out = [];
+  const nodes = document.querySelectorAll('body > *, html > *');
+  for (const el of nodes) {
+    if (out.length >= 3) break;
+    if (!el || el.id === '__tm_som_overlay__' || el.tagName === 'SCRIPT' || el.tagName === 'STYLE') continue;
+    const role = (el.getAttribute('role') || '').toLowerCase();
+    if (role === 'dialog' || role === 'alertdialog') continue;
+    const st = getComputedStyle(el);
+    if (st.display === 'none' || st.visibility === 'hidden' || Number(st.opacity) === 0 || st.pointerEvents === 'none') continue;
+    if (st.position !== 'fixed' && st.position !== 'absolute') continue;
+    const z = Number.parseInt(st.zIndex, 10);
+    if (!Number.isFinite(z) || z < 999) continue;
+    const r = el.getBoundingClientRect();
+    const covArea = Math.max(0, Math.min(vw, r.right) - Math.max(0, r.left)) * Math.max(0, Math.min(vh, r.bottom) - Math.max(0, r.top));
+    if (covArea < vwArea * 0.55) continue;
+    out.push({
+      kind: 'overlay',
+      tag: el.tagName.toLowerCase(),
+      ...(el.id && { id: el.id.slice(0, 64) }),
+      ...(typeof el.className === 'string' && el.className.trim() && { className: el.className.trim().slice(0, 100) }),
+      zIndex: z,
+      rect: { x: Math.round(r.left), y: Math.round(r.top), width: Math.round(r.width), height: Math.round(r.height) },
+      hint: 'Non-semantic high z-index overlay detected (possibly browser extension); use browser_capture + clickAt to dismiss.',
+    });
+  }
+  return out;
 }
 
 function controlPanels() {
@@ -1070,6 +1235,8 @@ class BrowserEngine {
     this.actionReceipts = new Map();
     this.visualCaptures = new Map();
     this.revisionFrames = new Map();
+    this.recentRevisions = new Map();
+    this.lastObservedRefs = new Set();
     this.actionCounter = 0;
     this.mutationPending = new Map();
     this.recentMutations = [];
@@ -1155,7 +1322,7 @@ class BrowserEngine {
     const [trees, layouts, metrics] = await Promise.all([
       axRequest,
       semanticsOnly ? [] : Promise.all(routes.map(sessionId =>
-        this.command('DOMSnapshot.captureSnapshot', { computedStyles: [] }, sessionId).catch(() => null))),
+        this.command('DOMSnapshot.captureSnapshot', { computedStyles: ['cursor'] }, sessionId).catch(() => null))),
       Promise.all(routes.map(sessionId => this.command('Page.getLayoutMetrics', {}, sessionId).catch(() => null))),
     ]);
     const check = await this.frameSessions.read({ includeExtensions });
@@ -1172,18 +1339,22 @@ class BrowserEngine {
       this.visualCaptures.clear();
       this.focusAnchor = undefined;
       this.revisionFrames.clear();
+      this.recentRevisions.clear();
+      this.lastObservedRefs.clear();
       this.currentRevision = null;
     }
 
     const geometryStarted = measure ? performance.now() : 0;
     const wantedByFrame = new Map();
     const choosersByFrame = new Map();
+    const pointerCandidatesByFrame = new Map();
     const nodeMaps = trees.map(tree => new Map((tree.nodes || []).map(node => [node.nodeId, node])));
     if (layouts.length) {
       for (const [index, frame] of frames.entries()) {
         if (!activeFrames.has(documentKey(frame))) continue;
         const wanted = new Map();
         const candidates = new Set();
+        const pointerCands = new Map();
         for (const node of trees[index].nodes || []) {
           const role = supportedRole(node, nodeMaps[index]);
           if (role) wanted.set(node.backendDOMNodeId, FIELDS.has(role));
@@ -1191,9 +1362,14 @@ class BrowserEngine {
             candidates.add(node.backendDOMNodeId);
             if (!role) wanted.set(node.backendDOMNodeId, false);
           }
+          if (!role) {
+            const pCand = heuristicPointerCandidate(node, nodeMaps[index]);
+            if (pCand) pointerCands.set(node.backendDOMNodeId, pCand);
+          }
         }
         wantedByFrame.set(frame.id, wanted);
         choosersByFrame.set(frame.id, candidates);
+        if (pointerCands.size) pointerCandidatesByFrame.set(frame.id, pointerCands);
       }
     }
     const geometry = new Map();
@@ -1204,7 +1380,7 @@ class BrowserEngine {
       viewports.set(sessionId, viewport);
       // DOMSnapshot bounds are in device coordinates, while action coordinates use CSS pixels.
       const snapshotViewport = sessionId ? layout?.layoutViewport : layout?.visualViewport || layout?.layoutViewport;
-      for (const item of layoutIndex(layouts[index], snapshotViewport || viewport, sessionId, wantedByFrame, choosersByFrame)) geometry.set(...item);
+      for (const item of layoutIndex(layouts[index], snapshotViewport || viewport, sessionId, wantedByFrame, choosersByFrame, pointerCandidatesByFrame, viewport)) geometry.set(...item);
     }
     const visibleFrames = frameId ? [...new Set([...frames, ...check.frames.slice(0, 24)])] : frames;
     const framesById = new Map(visibleFrames.map(frame => [frame.id, frame]));
@@ -1228,14 +1404,17 @@ class BrowserEngine {
         if (node.ignored) continue;
         const role = node.role?.value || '';
         const position = geometry.get(nodeLocationKey(frame.sessionId, frame.id, node.backendDOMNodeId));
-        const name = compact(node.name?.value) || (position?.fileChooser ||
+        const isHeuristic = Boolean(position?.heuristicClickable && !hasActionableDescendant(node, byId));
+        const name = compact(node.name?.value) || (position?.fileChooser || isHeuristic ||
           ['status', 'alert'].includes(role.toLowerCase()) ? liveRegionText(node, byId) : '');
         if (name && (role === 'StaticText' || READABLE.has(role))) {
           if (bodyText.length < 2500) bodyText.push(name);
           if (frameText.length < 1200) frameText.push(name);
         }
         if (fileLabels && role.toLowerCase() === 'labeltext' && fileLabels.has(node.backendDOMNodeId)) continue;
-        const normalizedRole = supportedRole(node, byId) || (position?.fileChooser ? 'button' : undefined);
+        const normalizedRole = supportedRole(node, byId)
+          || (position?.fileChooser ? 'button' : undefined)
+          || (isHeuristic && name ? (position.heuristicRole || 'button') : undefined);
         if (!normalizedRole && role.toLowerCase() !== 'row') continue;
         const context = axContext(node, byId, cardTitles);
         const formKey = context.form?.backendDOMNodeId === undefined ? undefined : frameDocument + ':' + context.form.backendDOMNodeId;
@@ -1279,8 +1458,8 @@ class BrowserEngine {
         if (Object.keys(state).length) data.state = state;
         if (position?.inView !== undefined) data.inView = position.inView;
         if (frame.id !== main.id) data.frameId = frame.id;
-        elements.push({ data, backendId, frameId: frame.id, loaderId: frame.loaderId, sessionId: frame.sessionId, rootFrameId: frame.rootFrameId,
-          document: frameDocument, ancestors: context.ancestors, accessibleName: node.name?.value, namedAncestors: context.namedAncestors,
+        elements.push({ data, rect: position?.rect, backendId, frameId: frame.id, loaderId: frame.loaderId, sessionId: frame.sessionId, rootFrameId: frame.rootFrameId,
+          document: frameDocument, ancestors: context.ancestors, accessibleName: node.name?.value || (isHeuristic ? name : undefined), namedAncestors: context.namedAncestors,
           checkboxCaption: context.caption, card: context.card, editorBackendId: position?.editorBackendId, record, formKey });
       }
       textByFrame.set(frame.id, frameText.join('\n'));
@@ -1296,8 +1475,17 @@ class BrowserEngine {
     const url = this.contents.getURL() || main.url;
     const title = this.contents.getTitle();
     const text = bodyText.join('\n');
+    // Strip transient focus state from revision hash (#B9) so auto-focus shifts in modals/menus never cause false stale_ref.
+    const stableDataForRevision = d => {
+      if (!d.state || !Object.hasOwn(d.state, 'focused')) return d;
+      const { focused: _focused, ...restState } = d.state;
+      return Object.keys(restState).length ? { ...d, state: restState } : { ...d, state: undefined };
+    };
     const revision = semanticsOnly ? undefined : digest([this.id, key, url, title, frameId, this.viewportGeneration,
-      elements.map(({ data, card }) => card ? [data, card.containerId, card.labelId, card.name] : data)]);
+      elements.map(({ data, card }) => {
+        const stable = stableDataForRevision(data);
+        return card ? [stable, card.containerId, card.labelId, card.name] : stable;
+      })]);
     const effect = semanticsOnly ? undefined : digest([key, url, title, text, elements.map(({ data }) => {
       const { focused, ...state } = data.state || {};
       return [data.ref, data.role, data.name, data.value, data.context, data.contextPath, data.description, state];
@@ -1309,6 +1497,25 @@ class BrowserEngine {
         this.revisionFrames.set(revision, frameId);
         if (this.revisionFrames.size > 24) this.revisionFrames.delete(this.revisionFrames.keys().next().value);
       }
+      const dialogRefs = new Set(elements.filter(isVisibleDialog).map(e => e.data.ref));
+      const targetsByRef = new Map();
+      const roleNameCounts = new Map();
+      for (const e of elements) {
+        targetsByRef.set(e.data.ref, {
+          backendId: e.backendId,
+          role: e.data.role,
+          name: e.data.name,
+          disabled: Boolean(e.data.state?.disabled),
+          context: e.data.context || '',
+          record: e.record?.label || '',
+          card: e.card ? `${e.card.containerId}:${e.card.labelId}:${e.card.name}` : '',
+        });
+        const rnKey = `${e.data.role}:${labelKey(e.data.name)}`;
+        roleNameCounts.set(rnKey, (roleNameCounts.get(rnKey) || 0) + 1);
+      }
+      this.recentRevisions.delete(revision);
+      this.recentRevisions.set(revision, { key, url, frameId, dialogRefs, targetsByRef, roleNameCounts });
+      while (this.recentRevisions.size > 10) this.recentRevisions.delete(this.recentRevisions.keys().next().value);
     }
     return { key, frameId: main.id, revision, effect, url, title, elements, records, text, textByFrame, framesById, viewports, viewport: viewports.get(undefined),
       source: 'chromium-standard',
@@ -1342,17 +1549,69 @@ class BrowserEngine {
     return cacheKey;
   }
 
-  snapshot(current, { limit, since, scope, frameId } = {}) {
+  isRevisionStillSafeForTarget(revision, ref, current) {
+    if (!revision || !ref) return false;
+    const prev = this.recentRevisions.get(revision);
+    if (!prev || prev.key !== current.key || prev.url !== current.url) return false;
+    const prevTarget = prev.targetsByRef.get(ref);
+    if (!prevTarget) return false;
+    // Any newly opened visible modal/dialog invalidates prior refs immediately.
+    for (const entry of current.elements) {
+      if (isVisibleDialog(entry) && !prev.dialogRefs.has(entry.data.ref)) return false;
+    }
+    const curEntry = current.elements.find(e => e.data.ref === ref);
+    if (!curEntry) return false;
+    const curCard = curEntry.card ? `${curEntry.card.containerId}:${curEntry.card.labelId}:${curEntry.card.name}` : '';
+    if (curEntry.backendId !== prevTarget.backendId ||
+        curEntry.data.role !== prevTarget.role ||
+        curEntry.data.name !== prevTarget.name ||
+        Boolean(curEntry.data.state?.disabled) !== prevTarget.disabled ||
+        (curEntry.data.context || '') !== prevTarget.context ||
+        (curEntry.record?.label || '') !== prevTarget.record ||
+        curCard !== prevTarget.card) {
+      return false;
+    }
+    // Reject if a new lookalike control with the exact same role + accessible name appeared.
+    const rnKey = `${curEntry.data.role}:${labelKey(curEntry.data.name)}`;
+    let curCount = 0;
+    for (const e of current.elements) {
+      if (`${e.data.role}:${labelKey(e.data.name)}` === rnKey) curCount++;
+    }
+    if (curCount !== (prev.roleNameCounts.get(rnKey) || 0)) return false;
+    return true;
+  }
+
+  snapshot(current, { limit, since, scope, frameId, geometry } = {}) {
     const size = boundedNumber(limit, 45, 1, 120);
     const region = typeof scope === 'string' && scope ? scope : 'visible';
     const selected = forScope(current, region, frameId);
-
-    const elements = selected.slice(0, size).map((entry) => entry.data);
     const previous = this.cache.get(since) || [...this.cache.values()].find((item) => item.revision === since
       && item.region === region && item.frameId === frameId && item.size === size);
+    const knownRefs = previous
+      ? new Set(previous.elements.map(el => el.ref))
+      : this.lastObservedRefs;
+
+    // When truncating, prioritize focused controls and newly added controls (#B19) so newly expanded reply forms are never dropped.
+    let ordered = selected;
+    if (selected.length > size) {
+      const prioritized = [];
+      const rest = [];
+      for (const entry of selected) {
+        const isFocused = entry.data.state?.focused === true;
+        const isAdded = knownRefs.size > 0 && !knownRefs.has(entry.data.ref);
+        if (isFocused || isAdded) prioritized.push(entry);
+        else rest.push(entry);
+      }
+      ordered = [...prioritized, ...rest];
+    }
+
+    const selectedEntries = ordered.slice(0, size);
+    const elements = selectedEntries.map(({ data }) => data);
+    const rectByRef = new Map(selectedEntries.filter(e => e.rect).map(e => [e.data.ref, e.rect]));
     let comparable = previous && previous.key === current.key && previous.url === current.url && previous.region === region
       && previous.frameId === frameId && (previous.size === size || previous.search);
     const currentRefs = new Set(elements.map((element) => element.ref));
+    this.lastObservedRefs = new Set(current.elements.map(e => e.data.ref));
     const cacheKey = this.rememberSnapshot(current, region, frameId, size, elements);
     let changed = elements;
     let removed = [];
@@ -1368,7 +1627,11 @@ class BrowserEngine {
       }
     }
     const mode = comparable ? (changed.length || removed.length || previous.revision !== current.revision ? 'delta' : 'unchanged') : 'full';
-    return { url: current.url, title: current.title, revision: current.revision, cacheKey, mode, elements: changed, removed,
+    // Attach viewport rect for geometry:true consumers (#B13); gateway projectBrowserResponse strips rect by default when geometry !== true.
+    const outputElements = geometry === false
+      ? changed
+      : changed.map(el => (rectByRef.has(el.ref) ? { ...el, rect: rectByRef.get(el.ref) } : el));
+    return { url: current.url, title: current.title, revision: current.revision, cacheKey, mode, elements: outputElements, removed,
       truncated: current.truncated || selected.length > size, source: current.source, visualSpace: current.visualSpace, ...frameMetadata(current),
       ...dialogMetadata(current) };
   }
@@ -1385,6 +1648,11 @@ class BrowserEngine {
       };
       if (options.focus === true) {
         snapshot.focus = await this.rememberFocus().catch(() => undefined);
+      }
+      // Surface high z-index non-semantic full-viewport overlays (e.g. extension popups) in blockers (#B2).
+      const overlays = await this.pageEval(current.frameId, detectCoveringOverlays, [], undefined).catch(() => null);
+      if (Array.isArray(overlays) && overlays.length) {
+        snapshot.blockers = overlays;
       }
       if (current.metrics) snapshot.metrics = { ...current.metrics, payloadBytes: Buffer.byteLength(JSON.stringify(snapshot)) };
       return snapshot;
@@ -1425,34 +1693,46 @@ class BrowserEngine {
     return observed?.revision === revision ? { ...observed.current, revision } : null;
   }
 
-  async find({ query, scope = 'all', role, limit, frameId, focused = false, exact = false, context, task = false } = {}, emptyOverviewLimit) {
+  async find({ query, scope = 'all', role, limit, frameId, focused = false, exact = false, context, task = false, geometry } = {}, emptyOverviewLimit) {
     void this.signals.start();
     const overviewLimit = emptyOverviewLimit ?? (task ? 20 : undefined);
     const taskQuery = overviewLimit !== undefined;
     const phrase = compact(query, taskQuery ? 1200 : 160);
-    if (!searchable(phrase)) {
-      if (taskQuery) return this.observe({ scope, frameId, limit: overviewLimit });
-      throw contextError('invalid_query', 'A visible text query is required.');
+    const filterRole = compact(role).toLowerCase();
+    const roleOnly = !searchable(phrase) && Boolean(filterRole);
+    if (!searchable(phrase) && !roleOnly) {
+      if (taskQuery) return this.observe({ scope, frameId, limit: overviewLimit, geometry });
+      throw contextError('invalid_query', 'A visible text query or role filter is required.');
     }
     return this.enqueue(async () => {
       const started = performance.now();
-      const filterRole = compact(role).toLowerCase();
-      const count = boundedNumber(limit, 7, 1, 30);
-      const criteria = { name: exact === true ? labelKey(phrase) : undefined, context: labelKey(context) };
-      const intent = taskQuery ? queryIntent(phrase, true) : undefined;
+      const count = boundedNumber(limit, roleOnly ? 20 : 7, 1, 30);
+      const criteria = { name: exact === true && !roleOnly ? labelKey(phrase) : undefined, context: labelKey(context) };
+      const intent = taskQuery && !roleOnly ? queryIntent(phrase, true) : undefined;
       const exclusions = { ...(intent?.exclusions.size ? { excludedRecordIds: [...intent.exclusions] } : {}),
         ...(intent?.excludedLabels.size ? { excludedRecordLabels: [...intent.excludedLabels] } : {}) };
-      const projected = focused === true && !taskQuery && ['all', 'visible'].includes(scope) && (!frameId || frameId === this.mainFrameId) &&
+      const projected = !roleOnly && focused === true && !taskQuery && ['all', 'visible'].includes(scope) && (!frameId || frameId === this.mainFrameId) &&
         (!filterRole || ['button', 'link'].includes(filterRole))
         ? await this.readFocusedFind(phrase, filterRole, count, criteria, scope, frameId).catch(() => null) : null;
       const current = projected?.current || await this.readCurrent(false, false, frameId);
       const scopedEntries = forScope(current, scope, frameId);
-      const candidates = projected?.candidates || ranked(scopedEntries, phrase, filterRole, current.framesById, criteria, taskQuery);
+      const candidates = projected?.candidates || (roleOnly
+        ? scopedEntries
+            .filter(entry => entry.data.role === filterRole && (!criteria.context || entry.namedAncestors.some(label => labelKey(label) === criteria.context)))
+            .map((entry, index) => ({
+              entry,
+              index,
+              score: (entry.data.inView !== false ? 10 : 0) - (entry.data.state?.disabled ? 20 : 0),
+              confident: true,
+              sources: ['role'],
+            }))
+            .sort((a, b) => b.score - a.score || a.index - b.index)
+        : ranked(scopedEntries, phrase, filterRole, current.framesById, criteria, taskQuery));
       if (taskQuery && !candidates[0]?.confident) {
-        const snapshot = this.snapshot(current, { scope, frameId, limit: overviewLimit });
+        const snapshot = this.snapshot(current, { scope, frameId, limit: overviewLimit, geometry });
         return { ...snapshot, ...exclusions, elapsedMs: Math.round(performance.now() - started) };
       }
-      const ambiguous = candidates.length > 1 && candidates[0].score === candidates[1].score;
+      const ambiguous = !roleOnly && candidates.length > 1 && candidates[0].score === candidates[1].score;
       const candidatesToRead = candidates.slice(0, count);
       const liveRows = new Map();
       if (taskQuery) {
@@ -1467,10 +1747,14 @@ class BrowserEngine {
         const fields = row?.fields.filter(field => normalized(field) !== normalized(row.label)).slice(0, 4).map(field => compact(field, 72));
         const identity = live && normalized(live.label) === normalized(row.label) ? live : undefined;
         const implicitStatus = identity && !identity.namedFields?.length ? stateField(identity) : undefined;
-        return { ...entry.data, ...(fields?.length ? { recordFields: fields } : {}), matchedOn: sources,
+        return {
+          ...entry.data,
+          ...(geometry !== false && entry.rect ? { rect: entry.rect } : {}),
+          ...(fields?.length ? { recordFields: fields } : {}), matchedOn: sources,
           ...(identity?.namedFields?.length ? { fields: identity.namedFields.slice(0, 8) } : {}),
           ...(implicitStatus ? { rowStatus: { field: '状态', value: implicitStatus.value } } : {}),
-          ...(rowId(identity) ? { recordId: rowId(identity) } : {}), ...(identity?.table ? { table: identity.table } : {}) };
+          ...(rowId(identity) ? { recordId: rowId(identity) } : {}), ...(identity?.table ? { table: identity.table } : {}),
+        };
       }));
       if (taskQuery) {
         const refs = new Set(elements.map(element => element.ref));
@@ -1823,19 +2107,71 @@ class BrowserEngine {
     if (!validViewportOptions(options)) throw contextError('invalid_viewport', 'Use a bounded width and height or reset the viewport.');
     return this.enqueue(async () => {
       const { reset, width, height } = options;
-      if (reset) await this.command('Emulation.clearDeviceMetricsOverride');
-      else await this.command('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 0, mobile: false });
+      if (reset) {
+        await this.command('Emulation.clearDeviceMetricsOverride');
+        await this.command('Emulation.resetPageScaleFactor').catch(() => {});
+      } else {
+        if (!this._overriddenViewport) {
+          const pre = await this.command('Page.getLayoutMetrics').catch(() => null);
+          const preVp = pre?.cssVisualViewport || pre?.cssLayoutViewport;
+          if (preVp?.clientWidth > 0 && preVp?.clientHeight > 0) {
+            this._nativeViewport = { width: preVp.clientWidth, height: preVp.clientHeight };
+          }
+        }
+        await this.command('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 0, mobile: false });
+        this._overriddenViewport = { width, height };
+      }
       this.viewportGeneration = (this.viewportGeneration || 0) + 1;
       this.currentRevision = null;
       this.cache.clear();
       this.focusedFinds.clear();
       this.visualCaptures.clear();
       this.revisionFrames.clear();
+      this.recentRevisions.clear();
       this.signals.changed();
-      const { cssLayoutViewport } = await this.command('Page.getLayoutMetrics');
+      // Wait for Chromium compositor/layout reflow after clearDeviceMetricsOverride (#B18).
+      let metrics = await this.command('Page.getLayoutMetrics');
+      let layoutVp = metrics?.cssVisualViewport || metrics?.cssLayoutViewport || {};
+      if (reset) {
+        const expectedNative = this._nativeViewport;
+        const overridden = this._overriddenViewport;
+        const deadline = Date.now() + 450;
+        while (Date.now() < deadline) {
+          const w = layoutVp.clientWidth || 0;
+          const h = layoutVp.clientHeight || 0;
+          const stillOverridden = overridden && Math.abs(h - overridden.height) <= 2 && Math.abs(w - overridden.width) <= 24;
+          const matchesNative = !expectedNative || (Math.abs(h - expectedNative.height) <= 24 && Math.abs(w - expectedNative.width) <= 24);
+          if (!stillOverridden && matchesNative && w > 0 && h > 0) break;
+          await delay(35);
+          metrics = await this.command('Page.getLayoutMetrics').catch(() => metrics);
+          layoutVp = metrics?.cssVisualViewport || metrics?.cssLayoutViewport || {};
+        }
+        // If Chromium shrunk the viewport below native height after clearing a tall override, re-nudge via window bounds when available.
+        if (expectedNative && layoutVp.clientHeight > 0 && layoutVp.clientHeight < expectedNative.height - 40) {
+          try {
+            const win = await this.command('Browser.getWindowForTarget');
+            if (win?.windowId && win.bounds?.width && win.bounds?.height && win.bounds.windowState === 'normal') {
+              await this.command('Browser.setWindowBounds', {
+                windowId: win.windowId,
+                bounds: { width: win.bounds.width + 1, height: win.bounds.height },
+              });
+              await delay(30);
+              await this.command('Browser.setWindowBounds', {
+                windowId: win.windowId,
+                bounds: { width: win.bounds.width, height: win.bounds.height },
+              });
+              await delay(60);
+              metrics = await this.command('Page.getLayoutMetrics').catch(() => metrics);
+              layoutVp = metrics?.cssVisualViewport || metrics?.cssLayoutViewport || {};
+            }
+          } catch {}
+        }
+        this._nativeViewport = null;
+        this._overriddenViewport = null;
+      }
       return {
         ok: true,
-        viewport: { width: cssLayoutViewport.clientWidth, height: cssLayoutViewport.clientHeight, overridden: !reset },
+        viewport: { width: layoutVp.clientWidth, height: layoutVp.clientHeight, overridden: !reset },
         ...(reset ? {} : { requested: { width, height } }),
       };
     });
@@ -1873,14 +2209,27 @@ class BrowserEngine {
       const route = { frameId, sessionId, point };
       const children = [...this.frameSessions.sessions.values()].filter(child => child.parentSessionId === sessionId);
       if (!children.length) return route;
-      const hit = await this.command('DOM.getNodeForLocation', { x: Math.floor(point.x), y: Math.floor(point.y) }, sessionId);
+      // Resilient hit-test (#B2): if an extension overlay / unresolvable Shadow DOM node causes DOM.getNodeForLocation
+      // to throw, fall back cleanly to dispatching physical CDP pointer events at the current route.
+      let hit;
+      try {
+        hit = await this.command('DOM.getNodeForLocation', { x: Math.floor(point.x), y: Math.floor(point.y) }, sessionId);
+      } catch {
+        return route;
+      }
+      if (!hit) return route;
       const owner = hit.backendNodeId && await this.command('DOM.describeNode',
         { backendNodeId: hit.backendNodeId, depth: 0 }, sessionId).catch(() => null);
       const child = children.find(item => item.rootFrameId === (owner?.node?.frameId || hit.frameId));
       if (!child) return route;
-      const { backendNodeId } = await this.command('DOM.getFrameOwner', { frameId: child.rootFrameId }, sessionId);
-      const [{ model }, size] = await Promise.all([this.command('DOM.getBoxModel', { backendNodeId }, sessionId),
-        this.pageEval(child.rootFrameId, frameWindowSize, [], child.sessionId)]);
+      let backendNodeId, model, size;
+      try {
+        ({ backendNodeId } = await this.command('DOM.getFrameOwner', { frameId: child.rootFrameId }, sessionId));
+        [{ model }, size] = await Promise.all([this.command('DOM.getBoxModel', { backendNodeId }, sessionId),
+          this.pageEval(child.rootFrameId, frameWindowSize, [], child.sessionId)]);
+      } catch {
+        return route;
+      }
       const [x0, y0, x1, y1, x2, y2, x3, y3] = model.content;
       if (!model.content.every(Number.isFinite) || !size?.width || !size?.height || x1 <= x0 || y3 <= y0 ||
           Math.abs(y1 - y0) > 1 || Math.abs(x3 - x0) > 1 || Math.abs(x2 - x1) > 1 || Math.abs(y2 - y3) > 1 ||
@@ -2033,9 +2382,10 @@ class BrowserEngine {
     const node = nodes?.find(node => !node.ignored && node.backendDOMNodeId === target.backendId);
     const checked = node?.properties?.find(property => property.name === 'checked')?.value?.value;
     const disabled = node?.properties?.some(property => ['disabled', 'readonly'].includes(property.name) && property.value?.value === true);
-    if (node?.role?.value !== 'checkbox' || labelKey(node.name?.value) !== labelKey(target.accessibleName) ||
+    const nodeRole = node?.role?.value?.toLowerCase();
+    if (!['checkbox', 'switch'].includes(nodeRole) || labelKey(node.name?.value) !== labelKey(target.accessibleName) ||
         checkboxState(checked) !== expected || disabled) {
-      throw contextError('state_changed', 'The checkbox changed before its state could be confirmed. Read it again.');
+      throw contextError('state_changed', 'The toggle control changed before its state could be confirmed. Read it again.');
     }
     if (target.checkboxCaption) {
       const caption = checkboxCaption(node, new Map(nodes.map(item => [item.nodeId, item])));
@@ -2068,14 +2418,16 @@ class BrowserEngine {
     }
   }
 
-  async click(target, nativeInput, priorChecked, liveCheck, hover = false, pointerType = 'click', beforeDispatch, modifiers = 0) {
+  async click(target, nativeInput, priorChecked, liveCheck, hover = false, pointerType = 'click', beforeDispatch, modifiers = 0, onScroll) {
     return this.withNode(target, async (call, objectId) => {
       const { sessionId } = target;
       await this.command('DOM.scrollIntoViewIfNeeded', { backendNodeId: target.backendId }, sessionId);
+      onScroll?.();
       const point = await call(inspectClickTarget);
       if (!point) throw contextError('not_actionable', 'The control is disabled, obscured, or outside the viewport.');
-      const { x, y } = await this.routedPoint(target, point);
-      if (sessionId) await this.checkFrameEmbedding(sessionId, { x, y });
+      const sampleList = Array.isArray(point.candidates) && point.candidates.length ? point.candidates : [point];
+      const firstRouted = await this.routedPoint(target, sampleList[0]);
+      if (sessionId) await this.checkFrameEmbedding(sessionId, firstRouted);
       if (!nativeInput && !point.covered) {
         await this.checkTargetDocument(target);
         if (!(await call(inspectClickTarget, [true], true))) {
@@ -2085,38 +2437,67 @@ class BrowserEngine {
       }
       const metrics = await this.command('Page.getLayoutMetrics', {}, sessionId);
       const viewport = viewportFor(metrics, sessionId);
-      const hitPoint = { x: Math.floor(x + (viewport?.pageX || 0)), y: Math.floor(y + (viewport?.pageY || 0)) };
-      let hit;
-      try {
-        hit = await this.command('DOM.getNodeForLocation', hitPoint, sessionId);
-      } catch (hitErr) {
-        if (!sessionId || !/no node found/i.test(String(hitErr?.message || ''))) throw hitErr;
-        // Legacy Chromium (<109) returns parent document scrollY in OOPIF Page.getLayoutMetrics;
-        // fall back to the child frame's own scroll offset (#35).
-        const childScroll = await this.pageEval(target.rootFrameId, () => ({
-          x: window.scrollX || 0, y: window.scrollY || 0,
-        }), [], sessionId).catch(() => ({ x: 0, y: 0 }));
-        hit = await this.command('DOM.getNodeForLocation', {
-          x: Math.floor(x + (childScroll?.x || 0)),
-          y: Math.floor(y + (childScroll?.y || 0)),
-        }, sessionId);
-      }
-      if (!hit.backendNodeId) throw contextError('not_actionable', 'The click target could not be confirmed.');
-      if (hit.frameId !== target.frameId) throw coveringElement(hit, sessionId, 'A different frame covers the control.');
-      if (hit.backendNodeId !== target.backendId) {
-        const { object } = await this.command('DOM.resolveNode', { backendNodeId: hit.backendNodeId }, sessionId);
-        if (!object?.objectId) throw contextError('not_actionable', 'The click target could not be confirmed.');
+
+      // Multi-point CDP hit-test (#B12): if center is clipped by a floating badge/extension icon,
+      // automatically probe interior offsets before failing with not_actionable.
+      let chosenPoint = null;
+      let firstCoveringError = null;
+      for (let i = 0; i < sampleList.length; i += 1) {
+        const candidate = i === 0 ? firstRouted : await this.routedPoint(target, sampleList[i]).catch(() => null);
+        if (!candidate) continue;
+        const hitPoint = { x: Math.floor(candidate.x + (viewport?.pageX || 0)), y: Math.floor(candidate.y + (viewport?.pageY || 0)) };
+        let hit;
+        try {
+          hit = await this.command('DOM.getNodeForLocation', hitPoint, sessionId);
+        } catch (hitErr) {
+          if (!sessionId || !/no node found/i.test(String(hitErr?.message || ''))) {
+            if (!firstCoveringError) firstCoveringError = hitErr;
+            continue;
+          }
+          const childScroll = await this.pageEval(target.rootFrameId, () => ({
+            x: window.scrollX || 0, y: window.scrollY || 0,
+          }), [], sessionId).catch(() => ({ x: 0, y: 0 }));
+          hit = await this.command('DOM.getNodeForLocation', {
+            x: Math.floor(candidate.x + (childScroll?.x || 0)),
+            y: Math.floor(candidate.y + (childScroll?.y || 0)),
+          }, sessionId).catch(() => null);
+        }
+        if (!hit?.backendNodeId) {
+          if (!firstCoveringError) firstCoveringError = contextError('not_actionable', 'The click target could not be confirmed.');
+          continue;
+        }
+        if (hit.frameId !== target.frameId) {
+          if (!firstCoveringError) firstCoveringError = coveringElement(hit, sessionId, 'A different frame covers the control.');
+          continue;
+        }
+        if (hit.backendNodeId === target.backendId) {
+          chosenPoint = candidate;
+          break;
+        }
+        const { object } = await this.command('DOM.resolveNode', { backendNodeId: hit.backendNodeId }, sessionId).catch(() => ({}));
+        if (!object?.objectId) {
+          if (!firstCoveringError) firstCoveringError = coveringElement(hit, sessionId, 'Another element covers the control.');
+          continue;
+        }
         let checked;
         try {
           checked = await this.command('Runtime.callFunctionOn', {
             objectId, functionDeclaration: inspectClickTarget.toString(),
             arguments: [{ value: false }, { objectId: object.objectId }], returnByValue: true,
           }, sessionId);
-          if (checked.result?.value !== true) throw coveringElement(hit, sessionId, 'Another element covers the control.');
+          if (checked.result?.value === true) {
+            chosenPoint = candidate;
+            break;
+          }
+          if (!firstCoveringError) firstCoveringError = coveringElement(hit, sessionId, 'Another element covers the control.');
         } finally {
           await this.releaseRuntimeObjects(sessionId, object, checked?.result, checked?.exceptionDetails?.exception);
         }
       }
+      if (!chosenPoint) {
+        throw firstCoveringError || contextError('not_actionable', 'The click target could not be confirmed.');
+      }
+      const { x, y } = chosenPoint;
       if (!nativeInput) throw contextError('not_actionable', 'The control is obscured or outside the viewport.');
       const confirm = priorChecked === undefined ? this.checkTargetDocument(target) : this.confirmCheckbox(target, priorChecked);
       if (target.card) await Promise.all([confirm, this.confirmCard(target)]);
@@ -2197,6 +2578,12 @@ class BrowserEngine {
         await call(selectedImage, [image.name, image.mime, image.encoded], true);
         return false;
       }
+      if (before.protected) {
+        await this.command('Input.insertText', { text: options.text }, target.sessionId);
+        const after = await call(editorState, [true]).catch(() => null);
+        const replaced = Number.isInteger(before.start) && Number.isInteger(before.end) ? Math.max(0, before.end - before.start) : 0;
+        return Boolean(after?.protected && Number.isInteger(before.length) && after.length === before.length - replaced + options.text.length);
+      }
       const { start, end, value } = before;
       await this.command('Input.insertText', { text: options.text }, target.sessionId);
       if (!Number.isInteger(start) || !Number.isInteger(end) || value.length >= 80000) return false;
@@ -2230,12 +2617,21 @@ class BrowserEngine {
   async selectOption(target, option) {
     return this.withNode(target, async call => {
       const selected = await call(selectNativeOption, [option, false]);
-      if (!selected) throw contextError('not_actionable', 'Select one explicit enabled option in a native single-select control.');
+      if (selected) {
+        await this.checkTargetDocument(target);
+        if (selected.selected) return selected;
+        const changed = await call(selectNativeOption, [option, true]);
+        if (!changed) throw contextError('not_actionable', 'The selected option changed before it could be applied.');
+        return changed;
+      }
+      // Fallback for ARIA listbox / combobox controls with role="option" (#B11).
+      const ariaPre = await call(selectAriaOption, [option, false]);
+      if (!ariaPre) throw contextError('not_actionable', 'Select one explicit enabled option in a native select or ARIA listbox control.');
       await this.checkTargetDocument(target);
-      if (selected.selected) return selected;
-      const changed = await call(selectNativeOption, [option, true]);
-      if (!changed) throw contextError('not_actionable', 'The selected option changed before it could be applied.');
-      return changed;
+      if (ariaPre.selected) return ariaPre;
+      const ariaChanged = await call(selectAriaOption, [option, true], true);
+      if (!ariaChanged) throw contextError('not_actionable', 'The selected ARIA option changed before it could be applied.');
+      return ariaChanged;
     });
   }
 
@@ -2334,8 +2730,39 @@ class BrowserEngine {
         .slice(0, 4)
         .map(({ data: { ref, role: r, name: n } }) => ({ ref, role: r, name: n }));
     }
+    let extraDom = null;
+    try {
+      const resolved = await this.command('DOM.resolveNode', { backendNodeId }, sessionId).catch(() => null);
+      const oid = resolved?.object?.objectId;
+      if (oid) {
+        try {
+          const res = await this.command('Runtime.callFunctionOn', {
+            objectId: oid,
+            functionDeclaration: `function () {
+              const r = this.getBoundingClientRect ? this.getBoundingClientRect() : null;
+              const cls = typeof this.className === 'string' ? this.className : (this.getAttribute?.('class') || '');
+              const txt = (this.innerText || this.textContent || '').replace(/\\s+/g, ' ').trim();
+              return {
+                id: (this.id || '').slice(0, 64),
+                className: cls.replace(/\\s+/g, ' ').trim().slice(0, 120),
+                text: txt.slice(0, 80),
+                rect: r ? { x: Math.round(r.left), y: Math.round(r.top), width: Math.round(r.width), height: Math.round(r.height) } : undefined,
+              };
+            }`,
+            returnByValue: true,
+          }, sessionId);
+          extraDom = res?.result?.value || null;
+        } finally {
+          await this.releaseRuntimeObjects(sessionId, resolved.object);
+        }
+      }
+    } catch {}
     return { kind: isDialog ? 'dialog' : 'element', frameId,
       ...(role ? { role } : {}), ...(name ? { name } : {}), ...(tag ? { tag } : {}),
+      ...(extraDom?.id ? { id: extraDom.id } : {}),
+      ...(extraDom?.className ? { className: extraDom.className } : {}),
+      ...(extraDom?.text ? { text: extraDom.text } : {}),
+      ...(extraDom?.rect ? { rect: extraDom.rect } : {}),
       ...(resource ? { resource } : {}),
       ...(entry ? { ref: entry.data.ref, revision: current.revision } : {}),
       actions };
@@ -2352,11 +2779,54 @@ class BrowserEngine {
     const routed = await this.routedPoint(target, point);
     const paths = files.map(f => f.path);
     const dragData = { items: [], files: paths, dragOperationsMask: 1 };
+
+    // Attach short-lived probe to verify whether the page actually consumes dragover/drop via preventDefault (#B4).
+    const probeKey = `__tmDropProbe_${randomUUID().replace(/-/g, '').slice(0, 12)}`;
+    await this.withNode(target, call => call(function installDropProbe(key) {
+      const state = { dragOverPrevented: false, dropPrevented: false };
+      const onDragOver = e => { if (e.defaultPrevented) state.dragOverPrevented = true; };
+      const onDrop = e => { if (e.defaultPrevented) state.dropPrevented = true; };
+      const roots = [this, this.getRootNode?.(), document].filter(Boolean);
+      const uniqueRoots = [...new Set(roots)];
+      for (const r of uniqueRoots) {
+        r.addEventListener('dragover', onDragOver, false);
+        r.addEventListener('drop', onDrop, false);
+      }
+      globalThis[key] = {
+        readAndClean() {
+          for (const r of uniqueRoots) {
+            r.removeEventListener('dragover', onDragOver, false);
+            r.removeEventListener('drop', onDrop, false);
+          }
+          delete globalThis[key];
+          return state;
+        },
+      };
+      return true;
+    }, [probeKey])).catch(() => {});
+
     onDispatch();
-    await this.command('Input.dispatchDragEvent', { type: 'dragEnter', x: routed.x, y: routed.y, data: dragData }, target.sessionId);
-    await this.command('Input.dispatchDragEvent', { type: 'dragOver', x: routed.x, y: routed.y, data: dragData }, target.sessionId);
-    await this.command('Input.dispatchDragEvent', { type: 'drop', x: routed.x, y: routed.y, data: dragData }, target.sessionId);
-    return { count: selection.length, files: selection, dropped: true };
+    let probeResult = { dragOverPrevented: false, dropPrevented: false };
+    try {
+      await this.command('Input.dispatchDragEvent', { type: 'dragEnter', x: routed.x, y: routed.y, data: dragData }, target.sessionId);
+      await this.command('Input.dispatchDragEvent', { type: 'dragOver', x: routed.x, y: routed.y, data: dragData }, target.sessionId);
+      await this.command('Input.dispatchDragEvent', { type: 'drop', x: routed.x, y: routed.y, data: dragData }, target.sessionId);
+      await delay(120);
+    } finally {
+      const readRes = await this.command('Runtime.evaluate', {
+        expression: `globalThis[${JSON.stringify(probeKey)}]?.readAndClean?.() || null`,
+        returnByValue: true,
+      }, target.sessionId).catch(() => null);
+      if (readRes?.result?.value) probeResult = readRes.result.value;
+    }
+    return {
+      count: selection.length,
+      files: selection,
+      dropped: true,
+      handled: Boolean(probeResult.dragOverPrevented || probeResult.dropPrevented),
+      dragOverPrevented: Boolean(probeResult.dragOverPrevented),
+      dropPrevented: Boolean(probeResult.dropPrevented),
+    };
   }
 
   async upload(target, files, onDispatch, allowHidden = false) {
@@ -2409,8 +2879,8 @@ class BrowserEngine {
   async uploadChooser(target, files, onDispatch, signal) {
     const { frameId, sessionId } = target;
     const { debugger: debuggerApi } = this.contents;
-    const backendId = await this.chooserInputId(target);
-    if (!backendId) throw contextError('invalid_upload_target', 'Choose a control linked to exactly one enabled file input.');
+    // Allow both statically linked file inputs AND Shadow DOM / JS-created file choosers (#B3).
+    const staticBackendId = await this.chooserInputId(target).catch(() => undefined);
     const opened = Promise.withResolvers();
     let received, ambiguous = false, intercepting = false;
     const onMessage = (_event, method, params, senderSession) => {
@@ -2430,19 +2900,44 @@ class BrowserEngine {
       });
       const timeout = new AbortController();
       try {
-        await Promise.race([opened.promise, delay(550, undefined, {
+        await Promise.race([opened.promise, delay(1200, undefined, {
           ref: false, signal: signal ? AbortSignal.any([signal, timeout.signal]) : timeout.signal,
         })]);
       } finally {
         timeout.abort();
       }
-      if (!received) throw contextError('file_chooser_missing', 'The control did not open a file chooser. Read the page before retrying.');
-      const currentInput = await this.chooserInputId(target);
-      if (ambiguous || received.frameId !== frameId || received.backendNodeId !== backendId || currentInput !== backendId) {
+      if (!received) {
+        if (!staticBackendId) {
+          throw contextError('invalid_upload_target', 'The control did not open a file chooser and is not linked to an enabled file input.');
+        }
+        throw contextError('file_chooser_missing', 'The control did not open a file chooser. Read the page before retrying.');
+      }
+      if (ambiguous || (received.frameId && received.frameId !== frameId) || !received.backendNodeId) {
         throw contextError('file_chooser_mismatch', 'The chooser did not belong to the selected control. No files were selected.');
       }
+      if (staticBackendId) {
+        const currentInput = await this.chooserInputId(target).catch(() => undefined);
+        if (received.backendNodeId !== staticBackendId || currentInput !== staticBackendId) {
+          throw contextError('file_chooser_mismatch', 'The chooser did not belong to the selected control. No files were selected.');
+        }
+      }
       signal?.throwIfAborted();
-      return await this.upload({ ...target, backendId }, files, onDispatch, true);
+      const targetBackendId = staticBackendId || received.backendNodeId;
+      try {
+        return await this.upload({ ...target, backendId: targetBackendId }, files, onDispatch, true);
+      } catch (uploadErr) {
+        // Detached / dynamically constructed JS <input type="file"> (e.g. Reddit / React uploaders):
+        // inject directly via CDP DOM.setFileInputFiles using the intercepted backendNodeId.
+        if (staticBackendId || !['invalid_upload_target', 'stale_ref'].includes(uploadErr?.code)) throw uploadErr;
+        if (files.length > 1 && received.mode === 'selectSingle') {
+          throw contextError('upload_single_file', 'This file chooser accepts a single file.');
+        }
+        await this.command('DOM.setFileInputFiles', {
+          backendNodeId: targetBackendId,
+          files: files.map(file => file.path),
+        }, sessionId);
+        return { files: files.map(({ name, bytes }) => ({ name, bytes })), viaFileChooser: true };
+      }
     } finally {
       if (intercepting) {
         debuggerApi.removeListener('message', onMessage);
@@ -2546,6 +3041,7 @@ class BrowserEngine {
       let matchedResponse = null;
       let attempted = false;
       let dispatched = false;
+      let clickScrolled = false;
       let downloads;
       let releaseSurface;
       let target;
@@ -2689,10 +3185,12 @@ class BrowserEngine {
             returnByValue: true,
           });
           const resVal = pasted?.result?.value || { ok: false };
+          const afterPaste = await this.readCurrent(false, false, options.frameId).catch(() => null);
           return finish({
             ok: Boolean(resVal.ok),
             verified: Boolean(resVal.handledByPage || resVal.fallbackUsed),
             paste: resVal,
+            ...(afterPaste ? { revision: afterPaste.revision, snapshot: this.snapshot(afterPaste, { scope: options.scope, limit: options.limit, frameId: options.frameId, geometry: options.geometry }) } : {}),
             feedback: 'Dispatched isolated synthetic paste without touching OS clipboard.',
           });
         }
@@ -2709,17 +3207,35 @@ class BrowserEngine {
               el.scrollBy(dx, dy);
               const scrollTop = Math.round(el.scrollTop), scrollLeft = Math.round(el.scrollLeft);
               const scrollHeight = Math.round(el.scrollHeight), clientHeight = Math.round(el.clientHeight);
+              const scrollWidth = Math.round(el.scrollWidth), clientWidth = Math.round(el.clientWidth);
+              const scrollable = (dy !== 0 && scrollHeight > clientHeight + 1) || (dx !== 0 && scrollWidth > clientWidth + 1);
               return {
                 moved: scrollTop !== Math.round(prevY) || scrollLeft !== Math.round(prevX),
-                scrollTop, scrollLeft, scrollHeight, clientHeight,
+                scrollable,
+                scrollTop, scrollLeft, scrollHeight, clientHeight, scrollWidth, clientWidth,
                 atTop: scrollTop <= 0,
                 atBottom: scrollTop + clientHeight >= scrollHeight - 2,
+                atLeft: scrollLeft <= 0,
+                atRight: scrollLeft + clientWidth >= scrollWidth - 2,
               };
             })(${JSON.stringify(dx)}, ${JSON.stringify(dy)})`,
             returnByValue: true,
           });
           const s = sr?.result?.value || {};
-          return finish({ ok: true, verified: true, scroll: s, feedback: s.atBottom ? 'Reached bottom of container.' : 'Scrolled container.' });
+          const afterScroll = await this.readCurrent(false, false, options.frameId).catch(() => null);
+          const scrollMsg = !s.scrollable ? 'Container is not scrollable.'
+            : (dy < 0 && s.atTop) ? 'Reached top of scroll container.'
+            : (dy > 0 && s.atBottom) ? 'Reached bottom of scroll container.'
+            : (dx < 0 && s.atLeft) ? 'Reached start of scroll container.'
+            : (dx > 0 && s.atRight) ? 'Reached end of scroll container.'
+            : 'Scrolled container.';
+          return finish({
+            ok: true,
+            verified: true,
+            scroll: s,
+            ...(afterScroll ? { revision: afterScroll.revision, snapshot: this.snapshot(afterScroll, { scope: options.scope, limit: options.limit, frameId: options.frameId, geometry: options.geometry }) } : {}),
+            feedback: scrollMsg,
+          });
         }
 
         const condition = parseCondition(waitFor);
@@ -2764,7 +3280,7 @@ class BrowserEngine {
           throw contextError('invalid_target', 'Setting a checkbox requires one exact checkbox and a boolean checked state.');
         }
         const exactFormEdit = formBatch && Object.hasOwn(FORM_TARGET_ROLES, type);
-        const matchRoles = exactFormEdit ? FORM_TARGET_ROLES[type] : settingCheckbox ? ['checkbox'] : ['button', 'link', 'disclosuretriangle'];
+        const matchRoles = exactFormEdit ? FORM_TARGET_ROLES[type] : settingCheckbox ? ['checkbox', 'switch'] : ['button', 'link', 'disclosuretriangle'];
         if (match !== undefined && ((!exactFormEdit && !settingCheckbox && (type !== 'click' || !explicit)) || ref !== undefined || !match ||
             !matchRoles.includes(match.role) || typeof match.name !== 'string' ||
             !labelKey(match.name) || match.name.length > 200 ||
@@ -2818,10 +3334,11 @@ class BrowserEngine {
         before ||= await this.readCurrent(false, false, observedFrame ?? (revision ? undefined : match?.frameId));
         const expectedRevision = match ? revision ?? before.revision : revision ?? last;
         if (selectsTarget && expectedRevision !== before.revision &&
-            !(type === 'click' && this.validatesFocusedFind(revision, ref, before))) {
-          return finish({ ok: false, verified: false, code: 'stale_ref', error: 'The page changed. Read the new snapshot before acting.', snapshot: this.snapshot(before) });
+            !(type === 'click' && this.validatesFocusedFind(revision, ref, before)) &&
+            !this.isRevisionStillSafeForTarget(expectedRevision, ref, before)) {
+          return finish({ ok: false, verified: false, code: 'stale_ref', error: 'The page changed. Read the new snapshot before acting.', snapshot: this.snapshot(before, { geometry: options.geometry }) });
         }
-        snapshotOptions = { scope: options.scope, limit: options.limit, frameId: options.frameId || before.scopedFrameId };
+        snapshotOptions = { scope: options.scope, limit: options.limit, frameId: options.frameId || before.scopedFrameId, geometry: options.geometry };
         baseline = this.snapshot(before, snapshotOptions);
         if (selectsTarget) {
           if (match) {
@@ -2864,25 +3381,80 @@ class BrowserEngine {
                 };
               });
             });
-            return finish({ ok: true, verified: Boolean(sv?.inView), rect: sv, feedback: 'Scrolled target into view.' });
+            const afterSv = await this.readCurrent(false, false, before.scopedFrameId).catch(() => null);
+            return finish({
+              ok: true,
+              verified: Boolean(sv?.inView),
+              rect: sv,
+              ...(afterSv ? { revision: afterSv.revision, snapshot: this.snapshot(afterSv, { ...snapshotOptions, since: options.fullAfter ? undefined : options.since || baseline.cacheKey }) } : {}),
+              feedback: 'Scrolled target into view.',
+            });
           }
           if (type === 'scrollContainer') {
             const dx = Number.isFinite(options.deltaX) ? options.deltaX : (direction === 'left' ? -(amount || 400) : direction === 'right' ? (amount || 400) : 0);
             const dy = Number.isFinite(options.deltaY) ? options.deltaY : (direction === 'up' ? -(amount || 500) : direction === 'down' || !dx ? (amount || 500) : 0);
             attempted = dispatched = true;
             const sc = await this.withNode(target, call => call(function scrollBox(x, y) {
-              const prevX = this.scrollLeft, prevY = this.scrollTop;
-              this.scrollBy(x, y);
-              const scrollTop = Math.round(this.scrollTop), scrollLeft = Math.round(this.scrollLeft);
-              const scrollHeight = Math.round(this.scrollHeight), clientHeight = Math.round(this.clientHeight);
+              const isAxisScrollable = (el, axX, axY) => {
+                if (!el || el.nodeType !== 1) return false;
+                const st = getComputedStyle(el);
+                const canY = axY !== 0 && el.scrollHeight > el.clientHeight + 1 && !['hidden', 'visible', 'clip'].includes(st.overflowY);
+                const canX = axX !== 0 && el.scrollWidth > el.clientWidth + 1 && !['hidden', 'visible', 'clip'].includes(st.overflowX);
+                return canY || canX;
+              };
+              // Walk up DOM / Shadow host chain to find nearest truly scrollable ancestor (#B15).
+              let container = this;
+              let usedAncestor = false;
+              if (!isAxisScrollable(container, x, y)) {
+                let cur = this.assignedSlot || this.parentElement || (this.getRootNode?.()?.host || null);
+                for (let depth = 0; cur && depth < 32; depth++) {
+                  if (isAxisScrollable(cur, x, y)) {
+                    container = cur;
+                    usedAncestor = true;
+                    break;
+                  }
+                  cur = cur.assignedSlot || cur.parentElement || (cur.getRootNode?.()?.host || null);
+                }
+                if (!usedAncestor) {
+                  const docEl = this.ownerDocument?.scrollingElement || this.ownerDocument?.documentElement;
+                  if (docEl && ((y !== 0 && docEl.scrollHeight > docEl.clientHeight + 1) || (x !== 0 && docEl.scrollWidth > docEl.clientWidth + 1))) {
+                    container = docEl;
+                    usedAncestor = true;
+                  }
+                }
+              }
+              const scrollable = (y !== 0 && container.scrollHeight > container.clientHeight + 1) ||
+                (x !== 0 && container.scrollWidth > container.clientWidth + 1);
+              const prevX = container.scrollLeft, prevY = container.scrollTop;
+              container.scrollBy(x, y);
+              const scrollTop = Math.round(container.scrollTop), scrollLeft = Math.round(container.scrollLeft);
+              const scrollHeight = Math.round(container.scrollHeight), clientHeight = Math.round(container.clientHeight);
+              const scrollWidth = Math.round(container.scrollWidth), clientWidth = Math.round(container.clientWidth);
               return {
                 moved: scrollTop !== Math.round(prevY) || scrollLeft !== Math.round(prevX),
-                scrollTop, scrollLeft, scrollHeight, clientHeight,
+                scrollable,
+                usedAncestor,
+                scrollTop, scrollLeft, scrollHeight, clientHeight, scrollWidth, clientWidth,
                 atTop: scrollTop <= 0,
                 atBottom: scrollTop + clientHeight >= scrollHeight - 2,
+                atLeft: scrollLeft <= 0,
+                atRight: scrollLeft + clientWidth >= scrollWidth - 2,
               };
             }, [dx, dy]));
-            return finish({ ok: true, verified: true, scroll: sc, feedback: sc?.atBottom ? 'Reached bottom of scroll container.' : 'Scrolled target container.' });
+            const afterSc = await this.readCurrent(false, false, before.scopedFrameId).catch(() => null);
+            const scFeedback = !sc?.scrollable ? 'Target container is not scrollable.'
+              : (dy < 0 && sc.atTop) ? 'Reached top of scroll container.'
+              : (dy > 0 && sc.atBottom) ? 'Reached bottom of scroll container.'
+              : (dx < 0 && sc.atLeft) ? 'Reached start of scroll container.'
+              : (dx > 0 && sc.atRight) ? 'Reached end of scroll container.'
+              : 'Scrolled target container.';
+            return finish({
+              ok: true,
+              verified: true,
+              scroll: sc,
+              ...(afterSc ? { revision: afterSc.revision, snapshot: this.snapshot(afterSc, { ...snapshotOptions, since: options.fullAfter ? undefined : options.since || baseline.cacheKey }) } : {}),
+              feedback: scFeedback,
+            });
           }
           if (type === 'pasteContent') {
             const fmt = ['html', 'tsv'].includes(options.format) ? options.format : 'text';
@@ -2911,7 +3483,14 @@ class BrowserEngine {
               }
               return { ok: true, handledByPage: !notCanceled, fallbackUsed, format: f };
             }, [plain, html, fmt]));
-            return finish({ ok: Boolean(pasted?.ok), verified: Boolean(pasted?.handledByPage || pasted?.fallbackUsed), paste: pasted, feedback: 'Dispatched isolated synthetic paste onto target.' });
+            const afterPaste = await this.readCurrent(false, false, before.scopedFrameId).catch(() => null);
+            return finish({
+              ok: Boolean(pasted?.ok),
+              verified: Boolean(pasted?.handledByPage || pasted?.fallbackUsed),
+              paste: pasted,
+              ...(afterPaste ? { revision: afterPaste.revision, snapshot: this.snapshot(afterPaste, { ...snapshotOptions, since: options.fullAfter ? undefined : options.since || baseline.cacheKey }) } : {}),
+              feedback: 'Dispatched isolated synthetic paste onto target.',
+            });
           }
           if (selectingFiles) {
             const onDispatch = () => { attempted = dispatched = true; };
@@ -2926,17 +3505,30 @@ class BrowserEngine {
               : usingChooser
                 ? await this.uploadChooser(target, selectedFiles, onDispatch, signal)
                 : await this.upload(target, selectedFiles, onDispatch);
+            if (!droppingFiles && options.receiptOnly) {
+              return finish({
+                ok: true,
+                verified: true,
+                upload,
+                feedback: 'The file selection was verified on the original input.',
+                page: { title: this.contents.getTitle(), url: this.contents.getURL(), source: before.source },
+              });
+            }
+            const after = await this.readCurrent(false, false, before.scopedFrameId);
+            const dropVerified = !droppingFiles || Boolean(
+              upload.handled || after.effect !== before.effect || this.recentMutations.some(m => m.at >= actionStartedAt),
+            );
             const receipt = {
               ok: true,
-              verified: true,
-              upload,
+              verified: dropVerified,
+              ...(droppingFiles && !dropVerified ? { state: 'unhandled' } : {}),
+              upload: droppingFiles ? { ...upload, handled: dropVerified } : upload,
               feedback: droppingFiles
-                ? 'The files were dropped onto the target drop zone.'
+                ? (dropVerified ? 'The files were dropped onto the target drop zone.' : 'Drop events were dispatched, but the target did not handle dragover/drop.')
                 : 'The file selection was verified on the original input.',
             };
             if (options.receiptOnly) return finish({ ...receipt,
-              page: { title: this.contents.getTitle(), url: this.contents.getURL(), source: before.source } });
-            const after = await this.readCurrent(false, false, before.scopedFrameId);
+              page: { title: this.contents.getTitle(), url: this.contents.getURL(), revision: after.revision, source: before.source } });
             return finish({ ...receipt, snapshot: this.snapshot(after,
               { ...snapshotOptions, since: options.fullAfter ? undefined : options.since || baseline.cacheKey }) });
           }
@@ -3023,14 +3615,14 @@ class BrowserEngine {
           signal?.throwIfAborted();
           if (type === 'wheelAt') {
             wheelRoute = route;
-            wheelBefore = await this.pageEval(route.frameId, scrollChain, [route.point], route.sessionId);
+            wheelBefore = await this.pageEval(route.frameId, scrollChain, [route.point], route.sessionId).catch(() => null);
             await this.visualPoints(options, before.revision);
             attempted = dispatched = true;
             await this.command('Input.dispatchMouseEvent', { ...route.point, type: 'mouseWheel',
               deltaX: options.deltaX ?? 0, deltaY: options.deltaY ?? 0 }, route.sessionId);
           } else {
             await sendPointer((method, params) => this.command(method, params, route.sessionId), type, route.point, {
-            to, onDispatch: () => { attempted = dispatched = true; markPopupInput(); }, beforeRepeat: () => this.visualPoints(options, before.revision)
+              to, onDispatch: () => { attempted = dispatched = true; markPopupInput(); }, beforeRepeat: () => this.visualPoints(options, before.revision),
             });
           }
           verified = type === 'hoverAt';
@@ -3052,7 +3644,7 @@ class BrowserEngine {
           verified = type === 'fill' ? await this.fill(target, text, nativeInput)
             : await this.click(target, nativeInput, priorChecked, liveCheck, type === 'hover', type,
               type === 'click' || alternatePointer ? () => { dispatched = true; markPopupInput(); } : undefined,
-              modifierMask(options.modifiers));
+              modifierMask(options.modifiers), () => { clickScrolled = true; });
           if (verified?.alreadySatisfied) {
             rowAfter = recordFields(verified.row);
             textEvidence = { record: verified.row.label, source: 'target_row', text: verified.text, ...(boundField ? { field: boundField } : {}) };
@@ -3070,7 +3662,20 @@ class BrowserEngine {
           this.contents.navigationHistory.goBack();
         } else if (type === 'reload') {
           attempted = true;
+          const reloadWait = typeof this.contents.once === 'function' ? new Promise(resolve => {
+            const timer = setTimeout(() => { cleanup(); resolve(); }, 4000);
+            timer.unref?.();
+            const done = () => { cleanup(); resolve(); };
+            const cleanup = () => {
+              clearTimeout(timer);
+              this.contents.off?.('did-finish-load', done);
+              this.contents.off?.('did-stop-loading', done);
+            };
+            this.contents.once('did-finish-load', done);
+            this.contents.once('did-stop-loading', done);
+          }) : null;
           this.contents.reload();
+          if (reloadWait) await reloadWait;
         } else {
           scrollFrame = before.framesById.get(options.frameId || before.frameId);
           if (!scrollFrame) throw contextError('frame_unavailable', 'The requested scroll frame is no longer available.');
@@ -3099,6 +3704,10 @@ class BrowserEngine {
         signal?.throwIfAborted();
         dispatched = type !== 'selectOption' || selection.changed;
         const deadline = performance.now() + timeout;
+        let extendedDeadline = deadline;
+        const actionMutationsNow = () => this.recentMutations.filter(m => m.at >= actionStartedAt);
+        const hasPendingWrite = () => [...this.mutationPending.values()].some(m => m.at >= actionStartedAt);
+        const hasSucceededWrite = () => actionMutationsNow().some(m => m.ok);
         const downloadOnly = Boolean(condition.download && !condition.text && !condition.url && !condition.selector);
         if (downloadOnly) await downloads.wait(timeout, signal);
         if (options.receiptOnly === true && downloadOnly && typeof condition.download === 'string' && downloads.matched) {
@@ -3119,6 +3728,13 @@ class BrowserEngine {
         }
         let version = this.signals.version;
         let after = await this.readCurrent(false, false, before.scopedFrameId);
+        // Settle brief blank/stale frame right after reload or SPA route transition (#B14).
+        if ((type === 'reload' && !after.elements.length) ||
+            (after.url !== before.url && (!after.elements.length || (after.title === before.title && after.key === before.key)))) {
+          await this.signals.wait(version, 350, signal).catch(() => {});
+          version = this.signals.version;
+          after = await this.readCurrent(false, false, before.scopedFrameId);
+        }
         const newDocument = () => after.key !== before.key || after.url !== before.url;
         const scrolled = async () => {
           const route = after.framesById.get(scrollFrame.id);
@@ -3168,16 +3784,20 @@ class BrowserEngine {
         let closedDialog = didCloseDialog();
         const readOutcome = async () => {
           if (!explicit && type === 'wheelAt' && after.key === before.key) {
-            const positions = await this.pageEval(wheelRoute.frameId, scrollChain, [wheelRoute.point], wheelRoute.sessionId);
+            if (!Array.isArray(wheelBefore)) return after.effect !== before.effect;
+            const positions = await this.pageEval(wheelRoute.frameId, scrollChain, [wheelRoute.point], wheelRoute.sessionId).catch(() => null);
             return Array.isArray(positions) && positions.some((position, index) => wheelBefore[index] &&
               (position[0] !== wheelBefore[index][0] || position[1] !== wheelBefore[index][1]));
           }
           if (!explicit && (visualPointer || alternatePointer || editsFocus)) return verified;
-          if (!settingCheckbox) return explicit ? confirmed() : verified || changed();
+          if (!settingCheckbox) {
+            if (explicit) return confirmed();
+            return verified || await changed() || hasSucceededWrite();
+          }
           if (modal || after.truncated) return false;
-          // A checkbox can rename itself to describe the next action.
+          // A checkbox/switch can rename itself to describe the next action (#B11).
           const current = after.elements.find(entry => entry.document === target.document &&
-            entry.backendId === target.backendId && entry.data.role === 'checkbox');
+            entry.backendId === target.backendId && ['checkbox', 'switch'].includes(entry.data.role));
           if (!current || checkboxState(current.data.state?.checked) !== checked) return false;
           if (target.record && current.record?.key !== target.record.key) return false;
           if (target.checkboxCaption) {
@@ -3190,9 +3810,15 @@ class BrowserEngine {
         const conditionCanVerify = (!alreadyMatched || Boolean(closingDialog) ||
           ['fill', 'navigate', 'back', 'reload'].includes(type)) &&
           (explicit || type === 'wheelAt' || (!visualPointer && !alternatePointer && !editsFocus));
-        while (conditionCanVerify && !downloadOnly && performance.now() < deadline && !outcome && !closedDialog) {
+        while (conditionCanVerify && !downloadOnly && !outcome && !closedDialog) {
           if (modal) break;
-          await this.signals.wait(version, Math.min(this.signals.ready ? 450 : 100, deadline - performance.now()), signal);
+          // Extend settle window briefly while an async write request (POST/PUT/PATCH/DELETE) is in flight (#B8).
+          if (!explicit && hasPendingWrite() && extendedDeadline === deadline) {
+            extendedDeadline = Math.min(deadline + 1200, performance.now() + 1400);
+          }
+          const now = performance.now();
+          if (now >= extendedDeadline) break;
+          await this.signals.wait(version, Math.min(this.signals.ready ? 450 : 100, extendedDeadline - now), signal);
           version = this.signals.version;
           after = await this.readCurrent(false, false, before.scopedFrameId);
           modal = newModal();
@@ -3203,13 +3829,17 @@ class BrowserEngine {
           const row = after.records.get(target.record.key);
           if (row && normalized(row.label) === normalized(target.record.label)) rowAfter = recordFields(row);
         }
+        const actionMutations = actionMutationsNow();
+        const writeSucceeded = hasSucceededWrite();
+        const writePending = !writeSucceeded && hasPendingWrite();
         if (explicit) verified = !modal && outcome;
-        else if (type === 'back' || type === 'reload') verified = newDocument();
+        else if (type === 'back' || type === 'reload') verified = newDocument() || after.elements.length > 0;
         else if (type === 'scroll' || type === 'wheelAt') verified = outcome;
-        else if (type === 'click' || settingCheckbox) verified = !modal && outcome;
-        let feedback = verified ? (explicit ? 'The expected page state was verified.' : 'The browser reported the resulting state.')
+        else if (type === 'click' || settingCheckbox) verified = !modal && (outcome || (!settingCheckbox && writeSucceeded));
+        let feedback = verified ? (explicit ? 'The expected page state was verified.' : writeSucceeded ? 'The browser observed a successful write request for this action.' : 'The browser reported the resulting state.')
+          : writePending ? 'A write request is still in flight; observe before retrying to avoid duplicate submission.'
           : 'The action ran, but its effect could not be verified.';
-        if (settingCheckbox && verified) feedback = 'The checkbox is in the requested state.';
+        if (settingCheckbox && verified) feedback = 'The toggle control is in the requested state.';
         if (openedDetail && verified) feedback = 'The detail view for the target record opened.';
         if (verifiedTab()) feedback = 'A new tab was opened in this Profile.';
         const blocker = !verified && modal ? { kind: 'dialog', ...modal.data, frameId: modal.frameId,
@@ -3222,11 +3852,11 @@ class BrowserEngine {
         const download = downloads.current;
         const state = verified && !explicit ? (openedDetail ? 'opened_detail' : verifiedTab() ? 'opened_window' :
           ['hover', 'hoverAt'].includes(type) ? 'pointer_moved' : type === 'press' ? 'key_sent' :
-            type === 'selectOption' && !dispatched ? 'already_satisfied' : undefined) : undefined;
+            type === 'selectOption' && !dispatched ? 'already_satisfied' : undefined)
+          : (!verified && writePending && !modal ? 'pending_async' : undefined);
         const inputFocus = dispatched && !blocker && ['clickAt', 'dblclick'].includes(type)
           ? await this.rememberFocus().catch(() => undefined) : undefined;
         const focused = inputFocus && !explicit && !verified;
-        const actionMutations = this.recentMutations.filter(m => m.at >= actionStartedAt);
         const diff = buildSemanticDiff(before, after, actionMutations);
         return finish({ ok: true, verified: Boolean(verified || focused), ...(inputFocus && { focus: inputFocus }),
           ...(state || focused ? { state: state || 'focus_acquired' } : {}),
@@ -3251,12 +3881,19 @@ class BrowserEngine {
         const known = typeof error.code === 'string' && /^[a-z_]+$/u.test(error.code);
         let blocker;
         let snapshot;
-        if (error.hit?.backendNodeId) {
-          const current = beforeSignals === this.signals.version ? before : await this.readCurrent().catch(() => undefined);
-          blocker = await this.describeBlocker(error.hit, current).catch(() => undefined);
-          if (current && blocker) snapshot = this.snapshot(current, {
-            ...snapshotOptions, since: options.fullAfter ? undefined : options.since || baseline?.cacheKey,
-          });
+        if (error.hit?.backendNodeId || clickScrolled) {
+          // Always refresh live snapshot if click scrolled the viewport before failing (#B9) so follow-up capture gets fresh revision.
+          const current = (!clickScrolled && beforeSignals === this.signals.version)
+            ? before
+            : await this.readCurrent(false, false, before?.scopedFrameId).catch(() => before);
+          if (error.hit?.backendNodeId) {
+            blocker = await this.describeBlocker(error.hit, current).catch(() => undefined);
+          }
+          if (current && (blocker || clickScrolled)) {
+            snapshot = this.snapshot(current, {
+              ...snapshotOptions, since: options.fullAfter ? undefined : options.since || baseline?.cacheKey,
+            });
+          }
         }
         return finish({ ok: false, verified: false, code: known ? error.code : (attempted ? 'outcome_unknown' : 'browser_error'),
           ...(blocker ? { blocker } : {}), ...(snapshot ? { snapshot } : {}),

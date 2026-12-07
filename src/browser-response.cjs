@@ -4,8 +4,13 @@ const SNAPSHOT_ACTIONS = new Set(['observe', 'find', 'act', 'wait', 'batch']);
 const RECEIPT_ACTIONS = new Set(['act', 'wait']);
 
 function omitRoutineGeometry(element, keepExceptionalBounds = false) {
-  if (!element.visual || (keepExceptionalBounds && element.visual.centerHit !== 'target')) return element;
-  const { visual, ...semantics } = element;
+  let clean = element;
+  if (clean.rect !== undefined && !(keepExceptionalBounds && clean.visual?.centerHit && clean.visual.centerHit !== 'target')) {
+    const { rect: _rect, ...rest } = clean;
+    clean = rest;
+  }
+  if (!clean.visual || (keepExceptionalBounds && clean.visual.centerHit !== 'target')) return clean;
+  const { visual, ...semantics } = clean;
   return visual.centerHit === 'occluded' || visual.centerHit === 'no_hit'
     ? { ...semantics, visual: { centerHit: visual.centerHit } } : semantics;
 }

@@ -44,11 +44,15 @@ async function smoke({ host, dispatch, createWindow, shellRequest, demoBase, gat
     hasNav: Boolean(document.getElementById('navMenu')),
     hasBitTab: Boolean(document.getElementById('tab-bitbrowser')),
     hasProxyTab: Boolean(document.getElementById('tab-proxies')),
+    hasSiteSkills: Boolean(document.getElementById('siteSkillsList')),
+    hasSecretToggle: Boolean(document.getElementById('allowAgentSecretsCheck')),
     hasRobot: Boolean(document.getElementById('robotSvg') || document.querySelector('.robot-badge svg')),
   }))()`);
   assert.equal(uiCheck.hasNav, true, 'Manager UI navigation must render');
   assert.equal(uiCheck.hasBitTab, true, 'BitBrowser tab must render');
   assert.equal(uiCheck.hasProxyTab, true, 'Proxy Center tab must render');
+  assert.equal(uiCheck.hasSiteSkills, true, 'Site Skills section must render in Toolbox');
+  assert.equal(uiCheck.hasSecretToggle, true, 'allowAgentReadSecrets toggle must render in Settings');
 
   // 1. Verify chrome detection & initial service metadata
   const service = await dispatch('service');
@@ -189,6 +193,88 @@ async function smoke({ host, dispatch, createWindow, shellRequest, demoBase, gat
   assert.ok(Array.isArray(scan.installedKernels));
   assert.ok(typeof scan.totalProfiles === 'number');
 
+  // 8b. v1.2.0: Verify Site Skills IPC + Credential Vault + #B5 (batch inside open modal) + #B16 (batch final-step navigation) + #B17 (taskId echo)
+  const listedSkills = await shellRequest('siteSkillsList', {});
+  assert.ok(Array.isArray(listedSkills) && listedSkills.some(s => s.id === 'reddit'), 'Built-in Reddit Site Skill must be loaded');
+  const skillTpl = await shellRequest('siteSkillExportTemplate', { copy: true });
+  assert.equal(skillTpl.copied, true);
+
+  const savedCred = await dispatch('credentials', {
+    action: 'save',
+    profile: created.id,
+    origin: 'https://www.reddit.com',
+    platform: 'reddit',
+    username: 'smoke_chrome_user',
+    password: 'SmokePassword!123',
+    totpSecret: 'JBSWY3DPEHPK3PXP',
+  });
+  assert.ok(savedCred.credential?.credentialId);
+  const maskedDetail = await dispatch('profiles', { profile: created.id, detail: true });
+  assert.equal(maskedDetail.credentials[0].password, undefined, 'Default detail read must mask password');
+  const fullDetail = await dispatch('profiles', { profile: created.id, detail: true, includeSecrets: true });
+  assert.equal(fullDetail.credentials[0].password, 'SmokePassword!123');
+  const totpRes = await dispatch('credentials', { action: 'totp', profile: created.id, origin: 'https://www.reddit.com' });
+  assert.match(totpRes.totpCode, /^\d{6}$/);
+
+  const v120Client = makeClient(gateway.endpointFile, { identity: { id: 'mcp-' + randomUUID(), name: 'V120Smoke' } });
+  const modalTaskId = 'v120-modal-' + randomUUID().slice(0, 8);
+  try {
+    const http = require('node:http');
+    const batchServer = http.createServer((req, res) => {
+      if (req.url === '/done') {
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+        res.end('<!doctype html><title>Done</title><h1>Submitted OK</h1>');
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.end(`<!doctype html><title>Modal Batch</title>
+        <div role="dialog" aria-label="Edit Feed" style="display:block;padding:20px;border:1px solid #ccc;">
+          <input aria-label="Feed Name" type="text">
+          <input aria-label="Feed Desc" type="text">
+          <button onclick="location.href='/done'">Go Done</button>
+        </div>`);
+    });
+    await new Promise(r => batchServer.listen(0, '127.0.0.1', r));
+    const batchUrl = `http://127.0.0.1:${batchServer.address().port}/`;
+    try {
+      const openedModal = await v120Client.send('open', { profile: created.id, url: batchUrl, taskId: modalTaskId });
+      assert.equal(openedModal.taskId, modalTaskId, '#B17: browser_open must echo taskId');
+      const winList = await v120Client.send('list', {});
+      const listed = (Array.isArray(winList) ? winList : winList.windows || []).find(w => w.id === openedModal.id);
+      assert.equal(listed?.taskId, modalTaskId, '#B17: browser_list must echo taskId');
+
+      // #B5: multi-step form batch inside an ALREADY-OPEN modal must NOT trip code:"dialog"!
+      const modalBatch = await v120Client.send('batch', {
+        id: openedModal.id,
+        steps: [
+          { type: 'fill', match: { name: 'Feed Name', role: 'textbox' }, text: 'My Custom Feed' },
+          { type: 'fill', match: { name: 'Feed Desc', role: 'textbox' }, text: 'Curated posts' },
+        ],
+      });
+      assert.equal(modalBatch.ok, true, `#B5: batch inside pre-existing open modal must succeed: ${JSON.stringify(modalBatch)}`);
+      assert.equal(modalBatch.completed, 2);
+
+      // #B16: batch whose final step navigates must return ok:true, verified:true, navigated:true!
+      const navBatch = await v120Client.send('batch', {
+        id: openedModal.id,
+        steps: [
+          { type: 'fill', match: { name: 'Feed Name', role: 'textbox' }, text: 'Updated Feed' },
+          { type: 'click', match: { name: 'Go Done', role: 'button' }, waitFor: { url: '/done' } },
+        ],
+      });
+      assert.equal(navBatch.ok, true, `#B16: final-step navigation batch must succeed: ${JSON.stringify(navBatch)}`);
+      assert.equal(navBatch.verified, true);
+      assert.equal(navBatch.navigated, true);
+    } finally {
+      await v120Client.send('finishTask', { taskId: modalTaskId }).catch(() => {});
+      batchServer.close();
+    }
+  } finally {
+    v120Client.close();
+  }
+  await dispatch('credentials', { action: 'delete', profile: created.id, credentialId: savedCred.credential.credentialId });
+  await shellRequest('profileClose', { id: created.id });
+
   // 9. Optional LIVE BitBrowser + Electron + real MCP stdio full-stack integration test (opt-in via env)
   let liveBitSummary = null;
   if (process.env.TASKMASTER_LIVE_BITBROWSER === '1') {
@@ -227,12 +313,18 @@ async function smoke({ host, dispatch, createWindow, shellRequest, demoBase, gat
       await shellRequest('bitbrowserSync', {});
       const bitTaskId = 'mcp-bit-' + randomUUID().slice(0, 8);
 
-      // Verify MCP stdio `interactive` has strictly 25 tools (<=25 budget) and excludes browser_fanout
-      const interactiveList = await runMcpStdio(gateway.endpointFile, 'interactive', [{ method: 'tools/list' }]);
+      // Verify MCP stdio `interactive` has strictly 25 tools (<=25 budget), includes browser_credentials, excludes browser_fanout, AND exposes built-in Reddit Site Skill resource!
+      const interactiveList = await runMcpStdio(gateway.endpointFile, 'interactive', [
+        { method: 'tools/list' },
+        { method: 'resources/list' },
+      ]);
       assert.equal(interactiveList.code, 0, interactiveList.stderr);
       const interactiveTools = interactiveList.lines.find(m => m.id === 2).result.tools;
       assert.equal(interactiveTools.length, 25);
+      assert.equal(interactiveTools.some(t => t.name === 'browser_credentials'), true);
       assert.equal(interactiveTools.some(t => t.name === 'browser_fanout'), false);
+      const mcpResources = interactiveList.lines.find(m => m.id === 3).result.resources;
+      assert.ok(mcpResources.some(r => r.uri === 'taskmaster://site-skills/reddit'), 'MCP resources/list must expose built-in Reddit Site Skill');
 
       // Drive the REAL BitBrowser window end-to-end through REAL MCP stdio (`--toolset full`)!
       const mcpClient = makeClient(gateway.endpointFile, { identity: { id: 'mcp-' + randomUUID(), name: 'LiveBitMCP' } });
@@ -241,13 +333,38 @@ async function smoke({ host, dispatch, createWindow, shellRequest, demoBase, gat
         const filteredProfs = await mcpClient.send('profiles', { search: 'TM-Desktop-MCP-LiveSmoke', refresh: true, includeNotes: true });
         assert.ok(filteredProfs.profiles.some(p => p.id === fullBitProfileId), 'Filtered browser_profiles must find temp BitBrowser profile');
 
+        // v1.2.0 #B7: Save credential & sync to live BitBrowser temp profile, delete local vault copy, and verify live /browser/detail readback!
+        const syncedBitCred = await mcpClient.send('credentials', {
+          action: 'save',
+          profile: fullBitProfileId,
+          origin: 'https://www.reddit.com',
+          platform: 'reddit',
+          username: 'bit_smoke_acct',
+          password: 'BitSmokePass!99',
+          totpSecret: 'JBSWY3DPEHPK3PXP',
+          syncToProvider: true,
+        });
+        assert.equal(syncedBitCred.syncedToProvider, true, '#B7: credential sync to live BitBrowser must succeed');
+        await mcpClient.send('credentials', {
+          action: 'delete',
+          profile: fullBitProfileId,
+          credentialId: syncedBitCred.credential.credentialId,
+        });
+        const bitDetail = await mcpClient.send('profiles', { profile: fullBitProfileId, detail: true, includeSecrets: true });
+        assert.equal(bitDetail.provider, 'bitbrowser');
+        const bitCred = bitDetail.credentials.find(c => c.source === 'bitbrowser' && c.username === 'bit_smoke_acct');
+        assert.ok(bitCred, '#B7: live /browser/detail must return synced BitBrowser account even without local vault');
+        assert.equal(bitCred.password, 'BitSmokePass!99');
+        assert.match(bitCred.totpCode, /^\d{6}$/);
+
         // v1.1.0: Controlled metadata-only update (remark ONLY, never proxy/fingerprint)
-        const tagged = await mcpClient.send('updateProfile', { profile: fullBitProfileId, notes: 'v1.1.0-live-tag-ok' });
+        const tagged = await mcpClient.send('updateProfile', { profile: fullBitProfileId, notes: 'v1.2.0-live-tag-ok' });
         assert.equal(tagged.updated, 1);
 
         const opened = await mcpClient.send('open', { profile: fullBitProfileId, url: demoBase, taskId: bitTaskId, timeoutMs: 15000 });
         assert.equal(opened.provider, 'bitbrowser');
         assert.equal(opened.profileId, fullBitProfileId);
+        assert.equal(opened.taskId, bitTaskId, '#B17: BitBrowser browser_open must echo taskId');
 
         const bitObs = await mcpClient.send('observe', { id: opened.id, scope: 'all' });
         assert.ok(bitObs.elements.length > 0);
