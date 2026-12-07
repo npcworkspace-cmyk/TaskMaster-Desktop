@@ -47,6 +47,9 @@ class CdpPageAdapter extends EventEmitter {
     this._historyIndex = 0;
     this._historyEntries = [];
     this._childSessions = new Set();
+    this._openDialog = null;
+    this._allowBeforeUnload = 0;
+    this._allowBeforeUnloadTimers = new Set();
     this._debuggerEvents = new EventEmitter().setMaxListeners(0);
 
     this.debugger = {
@@ -73,7 +76,13 @@ class CdpPageAdapter extends EventEmitter {
         if (this._historyIndex <= 0) return;
         const targetEntry = this._historyEntries[this._historyIndex - 1];
         if (!targetEntry) return;
-        void this.sendCommand('Page.navigateToHistoryEntry', { entryId: targetEntry.id }).catch(() => {});
+        const releaseUnload = this._beginAllowBeforeUnload({ autoReleaseMs: 8000 });
+        void (async () => {
+          await this.dismissOpenDialog({ acceptBeforeUnload: true }).catch(() => {});
+          await this.sendCommand('Page.navigateToHistoryEntry', { entryId: targetEntry.id }).catch(() => {
+            releaseUnload();
+          });
+        })();
       },
     };
   }
@@ -161,6 +170,58 @@ class CdpPageAdapter extends EventEmitter {
     }
   }
 
+  _beginAllowBeforeUnload({ autoReleaseMs = 0 } = {}) {
+    this._allowBeforeUnload++;
+    let released = false;
+    let timer = null;
+    const release = () => {
+      if (released) return;
+      released = true;
+      if (timer) {
+        clearTimeout(timer);
+        this._allowBeforeUnloadTimers.delete(timer);
+        timer = null;
+      }
+      if (autoReleaseMs > 0) {
+        this.off('did-navigate', release);
+        this.off('did-navigate-in-page', release);
+        this.off('did-stop-loading', release);
+        this.off('did-finish-load', release);
+        this.off('destroyed', release);
+      }
+      this._allowBeforeUnload = Math.max(0, this._allowBeforeUnload - 1);
+    };
+    if (autoReleaseMs > 0) {
+      timer = setTimeout(release, autoReleaseMs);
+      timer.unref?.();
+      this._allowBeforeUnloadTimers.add(timer);
+      this.once('did-navigate', release);
+      this.once('did-navigate-in-page', release);
+      this.once('did-stop-loading', release);
+      this.once('did-finish-load', release);
+      this.once('destroyed', release);
+    }
+    return release;
+  }
+
+  async dismissOpenDialog({ acceptBeforeUnload = true, timeoutMs = 1000 } = {}) {
+    const dlg = this._openDialog;
+    if (this._destroyed || !dlg || !this.transport.isOpen()) return false;
+    const accept = dlg.type === 'beforeunload' ? Boolean(acceptBeforeUnload) : false;
+    let timer;
+    const timeout = new Promise(resolve => {
+      timer = setTimeout(() => resolve(false), Math.max(100, timeoutMs));
+      timer.unref?.();
+    });
+    const handled = await Promise.race([
+      this.sendCommand('Page.handleJavaScriptDialog', { accept }, dlg.sessionId || undefined).then(() => true, () => false),
+      timeout,
+    ]);
+    clearTimeout(timer);
+    if (handled && this._openDialog === dlg) this._openDialog = null;
+    return handled;
+  }
+
   // Called O(1) by runtime router with already-parsed CDP event.
   handleCdpEvent(method, params = {}, rawSessionId) {
     if (this._destroyed) return;
@@ -173,6 +234,30 @@ class CdpPageAdapter extends EventEmitter {
     } else if (method === 'Target.detachedFromTarget' && params?.sessionId) {
       if (this._childSessions.delete(params.sessionId)) {
         this.onChildSessionDetach?.(params.sessionId);
+      }
+    }
+
+    if (method === 'Page.javascriptDialogOpening') {
+      const dialogType = String(params?.type || '');
+      const dlg = {
+        type: dialogType,
+        message: String(params?.message || ''),
+        sessionId: exposedSessionId || undefined,
+      };
+      this._openDialog = dlg;
+      if (dialogType === 'beforeunload') {
+        if (this._allowBeforeUnload > 0) {
+          // Explicit navigate/reload/back/agent-close in progress -> auto-accept beforeunload so CDP never deadlocks (#N9).
+          void this.sendCommand('Page.handleJavaScriptDialog', { accept: true }, exposedSessionId || undefined)
+            .then(() => { if (this._openDialog === dlg) this._openDialog = null; })
+            .catch(() => {});
+          return;
+        }
+        this.emit('beforeunload-dialog', { ...params, sessionId: exposedSessionId || undefined });
+      }
+    } else if (method === 'Page.javascriptDialogClosed') {
+      if (this._openDialog && (!exposedSessionId || !this._openDialog.sessionId || this._openDialog.sessionId === exposedSessionId)) {
+        this._openDialog = null;
       }
     }
 
@@ -250,8 +335,6 @@ class CdpPageAdapter extends EventEmitter {
       this._loadingMainFrame = false;
       this.emit('did-finish-load');
       void this.refreshTitle();
-    } else if (method === 'Page.javascriptDialogOpening' && params.type === 'beforeunload') {
-      this.emit('beforeunload-dialog', params);
     } else if (method === 'Inspector.targetCrashed') {
       this._loadingMainFrame = false;
       this.emit('render-process-gone', {}, { reason: 'crashed' });
@@ -294,39 +377,59 @@ class CdpPageAdapter extends EventEmitter {
 
   async loadURL(url, { timeoutMs = 30_000 } = {}) {
     if (this._destroyed) throw Object.assign(new Error('The tab is closed.'), { code: 'target_closed' });
+    const releaseUnload = this._beginAllowBeforeUnload();
     this._loadingMainFrame = true;
-    const loaded = new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
-        cleanup();
-        resolve(); // Allow SPA pages with pending slow subresources to settle cleanly.
-      }, timeoutMs);
-      timer.unref();
-      const onStop = () => { cleanup(); resolve(); };
-      const onGone = () => { cleanup(); reject(new Error('The tab closed during navigation.')); };
-      const cleanup = () => {
-        clearTimeout(timer);
-        this.off('did-stop-loading', onStop);
-        this.off('did-finish-load', onStop);
-        this.off('destroyed', onGone);
-      };
-      this.once('did-stop-loading', onStop);
-      this.once('did-finish-load', onStop);
-      this.once('destroyed', onGone);
-    });
-    const nav = await this.sendCommand('Page.navigate', { url });
-    if (nav?.errorText) {
-      this._loadingMainFrame = false;
-      throw Object.assign(new Error(nav.errorText), { code: nav.errorText });
+    try {
+      await this.dismissOpenDialog({ acceptBeforeUnload: true, timeoutMs: Math.min(1000, timeoutMs) });
+      let cleanupLoaded = () => {};
+      const loaded = new Promise((resolve, reject) => {
+        const timer = setTimeout(() => {
+          cleanupLoaded();
+          resolve(); // Allow SPA pages with pending slow subresources to settle cleanly.
+        }, timeoutMs);
+        timer.unref();
+        const onStop = () => { cleanupLoaded(); resolve(); };
+        const onGone = () => { cleanupLoaded(); reject(new Error('The tab closed during navigation.')); };
+        cleanupLoaded = () => {
+          clearTimeout(timer);
+          this.off('did-stop-loading', onStop);
+          this.off('did-finish-load', onStop);
+          this.off('destroyed', onGone);
+        };
+        this.once('did-stop-loading', onStop);
+        this.once('did-finish-load', onStop);
+        this.once('destroyed', onGone);
+      });
+      try {
+        const nav = await this.sendCommand('Page.navigate', { url });
+        if (nav?.errorText) {
+          this._loadingMainFrame = false;
+          cleanupLoaded();
+          throw Object.assign(new Error(nav.errorText), { code: nav.errorText });
+        }
+        await loaded;
+      } catch (err) {
+        cleanupLoaded();
+        throw err;
+      }
+      await this.refreshFrameAndHistory();
+      await this.refreshTitle();
+    } finally {
+      releaseUnload();
     }
-    await loaded;
-    await this.refreshFrameAndHistory();
-    await this.refreshTitle();
   }
 
   reload() {
     if (this._destroyed) return;
     this._loadingMainFrame = true;
-    void this.sendCommand('Page.reload', {}).catch(() => { this._loadingMainFrame = false; });
+    const releaseUnload = this._beginAllowBeforeUnload({ autoReleaseMs: 8000 });
+    void (async () => {
+      await this.dismissOpenDialog({ acceptBeforeUnload: true }).catch(() => {});
+      await this.sendCommand('Page.reload', {}).catch(() => {
+        this._loadingMainFrame = false;
+        releaseUnload();
+      });
+    })();
   }
 
   stop() {
@@ -366,21 +469,28 @@ class CdpPageAdapter extends EventEmitter {
   async close({ timeoutMs = 4000, waitForBeforeUnload = true } = {}) {
     if (this._destroyed) return { closed: true };
     if (!waitForBeforeUnload) {
-      const waitDestroyed = new Promise(resolve => {
-        const timer = setTimeout(() => {
-          this.off('destroyed', onDestroyed);
-          resolve({ closed: this._destroyed, ...(this._destroyed ? {} : { reason: 'close_timeout' }) });
-        }, timeoutMs);
-        timer.unref();
-        const onDestroyed = () => { clearTimeout(timer); resolve({ closed: true }); };
-        this.once('destroyed', onDestroyed);
-      });
-      if (this.onCloseTarget) {
-        await this.onCloseTarget(this.targetId).catch(() => {});
-      } else {
-        await this.sendCommand('Page.close').catch(() => {});
+      const releaseUnload = this._beginAllowBeforeUnload();
+      try {
+        await this.dismissOpenDialog({ acceptBeforeUnload: true, timeoutMs: Math.min(800, timeoutMs) });
+        if (this._destroyed) return { closed: true };
+        const waitDestroyed = new Promise(resolve => {
+          const timer = setTimeout(() => {
+            this.off('destroyed', onDestroyed);
+            resolve({ closed: this._destroyed, ...(this._destroyed ? {} : { reason: 'close_timeout' }) });
+          }, timeoutMs);
+          timer.unref();
+          const onDestroyed = () => { clearTimeout(timer); resolve({ closed: true }); };
+          this.once('destroyed', onDestroyed);
+        });
+        if (this.onCloseTarget) {
+          void Promise.resolve(this.onCloseTarget(this.targetId)).catch(() => {});
+        } else {
+          void this.sendCommand('Page.close').catch(() => {});
+        }
+        return await waitDestroyed;
+      } finally {
+        releaseUnload();
       }
-      return waitDestroyed;
     }
 
     let beforeunload = false;
@@ -391,11 +501,11 @@ class CdpPageAdapter extends EventEmitter {
       }, timeoutMs);
       timer.unref();
       const onDestroyed = () => { cleanup(); resolve({ closed: true }); };
-      const onBeforeUnload = () => {
+      const onBeforeUnload = dlgParams => {
         beforeunload = true;
         cleanup();
         // Cancel beforeunload dismissal so the page stays open with user's unsaved form intact.
-        void this.sendCommand('Page.handleJavaScriptDialog', { accept: false }).catch(() => {});
+        void this.sendCommand('Page.handleJavaScriptDialog', { accept: false }, dlgParams?.sessionId || undefined).catch(() => {});
         this.emit('will-prevent-unload');
         resolve({ closed: false, reason: 'beforeunload' });
       };
@@ -407,14 +517,13 @@ class CdpPageAdapter extends EventEmitter {
       this.once('destroyed', onDestroyed);
       this.once('beforeunload-dialog', onBeforeUnload);
     });
-    try {
-      await this.sendCommand('Page.close');
-    } catch {
-      if (this._destroyed) return { closed: true };
+    const sendClose = Promise.resolve().then(() => this.sendCommand('Page.close')).catch(async () => {
+      if (this._destroyed || beforeunload) return;
       if (this.onCloseTarget) {
         await this.onCloseTarget(this.targetId).catch(() => {});
       }
-    }
+    });
+    void sendClose;
     const result = await waitResult;
     if (beforeunload) return { closed: false, reason: 'beforeunload' };
     return result;
@@ -424,6 +533,10 @@ class CdpPageAdapter extends EventEmitter {
     if (this._destroyed) return;
     this._destroyed = true;
     this._loadingMainFrame = false;
+    this._openDialog = null;
+    this._allowBeforeUnload = 0;
+    for (const timer of this._allowBeforeUnloadTimers) clearTimeout(timer);
+    this._allowBeforeUnloadTimers.clear();
     for (const childId of this._childSessions) {
       this.onChildSessionDetach?.(childId);
     }

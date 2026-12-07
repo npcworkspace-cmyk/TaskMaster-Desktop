@@ -68,11 +68,12 @@ class NativeDialogs {
           this.closeRecord(dialog);
         }
       }
-      if (sessionId) return;
       if (method === 'Page.javascriptDialogOpening') {
-        // beforeunload is handled by Electron's will-prevent-unload. Keeping
-        // that path intact prevents cleanup from discarding unsaved changes.
-        const dialog = this.open(params.type, params.message);
+        // Explicit navigate/reload/back/agent-close auto-accepts beforeunload inside CdpPageAdapter (#N9).
+        // When idle (running === 0), beforeunload stays untouched so waitForBeforeUnload close protection works.
+        // During an active agent action (e.g. clicking a link on a dirty page), intercept beforeunload too so CDP never freezes 30s!
+        const allowBeforeUnloadHere = params.type === 'beforeunload' && this.running > 0 && !(this.contents?._allowBeforeUnload > 0);
+        const dialog = this.open(params.type, params.message, sessionId || undefined, allowBeforeUnloadHere);
         if (dialog) queueMicrotask(() => {
           if (this.current === dialog && this.shouldDismiss()) void this.dismiss(dialog).catch(() => {});
         });
@@ -111,11 +112,17 @@ class NativeDialogs {
     return ready;
   }
 
-  open(type, message) {
-    if (!dialogTypes.has(type)) return undefined;
+  open(type, message, sessionId, allowBeforeUnload = false) {
+    if (!dialogTypes.has(type) && !(allowBeforeUnload && type === 'beforeunload')) return undefined;
     if (this.current) return this.current;
     const dialog = {
-      info: { kind: 'dialog', type, message: String(message ?? '').replace(/[\u0000-\u001f\u007f]/g, ' ').slice(0, 500) }
+      sessionId: sessionId || undefined,
+      info: {
+        kind: 'dialog',
+        type,
+        dialogType: type,
+        message: String(message ?? '').replace(/[\u0000-\u001f\u007f]/g, ' ').slice(0, 500),
+      },
     };
     this.current = dialog;
     this.last = { ...dialog.info, state: 'open' };
@@ -151,7 +158,7 @@ class NativeDialogs {
     }
     const debuggerSession = this.contents.debugger;
     dialog.dismissal = Promise.race([
-      Promise.resolve().then(() => debuggerSession.sendCommand('Page.handleJavaScriptDialog', { accept: false }))
+      Promise.resolve().then(() => debuggerSession.sendCommand('Page.handleJavaScriptDialog', { accept: false }, dialog.sessionId))
         .then(() => true, () => false),
       delay(750, false, { ref: false }),
     ]).then(dismissed => {

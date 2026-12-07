@@ -1325,3 +1325,210 @@ test('v1.2.3 #F1-#F14 deep audit suite: strict Base32 TOTP, Shadow DOM article e
     await fsp.rm(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('v1.2.4 #N9 #F5 #F13.2 seal-release suite: beforeunload non-deadlock (navigate/reload/close/alert/click), async Lit Shadow DOM selectOption, and blur + disabled->enabled login unlock', async () => {
+  const { NativeDialogs } = require('../src/native-dialogs.cjs');
+  const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'tm-v124-seal-'));
+  const server = http.createServer((req, res) => {
+    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+    if (req.url === '/after-leave') {
+      res.end('<!doctype html><title>Left Cleanly</title><main><h1>Left Cleanly</h1><button id="okBtn">Done</button></main>');
+      return;
+    }
+    if (req.url === '/dirty-submit') {
+      res.end(`<!doctype html><title>Dirty Submit</title><main>
+        <h1>Submit Draft</h1>
+        <button id="markDirty" type="button" onclick="window.__dirty=true; document.getElementById('st').textContent='dirty';">Upload Draft</button>
+        <button id="triggerAlert" type="button" onclick="alert('hello-alert')">Show Alert</button>
+        <a id="leaveLink" href="/after-leave">Leave Via Link</a>
+        <div id="st" role="status">clean</div>
+        <script>
+          window.__dirty = false;
+          window.addEventListener('beforeunload', e => {
+            if (window.__dirty) { e.preventDefault(); e.returnValue = ''; }
+          });
+        </script>
+      </main>`);
+      return;
+    }
+    if (req.url === '/display-mode') {
+      res.end(`<!doctype html><title>Display Mode</title><main>
+        <div role="dialog" aria-label="Display Mode">
+          <h2>Display Mode</h2>
+          <div id="modeHost" role="listbox" aria-label="Theme Mode"></div>
+          <div id="closeListHost" role="listbox" aria-label="Quick Theme"></div>
+        </div>
+        <script>
+          // Simulate Reddit Shreddit / LitElement async microtask/timer aria-selected update (#F5)
+          const host = document.getElementById('modeHost');
+          const sr = host.attachShadow({ mode: 'open' });
+          sr.innerHTML = \`
+            <div role="option" data-value="light" aria-selected="true" tabindex="0">Light</div>
+            <div role="option" data-value="dark" aria-selected="false" tabindex="0">Dark</div>
+            <div role="option" data-value="auto" aria-selected="false" tabindex="0">Auto</div>
+          \`;
+          const opts = [...sr.querySelectorAll('[role="option"]')];
+          for (const opt of opts) {
+            opt.addEventListener('click', () => {
+              // Deliberately async (70ms) so synchronous post-click check sees stale aria-selected="false"
+              setTimeout(() => {
+                for (const o of opts) o.setAttribute('aria-selected', o === opt ? 'true' : 'false');
+              }, 70);
+            });
+          }
+
+          // Simulate a listbox portal that hides asynchronously upon selecting an option
+          const closeHost = document.getElementById('closeListHost');
+          const csr = closeHost.attachShadow({ mode: 'open' });
+          csr.innerHTML = \`
+            <div role="option" data-value="compact" aria-selected="false" tabindex="0">Compact</div>
+            <div role="option" data-value="card" aria-selected="true" tabindex="0">Card</div>
+          \`;
+          csr.querySelector('[data-value="compact"]').addEventListener('click', () => {
+            setTimeout(() => { closeHost.hidden = true; }, 50);
+          });
+        </script>
+      </main>`);
+      return;
+    }
+    if (req.url === '/reactive-login') {
+      res.end(`<!doctype html><title>Reactive Blur Login</title><main>
+        <form onsubmit="event.preventDefault(); document.getElementById('loginStatus').textContent='SignedInOK';">
+          <input id="u" name="username" type="text" placeholder="Username">
+          <input id="p" name="password" type="password" placeholder="Password">
+          <button id="loginBtn" type="submit" disabled>Log In</button>
+          <button id="disableMe" type="button">Volatile Action</button>
+        </form>
+        <div id="loginStatus" role="status">idle</div>
+        <script>
+          let uBlurred = false, pBlurred = false;
+          const tryUnlock = () => {
+            if (u.value && p.value && uBlurred && pBlurred) {
+              setTimeout(() => {
+                loginBtn.disabled = false;
+                document.getElementById('loginStatus').textContent = 'validated';
+              }, 260);
+            }
+          };
+          u.addEventListener('blur', () => { uBlurred = true; tryUnlock(); });
+          p.addEventListener('blur', () => { pBlurred = true; tryUnlock(); });
+        </script>
+      </main>`);
+      return;
+    }
+    res.end('<!doctype html><title>Root</title><main><h1>Root</h1></main>');
+  });
+
+  await new Promise(r => server.listen(0, '127.0.0.1', r));
+  const baseUrl = `http://127.0.0.1:${server.address().port}`;
+  const chrome = new NativeChromeProvider({ userDataRoot: tmpDir });
+  try {
+    const opened = await chrome.openTab('v124-prof', { url: `${baseUrl}/dirty-submit`, launchMode: 'headless' });
+    const page = opened.page;
+    const engine = new BrowserEngine({ view: { webContents: page, getVisible: () => true }, id: 'v124-tab' });
+    engine.nativeDialogs = new NativeDialogs(page, {
+      offscreen: true,
+      canKeepOpen: () => false,
+      onChange: () => {},
+    });
+
+    // #N9A: Dirty page with beforeunload -> navigate must auto-accept and finish < 3s (zero 30s cdp_timeout!)
+    const obsDirty = await engine.observe({ scope: 'visible' });
+    const dirtyBtn = obsDirty.elements.find(e => e.name === 'Upload Draft');
+    assert.ok(dirtyBtn);
+    await engine.act({ type: 'click', ref: dirtyBtn.ref, revision: obsDirty.revision });
+    const tNav = performance.now();
+    const navRes = await engine.act({ type: 'navigate', url: `${baseUrl}/after-leave` });
+    assert.equal(navRes.ok, true, `#N9: navigate from dirty beforeunload page must succeed: ${JSON.stringify(navRes)}`);
+    assert.ok(performance.now() - tNav < 4000, '#N9: navigate must NOT hang for 30s CDP timeout');
+    assert.match(page.getURL(), /\/after-leave$/);
+
+    // #N9B: Go back to dirty page, re-dirty, then reload -> auto-accept beforeunload, no deadlock!
+    await page.loadURL(`${baseUrl}/dirty-submit`);
+    const obsDirty2 = await engine.observe({ scope: 'visible' });
+    await engine.act({ type: 'click', ref: obsDirty2.elements.find(e => e.name === 'Upload Draft').ref, revision: obsDirty2.revision });
+    const tRel = performance.now();
+    const relRes = await engine.act({ type: 'reload' });
+    assert.equal(relRes.ok, true, `#N9: reload on dirty beforeunload page must succeed: ${JSON.stringify(relRes)}`);
+    assert.ok(performance.now() - tRel < 5000, '#N9: reload must NOT hang');
+
+    // #N9C: Regular click triggering alert() returns native_dialog immediately with dialogType:'alert' & tab stays usable!
+    const obsDirty3 = await engine.observe({ scope: 'visible' });
+    const alertRes = await engine.act({ type: 'click', ref: obsDirty3.elements.find(e => e.name === 'Show Alert').ref, revision: obsDirty3.revision });
+    assert.equal(alertRes.ok, false);
+    assert.equal(alertRes.code, 'native_dialog');
+    assert.equal(alertRes.blocker?.dialogType, 'alert');
+    assert.equal(alertRes.blocker?.message, 'hello-alert');
+    const obsAfterAlert = await engine.observe({ scope: 'visible' });
+    assert.ok(obsAfterAlert.elements.length > 0, '#N9: tab must remain responsive after alert dismissal');
+
+    // #N9D: Regular click on a link on a dirty beforeunload page returns native_dialog (never freezes 30s!) & tab stays usable!
+    await engine.act({ type: 'click', ref: obsAfterAlert.elements.find(e => e.name === 'Upload Draft').ref, revision: obsAfterAlert.revision });
+    const obsDirty4 = await engine.observe({ scope: 'visible' });
+    const tLink = performance.now();
+    const linkRes = await engine.act({ type: 'click', ref: obsDirty4.elements.find(e => e.name === 'Leave Via Link').ref, revision: obsDirty4.revision });
+    assert.ok(performance.now() - tLink < 3000, '#N9: clicking link on dirty page must not freeze CDP');
+    assert.equal(linkRes.code, 'native_dialog');
+    assert.equal(linkRes.blocker?.dialogType, 'beforeunload');
+    const obsStillAlive = await engine.observe({ scope: 'visible' });
+    assert.ok(obsStillAlive.elements.length > 0, '#N9: tab must stay responsive after beforeunload link click');
+
+    // #F5: Async Lit/Shadow DOM ARIA listbox selectOption (70ms delayed aria-selected update & portal hide)
+    await page.loadURL(`${baseUrl}/display-mode`);
+    const obsMode = await engine.observe({ scope: 'visible' });
+    const listbox = obsMode.elements.find(e => e.role === 'listbox' && e.name === 'Theme Mode');
+    assert.ok(listbox, `#F5: Theme Mode listbox must be observed: ${JSON.stringify(obsMode.elements)}`);
+
+    const selDark = await engine.act({ type: 'selectOption', ref: listbox.ref, revision: obsMode.revision, option: { label: 'Dark' } });
+    assert.equal(selDark.ok, true, `#F5: async Lit Shadow DOM selectOption(Dark) must succeed: ${JSON.stringify(selDark)}`);
+    assert.equal(selDark.verified, true);
+    assert.equal(selDark.selection?.label, 'Dark');
+
+    const obsMode2 = await engine.observe({ scope: 'visible' });
+    const selLight = await engine.act({ type: 'selectOption', ref: listbox.ref, revision: obsMode2.revision, option: { label: 'Light' } });
+    assert.equal(selLight.ok, true, `#F5: async Lit Shadow DOM selectOption(Light) must succeed: ${JSON.stringify(selLight)}`);
+    assert.equal(selLight.verified, true);
+    assert.equal(selLight.selection?.label, 'Light');
+
+    const quickList = obsMode2.elements.find(e => e.role === 'listbox' && e.name === 'Quick Theme');
+    assert.ok(quickList);
+    const obsMode3 = await engine.observe({ scope: 'visible' });
+    const selPortal = await engine.act({ type: 'selectOption', ref: quickList.ref, revision: obsMode3.revision, option: { label: 'Compact' } });
+    assert.equal(selPortal.ok, true, `#F5: select-and-close async ARIA listbox must succeed: ${JSON.stringify(selPortal)}`);
+
+    // #F13.2: blur event unlocks button after 260ms, and isRevisionStillSafeForTarget allows disabled->enabled while blocking enabled->disabled!
+    await page.loadURL(`${baseUrl}/reactive-login`);
+    const obsLoginBefore = await engine.observe({ scope: 'visible' });
+    const loginBtnBefore = obsLoginBefore.elements.find(e => e.name === 'Log In');
+    const volatileBtn = obsLoginBefore.elements.find(e => e.name === 'Volatile Action');
+    assert.equal(loginBtnBefore?.state?.disabled, true, '#F13.2: Log In starts disabled');
+    const fillOut = await page.executeJavaScriptInIsolatedWorld(1024, [{
+      code: `(${fillLoginFieldsInDocument.toString()})(${JSON.stringify({ username: 'alice', password: 'SecretPassword!9' })})`,
+    }]);
+    assert.deepEqual(fillOut.filled, ['username', 'password']);
+    await new Promise(r => setTimeout(r, 340));
+    // Click Log In using obsLoginBefore.revision (before button unlocked AND before status mutated) -> must succeed without stale_ref!
+    const clickUnlocked = await engine.act({ type: 'click', ref: loginBtnBefore.ref, revision: obsLoginBefore.revision });
+    assert.equal(clickUnlocked.ok, true, `#F13.2: disabled->enabled unlock must not trip stale_ref: ${JSON.stringify(clickUnlocked)}`);
+
+    // Reverse safety check: enabled -> disabled MUST STILL fail with stale_ref!
+    const obsBeforeDisable = await engine.observe({ scope: 'visible' });
+    await page.sendCommand('Runtime.evaluate', { expression: 'document.getElementById("disableMe").disabled = true; true;' });
+    const clickNowDisabled = await engine.act({ type: 'click', ref: volatileBtn.ref, revision: obsBeforeDisable.revision });
+    assert.equal(clickNowDisabled.ok, false);
+    assert.equal(clickNowDisabled.code, 'stale_ref', `#F13.2: enabled->disabled regression must still return stale_ref: ${JSON.stringify(clickNowDisabled)}`);
+
+    // #N9E: Agent close (waitForBeforeUnload: false) on a dirty page closes cleanly < 2s!
+    await page.loadURL(`${baseUrl}/dirty-submit`);
+    const obsClose = await engine.observe({ scope: 'visible' });
+    await engine.act({ type: 'click', ref: obsClose.elements.find(e => e.name === 'Upload Draft').ref, revision: obsClose.revision });
+    const tClose = performance.now();
+    const closeRes = await page.close({ waitForBeforeUnload: false, timeoutMs: 2500 });
+    assert.equal(closeRes.closed, true, `#N9: waitForBeforeUnload:false must close dirty tab cleanly: ${JSON.stringify(closeRes)}`);
+    assert.ok(performance.now() - tClose < 2500);
+  } finally {
+    await chrome.shutdownAll().catch(() => {});
+    server.close();
+    await fsp.rm(tmpDir, { recursive: true, force: true });
+  }
+});

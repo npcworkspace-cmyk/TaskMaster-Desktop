@@ -356,7 +356,7 @@ function fillLoginFieldsInDocument(payload) {
     return st.display !== 'none' && st.visibility !== 'hidden' && Number(st.opacity) !== 0;
   }
 
-  function setInputValue(el, value) {
+  function setInputValue(el, value, shouldBlur = true) {
     el.focus({ preventScroll: false });
     try {
       el.dispatchEvent(new InputEvent('beforeinput', { bubbles: true, composed: true, cancelable: true, inputType: 'insertReplacementText', data: '' }));
@@ -368,6 +368,13 @@ function fillLoginFieldsInDocument(payload) {
     else el.value = value;
     el.dispatchEvent(new InputEvent('input', { bubbles: true, composed: true, inputType: 'insertReplacementText', data: '' }));
     el.dispatchEvent(new Event('change', { bubbles: true, composed: true }));
+    if (shouldBlur) {
+      try {
+        el.dispatchEvent(new FocusEvent('focusout', { bubbles: true, composed: true }));
+        el.dispatchEvent(new Event('blur', { bubbles: false, composed: true }));
+        el.blur?.();
+      } catch {}
+    }
     return el.value === value;
   }
 
@@ -439,7 +446,7 @@ function fillLoginFieldsInDocument(payload) {
   }
   if (totpCode) {
     if (segmentedOtpBoxes) {
-      const okAll = segmentedOtpBoxes.every((box, i) => setInputValue(box, totpCode[i] || ''));
+      const okAll = segmentedOtpBoxes.every((box, i) => setInputValue(box, totpCode[i] || '', i === segmentedOtpBoxes.length - 1));
       if (okAll) filled.push('totp');
       else skipped.push('totp');
     } else if (totpInput && setInputValue(totpInput, totpCode)) {

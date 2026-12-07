@@ -236,11 +236,30 @@ async function smoke({ host, dispatch, createWindow, shellRequest, demoBase, gat
           </form>
           <div id="out" role="status"></div>
           <script>
+            let uBlurred = false, pBlurred = false;
             const check = () => {
-              if (u.value && p.value) setTimeout(() => { loginBtn.disabled = false; }, 50);
+              if (u.value && p.value && uBlurred && pBlurred) {
+                setTimeout(() => {
+                  loginBtn.disabled = false;
+                  document.getElementById('out').textContent = 'ready';
+                }, 260);
+              }
             };
-            u.addEventListener('input', check);
-            p.addEventListener('input', check);
+            u.addEventListener('blur', () => { uBlurred = true; check(); });
+            p.addEventListener('blur', () => { pBlurred = true; check(); });
+          </script>`);
+        return;
+      }
+      if (req.url === '/dirty-beforeunload') {
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+        res.end(`<!doctype html><title>Dirty Page</title>
+          <button id="dirtyBtn" type="button" onclick="window.__dirty=true; document.getElementById('s').textContent='dirty';">Dirty Draft</button>
+          <div id="s" role="status">clean</div>
+          <script>
+            window.__dirty = false;
+            window.addEventListener('beforeunload', e => {
+              if (window.__dirty) { e.preventDefault(); e.returnValue = ''; }
+            });
           </script>`);
         return;
       }
@@ -324,8 +343,27 @@ async function smoke({ host, dispatch, createWindow, shellRequest, demoBase, gat
       const loginBtn = obsLogin.elements.find(e => e.name === 'Log In');
       assert.ok(loginBtn && loginBtn.state?.disabled !== true, '#F13: Log In button must already be enabled after fill settle');
       const clickLogin = await v120Client.send('act', { id: openedModal.id, type: 'click', ref: loginBtn.ref, revision: fillRes.revision });
-      assert.equal(clickLogin.ok, true, `#F13: clicking Log In with fillRes.revision must NOT fail with stale_ref: ${JSON.stringify(clickLogin)}`);
+      assert.equal(clickLogin.ok, true, `#F13.2: clicking Log In with fillRes.revision must NOT fail with stale_ref: ${JSON.stringify(clickLogin)}`);
       await v120Client.send('credentials', { action: 'delete', profile: created.id, credentialId: loginCred.credential.credentialId });
+
+      // #N9: dirty beforeunload tab -> navigate leaves cleanly <3s, and explicit browser_close + finishTask close cleanly with 0 skipped!
+      await v120Client.send('act', { id: openedModal.id, type: 'navigate', url: `${batchUrl}dirty-beforeunload` });
+      const obsDirty = await v120Client.send('observe', { id: openedModal.id, scope: 'visible' });
+      const dirtyBtn = obsDirty.elements.find(e => e.name === 'Dirty Draft');
+      await v120Client.send('act', { id: openedModal.id, type: 'click', ref: dirtyBtn.ref, revision: obsDirty.revision });
+      const tLeave = performance.now();
+      const leftDirty = await v120Client.send('act', { id: openedModal.id, type: 'navigate', url: `${batchUrl}done` });
+      assert.equal(leftDirty.ok, true, `#N9: navigate away from dirty beforeunload page must succeed: ${JSON.stringify(leftDirty)}`);
+      assert.ok(performance.now() - tLeave < 4000, '#N9: navigate from dirty page must not timeout');
+
+      // Re-dirty and verify finishTask closes cleanly in <3s with 0 skipped!
+      await v120Client.send('act', { id: openedModal.id, type: 'navigate', url: `${batchUrl}dirty-beforeunload` });
+      const obsDirty2 = await v120Client.send('observe', { id: openedModal.id, scope: 'visible' });
+      await v120Client.send('act', { id: openedModal.id, type: 'click', ref: obsDirty2.elements.find(e => e.name === 'Dirty Draft').ref, revision: obsDirty2.revision });
+      const tFin = performance.now();
+      const finDirty = await v120Client.send('finishTask', { taskId: modalTaskId });
+      assert.equal(finDirty.skipped.length, 0, `#N9: finishTask must close dirty beforeunload tab with 0 skipped: ${JSON.stringify(finDirty)}`);
+      assert.ok(performance.now() - tFin < 4000, '#N9: finishTask on dirty tab must complete quickly');
     } finally {
       await v120Client.send('finishTask', { taskId: modalTaskId }).catch(() => {});
       batchServer.close();

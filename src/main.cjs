@@ -1047,7 +1047,7 @@ async function createWindow({ url = 'about:blank', profileId, restore = false, w
     } catch (error) {
       // Prevent half-open orphan BitBrowser windows if setup threw before returning to caller.
       if (entry && windows.has(entry.id)) {
-        await closeWindow(entry.id, false, true).catch(() => {});
+        await closeWindow(entry.id, false, true, true).catch(() => {});
       }
       if (launchedNewBitId && !bitBrowser.shouldKeepOpen(launchedNewBitId)) {
         const stillHasTabs = [...windows.values()].some(e => e.profileId === BIT_PREFIX + launchedNewBitId);
@@ -1077,9 +1077,9 @@ function tabCloseError(code) {
   return Object.assign(new Error(message), { code });
 }
 
-async function closeWindow(id, keepTabs = false, discardTemporary = false) {
+async function closeWindow(id, keepTabs = false, discardTemporary = false, forceDiscardBeforeUnload = false) {
   const entry = entryFor(id);
-  const discard = discardTemporary && Boolean(entry.temporaryProfile);
+  const discard = forceDiscardBeforeUnload || (discardTemporary && Boolean(entry.temporaryProfile));
   const nativeDialogs = entry.engine.nativeDialogs;
   const started = performance.now();
   const deadline = started + TAB_CLOSE_TIMEOUT_MS;
@@ -1089,6 +1089,10 @@ async function closeWindow(id, keepTabs = false, discardTemporary = false) {
     if (nativeDialogs?.current) {
       canClose(entry, keepTabs);
       await nativeDialogs.dismiss();
+    }
+    if (discard && entry.view.webContents?._openDialog) {
+      canClose(entry, keepTabs);
+      await entry.view.webContents.dismissOpenDialog?.({ acceptBeforeUnload: true, timeoutMs: 800 });
     }
     const queueTimeout = new Promise((_, reject) => {
       queueTimer = setTimeout(() => {
@@ -1106,6 +1110,7 @@ async function closeWindow(id, keepTabs = false, discardTemporary = false) {
       let savedTab = false;
       try {
         await nativeDialogs?.dismiss();
+        if (discard) await page.dismissOpenDialog?.({ acceptBeforeUnload: true, timeoutMs: 800 });
         if (page.isDestroyed()) return { id, closed: true };
         const remaining = deadline - performance.now();
         if (remaining <= 0) throw tabCloseError('close_timeout');
@@ -1158,13 +1163,13 @@ async function closeWindow(id, keepTabs = false, discardTemporary = false) {
   }
 }
 
-async function closeSelectedTabs(entries, mayClose, reclaim = false) {
+async function closeSelectedTabs(entries, mayClose, reclaim = false, forceDiscardBeforeUnload = false) {
   try {
     const results = await Promise.all(entries.map(async entry => {
       const { id } = entry;
       if (!mayClose(entry)) return { id, reason: '此 Profile 正在打开或关闭。' };
       try {
-        if (windows.has(id)) await closeWindow(id, false, reclaim);
+        if (windows.has(id)) await closeWindow(id, false, reclaim, forceDiscardBeforeUnload);
         return null;
       } catch (error) {
         if (reclaim && entry.downloads) entry.reclaimAfterDownload = true;
@@ -1221,27 +1226,52 @@ async function finishTask(sessionId, taskId, disconnect) {
     ...consumeTaskBitProfiles(sessionId, taskId, disconnect),
   ]);
 
-  const result = await closeSelectedTabs(entries, entry => !profileChanges.has(entry.profileId), true);
+  const result = await closeSelectedTabs(entries, entry => !profileChanges.has(entry.profileId), true, true);
   for (const entry of windows.values()) {
     const lease = entry.writeLease;
     if (lease?.owner === sessionId && !lease.active && (disconnect || lease.taskId === taskId)) entry.writeLease = undefined;
   }
 
-  const completed = temporary.filter(lease => ![...windows.values()].some(entry => entry.temporaryProfile === lease));
-  const released = await Promise.all(completed.map(lease => temporaryProfiles.release(lease)));
-  for (const lease of persistent) {
-    lease.release(() => entries.some(entry => entry.profileId === lease.profileId && windows.get(entry.id) === entry &&
-      (!disconnect || backgroundOwns(entry.id))));
-  }
-
-  // BitBrowser default auto-close via official POST /browser/close after task finishes (#3)
-  // (protects user-opened windows & keepOpenAfterTask Ads whitelist automatically).
+  // BitBrowser default auto-close via official POST /browser/close after task finishes (#3, #N9)
+  // (protects user-opened windows & keepOpenAfterTask Ads whitelist automatically;
+  //  force-reclaims zombie tabs when all remaining tabs on the profile belong to this finishTask).
   const bitBrowserAutoClosed = [];
   for (const rawId of touchedBitProfiles) {
     const fullId = BIT_PREFIX + rawId;
     const remaining = [...windows.values()].filter(e => e.profileId === fullId);
-    const hasRemainingWork = remaining.length > 0 || remaining.some(e => backgroundOwns(e.id));
     const hasPendingVerification = remaining.some(e => Boolean(e.handoff.verification));
+    const hasBackgroundJob = remaining.some(e => backgroundOwns(e.id));
+    const hasActiveDownloads = remaining.some(e => e.downloads > 0);
+    const allRemainingInFinishScope = remaining.length > 0 && remaining.every(e => entries.includes(e));
+    const bitConn = bitBrowser.getConnection(rawId);
+    const canForceReclaimBit = allRemainingInFinishScope
+      && !hasPendingVerification
+      && !hasBackgroundJob
+      && !hasActiveDownloads
+      && !bitConn?.openedByUser
+      && !bitBrowser.shouldKeepOpen(rawId);
+
+    if (canForceReclaimBit) {
+      try {
+        await bitBrowser.closeProfileViaApi(rawId);
+        const recoveredIds = new Set();
+        for (const zombie of remaining) {
+          recoveredIds.add(zombie.id);
+          zombie.page?.markDestroyed?.('task_force_closed');
+          windows.delete(zombie.id);
+          if (zombie.page?.targetId && targetToWindow.get(zombie.page.targetId) === zombie) {
+            targetToWindow.delete(zombie.page.targetId);
+          }
+        }
+        const beforeSkipped = result.skipped.length;
+        result.skipped = result.skipped.filter(s => !recoveredIds.has(s.id));
+        result.closed += Math.max(0, beforeSkipped - result.skipped.length);
+        bitBrowserAutoClosed.push(fullId);
+        continue;
+      } catch {}
+    }
+
+    const hasRemainingWork = remaining.length > 0 || hasBackgroundJob;
     const skippedBeforeUnload = result.skipped.some(s => s.code === 'beforeunload' && entries.find(e => e.id === s.id)?.profileId === fullId);
     try {
       const outcome = await bitBrowser.handleTaskFinished(rawId, {
@@ -1250,6 +1280,20 @@ async function finishTask(sessionId, taskId, disconnect) {
       if (outcome.action === 'closed_via_api') bitBrowserAutoClosed.push(fullId);
     } catch {}
   }
+
+  const completed = temporary.filter(lease => ![...windows.values()].some(entry => entry.temporaryProfile === lease));
+  const released = await Promise.all(completed.map(lease => temporaryProfiles.release(lease)));
+  for (const lease of persistent) {
+    lease.release(() => entries.some(entry => entry.profileId === lease.profileId && windows.get(entry.id) === entry &&
+      (!disconnect || backgroundOwns(entry.id))));
+  }
+  for (const fullId of bitBrowserAutoClosed) {
+    if (![...windows.values()].some(e => e.profileId === fullId)) {
+      const owner = agentProfileLeases.owner(fullId);
+      if (!owner || owner.sessionId === sessionId) agentProfileLeases.forceRelease(fullId);
+    }
+  }
+  if (bitBrowserAutoClosed.length) emit('state', publicState());
 
   return {
     ...result,
@@ -2068,6 +2112,35 @@ async function dispatchBrowser(action, args, source, client) {
       const totp = found.totpSecret ? generateTotp(found.totpSecret) : null;
       const loginName = found.username || found.email || '';
 
+      const settleAfterCredentialFill = async () => {
+        const SUBMIT_RE = /(?:log\s*in|sign\s*in|continue|submit|next|登录|登入|继续|提交|下一步)/i;
+        const waitFrames = () => winEntry.page.sendCommand?.('Runtime.evaluate', {
+          expression: 'new Promise(r => requestAnimationFrame(() => requestAnimationFrame(() => r(true))))',
+          awaitPromise: true,
+          returnByValue: true,
+        }).catch(() => {});
+
+        await new Promise(r => setTimeout(r, 220));
+        await waitFrames();
+
+        let lastSnap = await winEntry.engine.observe({ scope: 'visible' }).catch(() => null);
+        const deadline = performance.now() + 650;
+        while (performance.now() < deadline && lastSnap && !winEntry.page.isDestroyed?.()) {
+          const hasDisabledSubmit = Array.isArray(lastSnap.elements) && lastSnap.elements.some(el =>
+            el.role === 'button' && el.state?.disabled === true && SUBMIT_RE.test(el.name || '')
+          );
+          await new Promise(r => setTimeout(r, 90));
+          if (winEntry.page.isDestroyed?.()) break;
+          await waitFrames();
+          const nextSnap = await winEntry.engine.observe({ scope: 'visible' }).catch(() => null);
+          if (!nextSnap) break;
+          const sameRevision = nextSnap.revision === lastSnap.revision;
+          lastSnap = nextSnap;
+          if (!hasDisabledSubmit && sameRevision) break;
+        }
+        return lastSnap;
+      };
+
       // Explicit ref mode (supports both fast fill & character-by-character type)
       if (args.usernameRef || args.passwordRef || args.totpRef) {
         const filled = [];
@@ -2089,14 +2162,8 @@ async function dispatchBrowser(action, args, source, client) {
         await fillOne(args.usernameRef, 'username', loginName);
         await fillOne(args.passwordRef, 'password', found.password);
         await fillOne(args.totpRef, 'totp', totp?.code);
-        // Settle reactive form validation (e.g. unlocking disabled Log In button) before capturing final revision (#F13).
-        await new Promise(r => setTimeout(r, 140));
-        await winEntry.page.sendCommand?.('Runtime.evaluate', {
-          expression: 'new Promise(r => requestAnimationFrame(() => requestAnimationFrame(() => r(true))))',
-          awaitPromise: true,
-          returnByValue: true,
-        }).catch(() => {});
-        const afterSnap = await winEntry.engine.observe({ scope: 'visible' }).catch(() => null);
+        // Settle reactive form validation & delayed submit unlock before capturing final revision (#F13, #F13.2).
+        const afterSnap = await settleAfterCredentialFill();
         return {
           ok: filled.length > 0,
           verified: filled.length > 0,
@@ -2116,14 +2183,8 @@ async function dispatchBrowser(action, args, source, client) {
         totpCode: totp?.code || '',
       })})` };
       const fillRes = await winEntry.page.executeJavaScriptInIsolatedWorld(1024, [script]);
-      // Settle reactive form validation before capturing final revision (#F13).
-      await new Promise(r => setTimeout(r, 140));
-      await winEntry.page.sendCommand?.('Runtime.evaluate', {
-        expression: 'new Promise(r => requestAnimationFrame(() => requestAnimationFrame(() => r(true))))',
-        awaitPromise: true,
-        returnByValue: true,
-      }).catch(() => {});
-      const afterSnap = await winEntry.engine.observe({ scope: 'visible' }).catch(() => null);
+      // Settle reactive form validation & delayed submit unlock before capturing final revision (#F13, #F13.2).
+      const afterSnap = await settleAfterCredentialFill();
       return {
         ok: Boolean(fillRes?.ok),
         verified: Boolean(fillRes?.ok),
@@ -2180,14 +2241,30 @@ async function dispatchBrowser(action, args, source, client) {
       if (external) checkAgentProfile(target.id, sessionId);
       const matchingTabs = [...windows.values()].filter(e => e.profileId === target.id);
       const tabResult = matchingTabs.length
-        ? await closeSelectedTabs(matchingTabs, () => !profileChanges.has(target.id), true)
+        ? await closeSelectedTabs(matchingTabs, () => !profileChanges.has(target.id), true, true)
         : { closed: 0, skipped: [] };
+      const skippedEntries = tabResult.skipped.map(s => windows.get(s.id)).filter(Boolean);
+      const onlyRecoverableTimeout = tabResult.skipped.length > 0
+        && tabResult.skipped.every(s => s.code === 'close_timeout' || s.code === 'close_busy')
+        && skippedEntries.every(e => !backgroundOwns(e.id) && !e.handoff.verification && !e.downloads);
       const canCloseProfile = tabResult.skipped.length === 0 && !profileChanges.has(target.id);
+      const canForceRecoverBit = onlyRecoverableTimeout && !profileChanges.has(target.id) && isBitProfileId(target.id);
       let bitBrowserClosed = false;
-      if (canCloseProfile && isBitProfileId(target.id)) {
+      if ((canCloseProfile || canForceRecoverBit) && isBitProfileId(target.id)) {
         const rawId = rawBitId(target.id);
         await bitBrowser.closeProfileViaApi(rawId);
         bitBrowserClosed = true;
+        if (onlyRecoverableTimeout) {
+          for (const zombie of skippedEntries) {
+            zombie.page?.markDestroyed?.('force_close_recovery');
+            windows.delete(zombie.id);
+            if (zombie.page?.targetId && targetToWindow.get(zombie.page.targetId) === zombie) {
+              targetToWindow.delete(zombie.page.targetId);
+            }
+          }
+          tabResult.closed += tabResult.skipped.length;
+          tabResult.skipped = [];
+        }
       } else if (canCloseProfile) {
         await chromeProvider.closeProfile(target.id).catch(() => {});
       }
@@ -2202,9 +2279,34 @@ async function dispatchBrowser(action, args, source, client) {
     const entry = entryFor(args.id);
     checkEntry(entry);
     const targetProfileId = entry.profileId;
-    const closed = await closeWindow(args.id, false, true);
+    let closed;
     let bitBrowserClosed = false;
-    if (isBitProfileId(targetProfileId) && args.keepProfileOpen !== true) {
+    let forcedRecovery = false;
+    try {
+      closed = await closeWindow(args.id, false, true, true);
+    } catch (error) {
+      const recoverable = error?.code === 'close_timeout' || error?.code === 'close_busy';
+      const remainingOnProfile = [...windows.values()].filter(e => e.profileId === targetProfileId);
+      const isOnlyTab = remainingOnProfile.length === 1 && remainingOnProfile[0] === entry;
+      const rawId = isBitProfileId(targetProfileId) ? rawBitId(targetProfileId) : null;
+      const bitConn = rawId ? bitBrowser.getConnection(rawId) : null;
+      if (recoverable && rawId && isOnlyTab && args.keepProfileOpen !== true
+          && !backgroundOwns(entry.id) && !entry.handoff.verification && !entry.downloads
+          && !bitConn?.openedByUser && !bitBrowser.shouldKeepOpen(rawId)) {
+        await bitBrowser.closeProfileViaApi(rawId);
+        entry.page?.markDestroyed?.('force_close_recovery');
+        windows.delete(entry.id);
+        if (entry.page?.targetId && targetToWindow.get(entry.page.targetId) === entry) {
+          targetToWindow.delete(entry.page.targetId);
+        }
+        closed = { id: args.id, closed: true };
+        bitBrowserClosed = true;
+        forcedRecovery = true;
+      } else {
+        throw error;
+      }
+    }
+    if (!bitBrowserClosed && isBitProfileId(targetProfileId) && args.keepProfileOpen !== true) {
       const remaining = [...windows.values()].filter(e => e.profileId === targetProfileId);
       if (remaining.length === 0) {
         try {
@@ -2222,7 +2324,7 @@ async function dispatchBrowser(action, args, source, client) {
       if (!owner || owner.sessionId === sessionId) agentProfileLeases.forceRelease(targetProfileId);
     }
     emit('state', publicState());
-    return { ...closed, ...(bitBrowserClosed && { bitBrowserClosed }) };
+    return { ...closed, ...(bitBrowserClosed && { bitBrowserClosed }), ...(forcedRecovery && { forcedRecovery }) };
   }
   if (action === 'fanout' && Array.isArray(args.profiles)) {
     const seenIds = new Set();

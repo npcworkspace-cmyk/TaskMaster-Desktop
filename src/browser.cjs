@@ -1054,9 +1054,36 @@ function selectAriaOption(option, change) {
   });
   if (matches.length !== 1) return null;
   const target = matches[0];
-  const wasSelected = target.getAttribute('aria-selected') === 'true' || target.getAttribute('aria-checked') === 'true';
+  const isHostOptionSelected = el => {
+    const host = el.getRootNode?.()?.host;
+    if (!host || host === this || containers.includes(host)) return false;
+    const hr = (host.getAttribute?.('role') || '').toLowerCase();
+    if (hr === 'listbox' || hr === 'menu' || hr === 'combobox' || hr === 'dialog') return false;
+    return (
+      host.getAttribute?.('aria-selected') === 'true' ||
+      host.getAttribute?.('aria-checked') === 'true' ||
+      host.hasAttribute?.('selected') ||
+      host.selected === true ||
+      host.checked === true
+    );
+  };
+  const isOptionSelected = el => (
+    el.getAttribute('aria-selected') === 'true' ||
+    el.getAttribute('aria-checked') === 'true' ||
+    el.hasAttribute('selected') ||
+    el.selected === true ||
+    el.checked === true ||
+    el.getAttribute('data-selected') === 'true' ||
+    el.getAttribute('data-state') === 'checked' ||
+    el.getAttribute('data-state') === 'on' ||
+    Boolean(el.querySelector?.('input[type="radio"]:checked,input[type="checkbox"]:checked,[aria-checked="true"],[aria-selected="true"]')) ||
+    Boolean(el.shadowRoot?.querySelector?.('input[type="radio"]:checked,input[type="checkbox"]:checked,[aria-checked="true"],[aria-selected="true"]')) ||
+    isHostOptionSelected(el)
+  );
+  const wasSelected = isOptionSelected(target);
   const prevComboText = role === 'combobox' ? norm(this.value || this.innerText || this.textContent || '') : '';
-  if (change && !wasSelected) {
+  const clicked = Boolean(change && !wasSelected);
+  if (clicked) {
     target.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
     target.click();
   }
@@ -1066,16 +1093,13 @@ function selectAriaOption(option, change) {
   );
   const nowSelected = !change
     ? wasSelected
-    : (!target.isConnected ||
-       target.getAttribute('aria-selected') === 'true' ||
-       target.getAttribute('aria-checked') === 'true' ||
-       target.hasAttribute('selected') ||
-       comboChanged);
+    : (!target.isConnected || isOptionSelected(target) || comboChanged);
   return {
     value: target.getAttribute('data-value') ?? target.getAttribute('value') ?? (target.innerText || target.textContent || '').trim(),
     label: (target.getAttribute('aria-label') || target.innerText || target.textContent || '').replace(/\s+/g, ' ').trim(),
     selected: Boolean(nowSelected),
-    changed: Boolean(change && !wasSelected && nowSelected),
+    changed: Boolean(clicked && nowSelected),
+    clicked,
     ariaListbox: true,
   };
 }
@@ -1685,10 +1709,13 @@ class BrowserEngine {
     const curEntry = current.elements.find(e => e.data.ref === ref);
     if (!curEntry) return false;
     const curCard = curEntry.card ? `${curEntry.card.containerId}:${curEntry.card.labelId}:${curEntry.card.name}` : '';
+    const curDisabled = Boolean(curEntry.data.state?.disabled);
     if (curEntry.backendId !== prevTarget.backendId ||
         curEntry.data.role !== prevTarget.role ||
         curEntry.data.name !== prevTarget.name ||
-        Boolean(curEntry.data.state?.disabled) !== prevTarget.disabled ||
+        // Allow disabled -> enabled unlock (e.g. login button enabling after credential fill, #F13.2),
+        // while still rejecting enabled -> disabled regressions.
+        (curDisabled && !prevTarget.disabled) ||
         (curEntry.data.context || '') !== prevTarget.context ||
         (curEntry.record?.label || '') !== prevTarget.record ||
         curCard !== prevTarget.card) {
@@ -1797,6 +1824,29 @@ class BrowserEngine {
     void this.signals.start();
     const start = performance.now();
     return this.enqueue(async () => {
+      // Never deadlock 30s on Page.getFrameTree if a native JS modal dialog is currently open (#N9).
+      const activeDialog = this.nativeDialogs?.current?.info
+        || (this.contents?._openDialog
+          ? {
+              kind: 'dialog',
+              type: this.contents._openDialog.type,
+              dialogType: this.contents._openDialog.type,
+              message: String(this.contents._openDialog.message || '').slice(0, 500),
+            }
+          : null);
+      if (activeDialog) {
+        const blocker = { ...activeDialog, state: 'open' };
+        return {
+          url: this.contents.getURL(),
+          title: this.contents.getTitle(),
+          revision: this.currentRevision || '',
+          mode: 'blocked_by_dialog',
+          elements: [],
+          blockers: [blocker],
+          dialog: blocker,
+          elapsedMs: Math.round(performance.now() - start),
+        };
+      }
       const current = await this.readCurrent(options.metrics === true, false, options.frameId, options.includeExtensions === true);
       const snapshot = {
         ...this.snapshot(current, options),
@@ -2952,17 +3002,18 @@ class BrowserEngine {
     });
   }
 
-  async selectOption(target, option) {
+  async selectOption(target, option, onDispatch) {
     return this.withNode(target, async call => {
       const selected = await call(selectNativeOption, [option, false]);
       if (selected) {
         await this.checkTargetDocument(target);
         if (selected.selected) return selected;
+        onDispatch?.();
         const changed = await call(selectNativeOption, [option, true]);
         if (!changed) throw contextError('not_actionable', 'The selected option changed before it could be applied.');
         return changed;
       }
-      // Fallback for ARIA listbox / combobox controls with role="option" (#B11).
+      // Fallback for ARIA listbox / combobox controls with role="option" (#B11, #F5).
       let ariaPre = await call(selectAriaOption, [option, false]);
       if (ariaPre?.needsExpand) {
         await call(function expandCombobox() { this.click(); return true; }, [], true);
@@ -2975,10 +3026,34 @@ class BrowserEngine {
       await this.checkTargetDocument(target);
       if (ariaPre.selected) return ariaPre;
       const ariaChanged = await call(selectAriaOption, [option, true], true);
-      if (!ariaChanged || !ariaChanged.selected) {
-        throw contextError('not_actionable', 'The selected ARIA option changed before it could be applied.');
+      if (ariaChanged?.clicked) onDispatch?.();
+      if (ariaChanged?.selected) return ariaChanged;
+      // Lit / React / Vue Shadow DOM listboxes update aria-selected asynchronously on microtask/rAF (#F5).
+      if (ariaChanged?.clicked) {
+        for (const waitMs of [25, 45, 70, 100, 140, 180]) {
+          await delay(waitMs);
+          const recheck = await call(selectAriaOption, [option, false]).catch(() => null);
+          if (recheck?.selected) {
+            return { ...recheck, selected: true, changed: true };
+          }
+          if (recheck === null) {
+            const containerStillOpen = await call(function isListboxStillOpen() {
+              if (!this.isConnected) return false;
+              if (this.matches?.('[hidden],[inert],[aria-hidden="true"]')) return false;
+              const r = this.getBoundingClientRect?.();
+              if (!r || r.width === 0 || r.height === 0) return false;
+              const role = (this.getAttribute?.('role') || '').toLowerCase();
+              if (role === 'combobox' && this.getAttribute('aria-expanded') === 'false') return false;
+              return true;
+            }).catch(() => false);
+            if (!containerStillOpen) {
+              return { ...ariaChanged, selected: true, changed: true };
+            }
+          }
+        }
+        throw contextError('not_actionable', 'The selected ARIA option did not become selected after clicking.');
       }
-      return ariaChanged;
+      throw contextError('not_actionable', 'The selected ARIA option changed before it could be applied.');
     });
   }
 
@@ -4075,7 +4150,7 @@ class BrowserEngine {
           verified = await this.press(target || { document: documentKey(frame), sessionId: frame.sessionId }, key, markPopupInput);
         } else if (type === 'selectOption') {
           attempted = true;
-          selection = await this.selectOption(target, option);
+          selection = await this.selectOption(target, option, () => { dispatched = true; });
           verified = selection.selected;
         } else if (target) {
           attempted = true;
