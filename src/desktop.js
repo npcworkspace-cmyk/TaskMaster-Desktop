@@ -665,21 +665,48 @@
     }
     wrap.innerHTML = skills.map(s => {
       const domains = (s.domains || []).slice(0, 3).join(', ');
-      const tag = s.builtin ? '内置' : '已导入';
-      return `
-        <div class="list-row">
-          <div style="min-width:0">
-            <div>
-              <strong>${escapeHtml(s.name)}</strong>
-              <span class="table-group-sub" style="margin-left:8px">${escapeHtml(tag)} · v${escapeHtml(s.version || '1.0.0')} · ${escapeHtml(domains)}</span>
-            </div>
-            <div class="muted-text" style="margin:2px 0 0">${escapeHtml(s.summary || '')}</div>
-          </div>
+      const tag = s.builtin ? '内置' : (s.source === 'ai_learned' ? 'AI 新建' : '已导入');
+      const learnedCount = s.learnedCount || 0;
+      const pendingCount = s.pendingCount || 0;
+      const historyCount = s.historyCount || 0;
+      const learnedPill = learnedCount > 0 ? `<span class="skill-pill is-learned">AI 已学 ${learnedCount} 条</span>` : '';
+      const pendingPill = pendingCount > 0 ? `<span class="skill-pill is-pending">待采纳 ${pendingCount} 条</span>` : '';
+      const learnedItems = (s.learnedRules || []).map(r => `
+        <div class="skill-learned-item">
+          <div style="min-width:0"><strong>${escapeHtml(r.when)}</strong>：${escapeHtml(r.do)}</div>
+          <button class="btn btn-xs btn-ghost" data-skill-forget="${escapeHtml(s.id)}" data-rule-id="${escapeHtml(r.id)}" type="button" title="移除此条">×</button>
+        </div>`).join('');
+      const pendingItems = (s.pendingSuggestions || []).map(p => `
+        <div class="skill-learned-item">
+          <div style="min-width:0"><span class="skill-pill is-pending" style="margin:0 6px 0 0">待采纳</span><strong>${escapeHtml(p.when)}</strong>：${escapeHtml(p.do)}</div>
           <div class="btn-row" style="margin:0;flex-shrink:0">
-            <button class="btn btn-xs btn-ghost" data-skill-toggle="${escapeHtml(s.id)}" data-skill-next="${s.enabled ? '0' : '1'}" type="button">${s.enabled ? '已启用' : '已停用'}</button>
-            <button class="btn btn-xs btn-secondary" data-skill-export="${escapeHtml(s.id)}" type="button">导出共享</button>
-            ${s.builtin ? '' : `<button class="btn btn-xs btn-danger" data-skill-del="${escapeHtml(s.id)}" type="button">删除</button>`}
+            <button class="btn btn-xs btn-apple-blue" data-skill-approve="${escapeHtml(s.id)}" data-sug-id="${escapeHtml(p.id)}" type="button">采纳</button>
+            <button class="btn btn-xs btn-ghost" data-skill-dismiss="${escapeHtml(s.id)}" data-sug-id="${escapeHtml(p.id)}" type="button">忽略</button>
           </div>
+        </div>`).join('');
+      const detailsBlock = (learnedCount > 0 || pendingCount > 0) ? `
+        <details class="skill-learned-box" ${pendingCount > 0 ? 'open' : ''}>
+          <summary>查看 AI 沉淀经验（${learnedCount} 条已生效${pendingCount > 0 ? ` · ${pendingCount} 条待采纳` : ''}）</summary>
+          <div class="skill-learned-list">${pendingItems}${learnedItems}</div>
+        </details>` : '';
+      return `
+        <div class="list-row skill-card-row">
+          <div class="skill-card-head">
+            <div style="min-width:0">
+              <div>
+                <strong>${escapeHtml(s.name)}</strong>${learnedPill}${pendingPill}
+                <span class="table-group-sub" style="margin-left:8px">${escapeHtml(tag)} · v${escapeHtml(s.version || '1.0.0')} · ${escapeHtml(domains)}</span>
+              </div>
+              <div class="muted-text" style="margin:2px 0 0">${escapeHtml(s.summary || '')}</div>
+            </div>
+            <div class="btn-row" style="margin:0;flex-shrink:0">
+              ${historyCount > 0 ? `<button class="btn btn-xs btn-secondary" data-skill-rollback="${escapeHtml(s.id)}" type="button" title="回滚上一次 AI 变更">回滚 (${historyCount})</button>` : ''}
+              <button class="btn btn-xs btn-ghost" data-skill-toggle="${escapeHtml(s.id)}" data-skill-next="${s.enabled ? '0' : '1'}" type="button">${s.enabled ? '已启用' : '已停用'}</button>
+              <button class="btn btn-xs btn-secondary" data-skill-export="${escapeHtml(s.id)}" type="button">导出共享</button>
+              ${s.builtin ? '' : `<button class="btn btn-xs btn-danger" data-skill-del="${escapeHtml(s.id)}" type="button">删除</button>`}
+            </div>
+          </div>
+          ${detailsBlock}
         </div>`;
     }).join('');
   }
@@ -689,6 +716,7 @@
     const s = state.data?.settings || {};
     if ($('chromePathInput')) $('chromePathInput').value = s.customChromePath || '';
     if ($('allowAgentSecretsCheck')) $('allowAgentSecretsCheck').checked = s.allowAgentReadSecrets !== false;
+    if ($('siteSkillAutoApplyCheck')) $('siteSkillAutoApplyCheck').checked = s.siteSkillAutoApply !== false;
   }
 
   async function loadLogs() {
@@ -1367,6 +1395,30 @@
       if (r?.exported) showToast('已导出 Site Skill JSON，可直接发给他人导入');
       return;
     }
+    const rollbackBtn = e.target.closest('[data-skill-rollback]');
+    if (rollbackBtn) {
+      const r = await req('siteSkillRollback', { id: rollbackBtn.dataset.skillRollback });
+      if (r?.rolledBack) showToast(`已回滚「${r.skillName}」至版本 ${r.restoredVersionId}`);
+      return;
+    }
+    const approveBtn = e.target.closest('[data-skill-approve]');
+    if (approveBtn) {
+      await req('siteSkillApproveSuggestion', { id: approveBtn.dataset.skillApprove, suggestionId: approveBtn.dataset.sugId });
+      showToast('已采纳 AI 站点经验并立即生效');
+      return;
+    }
+    const dismissBtn = e.target.closest('[data-skill-dismiss]');
+    if (dismissBtn) {
+      await req('siteSkillDismissSuggestion', { id: dismissBtn.dataset.skillDismiss, suggestionId: dismissBtn.dataset.sugId });
+      showToast('已忽略该条建议');
+      return;
+    }
+    const forgetBtn = e.target.closest('[data-skill-forget]');
+    if (forgetBtn) {
+      await req('siteSkillForgetRule', { id: forgetBtn.dataset.skillForget, ruleId: forgetBtn.dataset.ruleId });
+      showToast('已移除该条 AI 经验（仍可一键回滚）');
+      return;
+    }
     const delBtn = e.target.closest('[data-skill-del]');
     if (delBtn) {
       await req('siteSkillDelete', { id: delBtn.dataset.skillDel });
@@ -1378,6 +1430,10 @@
   $('allowAgentSecretsCheck')?.addEventListener('change', async e => {
     await req('settingsSave', { allowAgentReadSecrets: e.target.checked });
     showToast(e.target.checked ? '已允许 Agent 读取凭据明文' : '已关闭明文读取（仅允许免明文自动回填）');
+  });
+  $('siteSkillAutoApplyCheck')?.addEventListener('change', async e => {
+    await req('settingsSave', { siteSkillAutoApply: e.target.checked });
+    showToast(e.target.checked ? '已开启 AI 站点经验自动生效（支持一键回滚）' : '已切换为人工待采纳审核模式');
   });
   $('chooseChromeBtn').addEventListener('click', async () => {
     const r = await req('chooseChromeExecutable');

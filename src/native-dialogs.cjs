@@ -29,6 +29,7 @@ class NativeDialogs {
     this.onChange = onChange;
     this.waiters = new Set();
     this.running = 0;
+    this.activeDialogPolicy = null;
     this.promptSessions = new Map();
     if (offscreen) {
       this.promptBinding = `__taskmasterPrompt_${randomUUID().replaceAll('-', '')}`;
@@ -48,7 +49,15 @@ class NativeDialogs {
         try { respond(accepted, text); }
         finally { this.closeRecord(dialog); }
       };
-      if (this.shouldDismiss() || !defaults.length) {
+      if (this.activeDialogPolicy?.accept && dialogTypes.has(info.dialogType)) {
+        const promptText = info.dialogType === 'prompt' ? (this.activeDialogPolicy.promptText || '') : '';
+        this.activeDialogPolicy.handled.push({
+          ...dialog.info,
+          state: 'accepted',
+          ...(info.dialogType === 'prompt' && promptText ? { promptText } : {}),
+        });
+        dialog.nativeRespond(true, promptText);
+      } else if (this.shouldDismiss() || !defaults.length) {
         void this.dismiss(dialog).catch(() => {});
       } else {
         dialog.forwarded = true;
@@ -73,10 +82,22 @@ class NativeDialogs {
         // When idle (running === 0), beforeunload stays untouched so waitForBeforeUnload close protection works.
         // During an active agent action (e.g. clicking a link on a dirty page), intercept beforeunload too so CDP never freezes 30s!
         const allowBeforeUnloadHere = params.type === 'beforeunload' && this.running > 0 && !(this.contents?._allowBeforeUnload > 0);
-        const dialog = this.open(params.type, params.message, sessionId || undefined, allowBeforeUnloadHere);
-        if (dialog) queueMicrotask(() => {
-          if (this.current === dialog && this.shouldDismiss()) void this.dismiss(dialog).catch(() => {});
-        });
+        const policy = this.activeDialogPolicy;
+        const shouldAutoAccept = Boolean(policy?.accept && dialogTypes.has(params.type));
+        const dialog = this.open(params.type, params.message, sessionId || undefined, allowBeforeUnloadHere, shouldAutoAccept);
+        if (dialog && shouldAutoAccept) {
+          const promptText = params.type === 'prompt' ? (policy.promptText || '') : '';
+          policy.handled.push({
+            ...dialog.info,
+            state: 'accepted',
+            ...(params.type === 'prompt' && promptText ? { promptText } : {}),
+          });
+          void this.accept(dialog, promptText).catch(() => {});
+        } else if (dialog) {
+          queueMicrotask(() => {
+            if (this.current === dialog && this.shouldDismiss()) void this.dismiss(dialog).catch(() => {});
+          });
+        }
       } else if (method === 'Page.javascriptDialogClosed' && this.current) {
         this.closeRecord(this.current);
       }
@@ -112,7 +133,7 @@ class NativeDialogs {
     return ready;
   }
 
-  open(type, message, sessionId, allowBeforeUnload = false) {
+  open(type, message, sessionId, allowBeforeUnload = false, suppressInterrupt = false) {
     if (!dialogTypes.has(type) && !(allowBeforeUnload && type === 'beforeunload')) return undefined;
     if (this.current) return this.current;
     const dialog = {
@@ -127,8 +148,34 @@ class NativeDialogs {
     this.current = dialog;
     this.last = { ...dialog.info, state: 'open' };
     this.onChange();
-    for (const notify of this.waiters) notify(dialog);
+    if (!suppressInterrupt) {
+      for (const notify of this.waiters) notify(dialog);
+    }
     return dialog;
+  }
+
+  async accept(dialog = this.current, promptText = '') {
+    if (!dialog || dialog.closed) return true;
+    if (dialog.dismissal) return dialog.dismissal;
+    if (dialog.nativeRespond) {
+      if (dialog.forwarded) this.contents.emit('-cancel-dialogs', { resetState: false });
+      dialog.nativeRespond(true, dialog.info.type === 'prompt' ? String(promptText || '') : '');
+      return true;
+    }
+    const debuggerSession = this.contents.debugger;
+    const cmdParams = {
+      accept: true,
+      ...(dialog.info.type === 'prompt' ? { promptText: String(promptText || '') } : {}),
+    };
+    dialog.dismissal = Promise.race([
+      Promise.resolve().then(() => debuggerSession.sendCommand('Page.handleJavaScriptDialog', cmdParams, dialog.sessionId))
+        .then(() => true, () => false),
+      delay(750, false, { ref: false }),
+    ]).then(accepted => {
+      if (accepted && this.current === dialog) this.closeRecord(dialog);
+      return accepted || dialog.closed;
+    });
+    return dialog.dismissal;
   }
 
   closeRecord(dialog) {
@@ -182,9 +229,23 @@ class NativeDialogs {
         elapsedMs: Math.round(performance.now() - started),
       };
     };
-    if (this.current) return receipt(this.current, false);
+    const policy = options?.dialogAction === 'accept'
+      ? { accept: true, promptText: typeof options.promptText === 'string' ? options.promptText.slice(0, 500) : '', handled: [] }
+      : null;
+    if (this.current) {
+      if (policy?.accept && dialogTypes.has(this.current.info.type)) {
+        const prev = this.current;
+        const pText = prev.info.type === 'prompt' ? policy.promptText : '';
+        policy.handled.push({ ...prev.info, state: 'accepted', ...(pText ? { promptText: pText } : {}) });
+        await this.accept(prev, pText);
+      } else {
+        return receipt(this.current, false);
+      }
+    }
     this.clear();
     this.running++;
+    const prevPolicy = this.activeDialogPolicy;
+    this.activeDialogPolicy = policy;
     const interruption = new AbortController();
     let opened;
     const notice = Promise.withResolvers();
@@ -197,10 +258,17 @@ class NativeDialogs {
     const work = Promise.resolve().then(async () => {
       if (this.promptBinding) await Promise.all([...this.promptSessions.keys()].map(sessionId => this.preparePromptSession(sessionId)));
       return perform(interruption.signal);
-    }).finally(() => { this.running--; });
+    }).finally(() => {
+      this.running--;
+      if (this.activeDialogPolicy === policy) this.activeDialogPolicy = prevPolicy;
+    });
     try {
       const result = await Promise.race([work, notice.promise]);
-      return opened ? receipt(opened) : result;
+      if (opened) return receipt(opened);
+      if (policy?.handled.length && result && typeof result === 'object') {
+        return { ...result, dialogHandled: policy.handled.length === 1 ? policy.handled[0] : policy.handled };
+      }
+      return result;
     } catch (error) {
       if (opened) return receipt(opened);
       throw error;

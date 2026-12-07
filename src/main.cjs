@@ -91,7 +91,36 @@ let chromeProvider, bitBrowser, macroRecorder;
 let bitProfiles = [];
 let bitReachable = false;
 let bitConfig = { enabled: false, baseUrl: 'http://127.0.0.1:54345', hasToken: false, maxConcurrentWindows: 8, keepOpenIds: [], keepOpenGroups: [] };
-let appSettings = { customChromePath: '', defaultLaunchMode: 'behind', copilotOverlay: false, allowAgentReadSecrets: true };
+let appSettings = { customChromePath: '', defaultLaunchMode: 'behind', copilotOverlay: false, allowAgentReadSecrets: true, siteSkillAutoApply: true };
+const sessionVisitedHosts = new Map(); // sessionId -> Set<hostname>
+
+function recordSessionHost(sessionId, rawUrl) {
+  if (!sessionId || typeof rawUrl !== 'string' || !/^https?:\/\//i.test(rawUrl.trim())) return;
+  let host = '';
+  try { host = new URL(rawUrl).hostname.toLowerCase(); } catch { return; }
+  if (!host) return;
+  let set = sessionVisitedHosts.get(sessionId);
+  if (!set) {
+    set = new Set();
+    sessionVisitedHosts.set(sessionId, set);
+    while (sessionVisitedHosts.size > 64) sessionVisitedHosts.delete(sessionVisitedHosts.keys().next().value);
+  }
+  set.add(host);
+  if (set.size > 128) set.delete(set.values().next().value);
+}
+
+function collectVisitedHostsForSession(sessionId, windowId) {
+  const hosts = new Set(sessionVisitedHosts.get(sessionId) || []);
+  for (const win of windows.values()) {
+    const owned = !sessionId || win.taskScope?.sessionId === sessionId || (windowId && win.id === windowId);
+    if (!owned) continue;
+    const liveUrl = win.view?.webContents?.getURL?.() || win.url || '';
+    if (/^https?:\/\//i.test(liveUrl)) {
+      try { hosts.add(new URL(liveUrl).hostname.toLowerCase()); } catch {}
+    }
+  }
+  return hosts;
+}
 let chromeDetection = { available: false, selected: null, candidates: [] };
 const passwordCsvImporter = new PasswordCsvImportManager();
 let cleaning, suspendBlocker;
@@ -837,6 +866,7 @@ function attachPageEntry({
 
   page.on('did-navigate', (_event, url, status) => {
     if (status === 429) navigationAdmission.backOff(profileId, url);
+    if (entry.taskScope?.sessionId) recordSessionHost(entry.taskScope.sessionId, url);
     if (Number.isInteger(status) && status >= 200 && status < 400 && entry.navigation?.error) {
       report(entry, { navigation: undefined });
     }
@@ -1042,6 +1072,7 @@ async function createWindow({ url = 'about:blank', profileId, restore = false, w
         if (waitForLoad) await loaded;
       }
       if (!entry.temporaryProfile) saveWindows();
+      if (entry.taskScope?.sessionId) recordSessionHost(entry.taskScope.sessionId, entry.url || destination);
       const matchedSkill = siteSkills?.matchUrl(entry.url || destination);
       return { ...publicWindow(entry), ...(matchedSkill && { siteSkill: matchedSkill }) };
     } catch (error) {
@@ -2016,10 +2047,85 @@ async function dispatchBrowser(action, args, source, client) {
     };
   }
   if (action === 'siteSkills') {
-    if (args.mode === 'list') return siteSkills ? siteSkills.list() : [];
-    const text = siteSkills ? siteSkills.renderMarkdown(args.id) : null;
-    if (!text) throw Object.assign(Error(`找不到 Site Skill：${args.id}`), { code: 'site_skill_not_found' });
-    return { id: args.id, text };
+    if (!siteSkills) throw Object.assign(Error('站点技能库尚未初始化。'), { code: 'site_skill_unavailable' });
+    if (args.mode === 'list') return siteSkills.list();
+    if (args.mode === 'read') {
+      let targetId = args.id;
+      if (!targetId && (args.url || args.domain)) {
+        const probeUrl = args.url || (/^https?:\/\//i.test(args.domain) ? args.domain : `https://${args.domain}/`);
+        targetId = siteSkills.matchUrl(probeUrl)?.id;
+      }
+      const text = targetId ? siteSkills.renderMarkdown(targetId) : null;
+      if (!text) throw Object.assign(Error(`找不到 Site Skill：${args.id || args.domain || args.url}`), { code: 'site_skill_not_found' });
+      return { id: targetId, text };
+    }
+    if (args.mode === 'learn') {
+      let inferredUrl = args.url;
+      if (!inferredUrl && args.windowId) {
+        const win = entryFor(args.windowId);
+        checkEntry(win);
+        inferredUrl = win.view?.webContents?.getURL?.() || win.url || '';
+        if (sessionId && inferredUrl) recordSessionHost(sessionId, inferredUrl);
+      }
+      const visitedHosts = external && sessionId ? collectVisitedHostsForSession(sessionId, args.windowId) : null;
+      const autoApply = appSettings.siteSkillAutoApply !== false;
+      const learned = await siteSkills.learn({
+        id: args.id,
+        domain: args.domain,
+        url: inferredUrl,
+        name: args.name,
+        when: args.when,
+        doText: args.do,
+        sourceAgent: client?.name || (source === 'human' ? 'User' : 'Agent'),
+        autoApply,
+        visitedHosts,
+      });
+      emit('state', publicState());
+      pushLiveEvent({
+        source: source === 'human' ? 'desktop' : 'agent',
+        agent: client?.name || 'Agent',
+        action: 'siteSkillLearn',
+        verb: learned.applied ? '沉淀站点经验' : '提议站点经验',
+        detail: `${learned.skillName} · ${args.when}`,
+        outcome: learned.applied ? `已自动生效（共 ${learned.learnedCount} 条 · 可回滚）` : '等待桌面端采纳',
+        status: 'ok',
+      });
+      return learned;
+    }
+    if (args.mode === 'forget') {
+      const removed = await siteSkills.forget({
+        id: args.id,
+        ruleId: args.ruleId,
+        when: args.when,
+        actor: client?.name || 'Agent',
+      });
+      emit('state', publicState());
+      pushLiveEvent({
+        source: source === 'human' ? 'desktop' : 'agent',
+        agent: client?.name || 'Agent',
+        action: 'siteSkillForget',
+        verb: '移除站点经验',
+        detail: `${args.id} · ${removed.rule?.when || args.ruleId || ''}`,
+        outcome: `剩余 ${removed.learnedCount} 条（可回滚）`,
+        status: 'ok',
+      });
+      return removed;
+    }
+    if (args.mode === 'rollback') {
+      const rolled = await siteSkills.rollback(args.id, args.versionId);
+      emit('state', publicState());
+      pushLiveEvent({
+        source: source === 'human' ? 'desktop' : 'agent',
+        agent: client?.name || 'Agent',
+        action: 'siteSkillRollback',
+        verb: '回滚站点技能',
+        detail: rolled.skillName,
+        outcome: `已回滚至版本 ${rolled.restoredVersionId}（剩余 ${rolled.learnedCount} 条）`,
+        status: 'ok',
+      });
+      return rolled;
+    }
+    throw Object.assign(Error(`未知的 siteSkills 模式：${args.mode}`), { code: 'invalid_arguments' });
   }
   if (action === 'credentials') {
     const op = args.action;
@@ -2176,24 +2282,77 @@ async function dispatchBrowser(action, args, source, client) {
         };
       }
 
-      // Universal Shadow-DOM-piercing login field auto-fill (never leaks plaintext password in result!)
-      const script = { code: `(${fillLoginFieldsInDocument.toString()})(${JSON.stringify({
+      // Universal Shadow-DOM + Cross-Origin iframe (OOPIF) piercing login field auto-fill (#B7, #H2)
+      // (never leaks plaintext password in result!)
+      const fillPayload = {
         username: loginName,
         password: found.password || '',
         totpCode: totp?.code || '',
-      })})` };
-      const fillRes = await winEntry.page.executeJavaScriptInIsolatedWorld(1024, [script]);
+      };
+      const makeFillCode = payload => `(${fillLoginFieldsInDocument.toString()})(${JSON.stringify(payload)})`;
+      let fillRes = await winEntry.page.executeJavaScriptInIsolatedWorld(1024, [{ code: makeFillCode(fillPayload) }]).catch(() => ({
+        ok: false, filled: [], skipped: [], detectedFields: {},
+      }));
+      const filledSet = new Set(fillRes?.filled || []);
+      const detected = { ...(fillRes?.detectedFields || {}) };
+      let filledInChildFrame = false;
+
+      const missingUsername = Boolean(fillPayload.username && !filledSet.has('username'));
+      const missingPassword = Boolean(fillPayload.password && !filledSet.has('password'));
+      const missingTotp = Boolean(fillPayload.totpCode && !filledSet.has('totp'));
+      if (missingUsername || missingPassword || missingTotp) {
+        const topo = await winEntry.engine.frameSessions.read().catch(() => null);
+        const childFrames = (topo?.frames || []).filter(f => f && f.parentId && !String(f.url || '').startsWith('chrome-extension://'));
+        for (const frame of childFrames) {
+          const remainPayload = {
+            username: filledSet.has('username') ? '' : fillPayload.username,
+            password: filledSet.has('password') ? '' : fillPayload.password,
+            totpCode: filledSet.has('totp') ? '' : fillPayload.totpCode,
+          };
+          if (!remainPayload.username && !remainPayload.password && !remainPayload.totpCode) break;
+          try {
+            const { executionContextId } = await winEntry.engine.command('Page.createIsolatedWorld', {
+              frameId: frame.id,
+              worldName: 'TaskMaster.isolated.1024',
+              grantUniveralAccess: false,
+            }, frame.sessionId);
+            const ev = await winEntry.engine.command('Runtime.evaluate', {
+              contextId: executionContextId,
+              expression: makeFillCode(remainPayload),
+              awaitPromise: true,
+              returnByValue: true,
+            }, frame.sessionId);
+            const subRes = ev?.result?.value;
+            if (subRes && typeof subRes === 'object') {
+              for (const k of subRes.filled || []) {
+                filledSet.add(k);
+                filledInChildFrame = true;
+              }
+              if (subRes.detectedFields?.username) detected.username = true;
+              if (subRes.detectedFields?.password) detected.password = true;
+              if (subRes.detectedFields?.totp) detected.totp = true;
+            }
+          } catch {}
+        }
+      }
+      const finalFilled = [...filledSet];
+      const finalSkipped = [];
+      if (fillPayload.username && !filledSet.has('username')) finalSkipped.push('username');
+      if (fillPayload.password && !filledSet.has('password')) finalSkipped.push('password');
+      if (fillPayload.totpCode && !filledSet.has('totp')) finalSkipped.push('totp');
+
       // Settle reactive form validation & delayed submit unlock before capturing final revision (#F13, #F13.2).
       const afterSnap = await settleAfterCredentialFill();
       return {
-        ok: Boolean(fillRes?.ok),
-        verified: Boolean(fillRes?.ok),
-        filled: fillRes?.filled || [],
-        skipped: fillRes?.skipped || [],
-        detectedFields: fillRes?.detectedFields || {},
+        ok: finalFilled.length > 0,
+        verified: finalFilled.length > 0,
+        filled: finalFilled,
+        skipped: finalSkipped,
+        detectedFields: detected,
+        ...(filledInChildFrame && { filledInChildFrame: true }),
         credentialId: found.credentialId,
         username: loginName,
-        hasTotpUsed: Boolean(fillRes?.filled?.includes('totp')),
+        hasTotpUsed: filledSet.has('totp'),
         protected: true,
         ...(afterSnap?.revision && { revision: afterSnap.revision }),
       };
@@ -2231,6 +2390,7 @@ async function dispatchBrowser(action, args, source, client) {
   }
   if (action === 'finishTask' || action === 'disconnectTaskSession') {
     if (!sessionId) throw Error('此操作只清理当前 MCP 连接创建的标签。');
+    if (action === 'disconnectTaskSession') sessionVisitedHosts.delete(sessionId);
     return finishTask(sessionId, args.taskId, action === 'disconnectTaskSession');
   }
   if (action === 'close') {
@@ -2794,6 +2954,9 @@ async function dispatchWindowAction(action, args, source, client, sessionId, ent
     if (act.type === 'navigate') {
       act.url = webUrl(act.url);
     }
+    if (act.type === 'readClipboard') {
+      act.readSystemClipboard = () => clipboard.readText();
+    }
     if (['navigate', 'reload', 'back'].includes(act.type) && !entry.temporaryProfile && !isBitProfileId(entry.profileId) &&
         chromeProvider?.getInstance(entry.profileId)?.proxyRestartRequired) {
       throw Object.assign(Error('该 Profile 的代理模式已切换，请先重启 Profile 使新路由生效。'), { code: 'profile_proxy_restart_required' });
@@ -2818,6 +2981,7 @@ async function dispatchWindowAction(action, args, source, client, sessionId, ent
       lastActionFeedback: result?.error || (typeof result?.feedback === 'string' ? result.feedback : ''),
     });
     const landedUrl = (act.type === 'navigate' ? entry.view.webContents.getURL() : result?.diff?.urlChanged) || '';
+    if (sessionId && landedUrl) recordSessionHost(sessionId, landedUrl);
     const matchedSkill = landedUrl ? siteSkills?.matchUrl(landedUrl) : null;
     if (matchedSkill && result && typeof result === 'object') {
       result = { ...result, siteSkill: matchedSkill };
@@ -2983,11 +3147,32 @@ async function handleShellRequest(action, args) {
       }
       if (typeof args.copilotOverlay === 'boolean') appSettings.copilotOverlay = args.copilotOverlay;
       if (typeof args.allowAgentReadSecrets === 'boolean') appSettings.allowAgentReadSecrets = args.allowAgentReadSecrets;
+      if (typeof args.siteSkillAutoApply === 'boolean') appSettings.siteSkillAutoApply = args.siteSkillAutoApply;
       await saveJson(dataPath('app-settings.json'), appSettings);
       emit('state', publicState());
       return { settings: { ...appSettings }, chrome: chromeDetection };
     }
     case 'siteSkillsList': return siteSkills ? siteSkills.list() : [];
+    case 'siteSkillRollback': {
+      const rolled = await siteSkills.rollback(args.id, args.versionId);
+      emit('state', publicState());
+      return rolled;
+    }
+    case 'siteSkillApproveSuggestion': {
+      const approved = await siteSkills.approveSuggestion(args.id, args.suggestionId);
+      emit('state', publicState());
+      return approved;
+    }
+    case 'siteSkillDismissSuggestion': {
+      const dismissed = await siteSkills.dismissSuggestion(args.id, args.suggestionId);
+      emit('state', publicState());
+      return dismissed;
+    }
+    case 'siteSkillForgetRule': {
+      const removed = await siteSkills.forget({ id: args.id, ruleId: args.ruleId, actor: 'User' });
+      emit('state', publicState());
+      return removed;
+    }
     case 'siteSkillImportDialog': {
       const choice = await dialog.showOpenDialog(host, {
         title: '导入 Site Skill（JSON 说明文件或 ZIP 压缩包）',

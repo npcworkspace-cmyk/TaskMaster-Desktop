@@ -1178,6 +1178,59 @@ html[data-theme="dark"] .card-verify-overlay {
   background: var(--surface-subtle);
   flex-wrap: wrap;
 }
+.skill-card-row {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 10px;
+}
+.skill-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.skill-pill {
+  display: inline-flex;
+  align-items: center;
+  font-size: 11px;
+  font-weight: 600;
+  padding: 1px 7px;
+  border-radius: 99px;
+  margin-left: 6px;
+}
+.skill-pill.is-learned { color: var(--accent); background: var(--accent-soft); }
+.skill-pill.is-pending { color: var(--amber); background: var(--amber-soft); }
+.skill-learned-box {
+  border-top: 1px solid var(--border);
+  padding-top: 8px;
+  font-size: 12px;
+}
+.skill-learned-box > summary {
+  cursor: pointer;
+  color: var(--text-secondary);
+  font-weight: 500;
+  user-select: none;
+}
+.skill-learned-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 8px;
+}
+.skill-learned-item {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 7px 10px;
+  border-radius: 8px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  color: var(--text-secondary);
+  line-height: 1.45;
+}
+.skill-learned-item strong { color: var(--text); }
 .logs-card { min-height: 400px; }
 .logs-list {
   max-height: 460px;

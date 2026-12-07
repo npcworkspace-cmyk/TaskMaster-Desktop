@@ -1,0 +1,35 @@
+{
+  "schemaVersion": 1,
+  "id": "meta-ads",
+  "name": "Meta Ads Manager / BM 广告后台实战技能",
+  "version": "1.0.0",
+  "domains": ["adsmanager.facebook.com", "business.facebook.com"],
+  "summary": "虚拟滚动冻结列表格、Portal 联想选择器、React 掩码预算框、视频转码等待与批量 Publish 规程",
+  "priority": 100,
+  "rules": [
+    {
+      "when": "操作虚拟滚动 + 左右冻结列超大表格",
+      "do": "表格仅渲染当前视口行；查找下方广告系列或右侧列（预算/出价/ROAS）时使用 browser_act(scrollContainer, direction: 'down' | 'right') 分段滚动并重新 observe。点击单元格若被左侧冻结列遮挡，引擎已自动横向避让，必要时可主动 scrollContainer(direction: 'left')。"
+    },
+    {
+      "when": "填写受众 / 地区 / Pixel / 专页 Portal 联想选择器",
+      "do": "Portal 选项挂载在 body 末尾且常无 aria-controls。先 click 触发输入框 → fill/type 关键词 → 使用 browser_wait 等联想候选项出现 → 再 observe 并点击精确选项，切勿盲目按 Enter 以免误提交表单。"
+    },
+    {
+      "when": "行内编辑预算 / 出价掩码金额框",
+      "do": "先 hover 目标单元格显现编辑铅笔图标再 click；金额框带货币前缀与实时格式化，fill 若遇到 React 受控回弹会自动切换全选重输，也可用 press(Ctrl+A) + type 逐字输入纯数字；修改后务必点击右下角 Review and publish / Publish 提交生效，否则仅保存在草稿。"
+    },
+    {
+      "when": "上传图片 / 视频素材与长转码等待",
+      "do": "使用 uploadChooser 上传本地素材；裁剪向导按步骤推进。视频上传与转码可能耗时 30–120 秒，请用 browser_wait(condition: { textGone: 'Uploading' } 或 { selectorGone: '[role=\"progressbar\"]' }, timeoutMs: 120000) 等待完成，不要盲目重复上传。"
+    },
+    {
+      "when": "遇到风控验证 / 身份确认 / 2FA",
+      "do": "若出现 TOTP 验证码输入优先调用 browser_credentials(action: 'fill')；若出现滑块、短信、人脸或账户安全检查，立即调用 browser_request_verification 交由人工处理。"
+    }
+  ],
+  "notes": [
+    "Meta Ads Manager 多层抽屉与草稿自动保存频繁，离开脏页前确认是否需要 Publish；所有真实修改必须等待 /graphql 2xx 或 Published 状态文案确认。",
+    "若实操中发现新的界面改版或规避路径，可调用 browser_site_skill(mode: 'learn') 自动沉淀。"
+  ]
+}

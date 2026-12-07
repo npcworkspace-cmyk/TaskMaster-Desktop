@@ -63,8 +63,8 @@ const download = {
 };
 const waitCondition = { anyOf: [
   string,
-  { type: 'object', additionalProperties: false, properties: { text: string, url: string, selector: string, frameId,
-    state: { enum: ['visible', 'hidden', 'attached', 'detached'] }, download,
+  { type: 'object', additionalProperties: false, properties: { text: string, textGone: string, url: string, selector: string, selectorGone: string, frameId,
+    state: { enum: ['visible', 'hidden', 'attached', 'detached'] }, download, responseUrlIncludes: string,
     response: { type: 'object', additionalProperties: false, properties: { urlIncludes: string, method: string, status: integer(100, 599) } } } },
   { type: 'object', required: ['sceneChanged'], additionalProperties: false, properties: { sceneChanged: { const: true } } },
 ] };
@@ -103,13 +103,13 @@ const actionProperties = {
   scope: string,
   direction: { enum: ['up', 'down', 'left', 'right'] },
   amount: { type: 'number' },
-  waitFor: { description: 'Expected outcome. For a business row use targetText on its visible state cell. Use openedWindow to wait for an asynchronously opened tab.', anyOf: [
-    string, { type: 'object', properties: { text: string, url: string,
-      selector: string, state: { enum: ['visible', 'hidden', 'attached', 'detached'] }, frameId,
+  waitFor: { description: 'Expected outcome. Supports text, textGone (wait for spinner/text to disappear), selector, selectorGone, responseUrlIncludes, download, targetText, or openedWindow.', anyOf: [
+    string, { type: 'object', properties: { text: string, textGone: string, url: string,
+      selector: string, selectorGone: string, state: { enum: ['visible', 'hidden', 'attached', 'detached'] }, frameId,
       targetText: { type: 'string', minLength: 1, description: 'Exact resulting field value in the target row.' },
       targetField: { type: 'string', minLength: 1, maxLength: 100, description: 'Exact column name from the row.' },
       recordId: { type: 'string', minLength: 1, maxLength: 120, description: 'Exact record ID for targetText when available.' },
-      download, openedWindow: { const: true },
+      download, openedWindow: { const: true }, responseUrlIncludes: string,
       response: { type: 'object', additionalProperties: false, properties: { urlIncludes: string, method: string, status: integer(100, 599) } },
       timeoutMs: number },
       additionalProperties: false },
@@ -195,6 +195,18 @@ const tools = [
     totpRef: { type: 'string', description: 'Optional explicit ref for 2FA/TOTP field on fill' },
     mode: { enum: ['fill', 'type'], description: 'Fill method: fast fill (default) or character-by-character type' },
   }, ['action']),
+  tool('browser_site_skill', 'siteSkills', 'Read or incrementally evolve domain Site Skills across all browser engines (Chrome & BitBrowser). Use mode:list/read to inspect rules; mode:learn to record a concise verified site lesson for a visited domain (auto-applies with 1-click rollback & security guardrails); mode:forget or mode:rollback to undo.', {
+    mode: { enum: ['list', 'read', 'learn', 'forget', 'rollback'], description: 'Operation to perform' },
+    id: { type: 'string', minLength: 1, maxLength: 80, description: 'Site Skill ID (e.g. reddit, meta-ads, google-ads)' },
+    domain: { type: 'string', minLength: 1, maxLength: 200, description: 'Exact visited domain (e.g. adsmanager.facebook.com)' },
+    url: { type: 'string', minLength: 1, maxLength: 2048, description: 'Visited page URL to match or bind skill' },
+    windowId: { type: 'string', minLength: 1, maxLength: 128, description: 'Optional window ID to infer the visited domain' },
+    name: { type: 'string', minLength: 1, maxLength: 100, description: 'Display name when creating a skill for a new domain' },
+    when: { type: 'string', minLength: 2, maxLength: 160, description: 'Concise trigger scenario (e.g. 修改预算掩码输入框)' },
+    do: { type: 'string', minLength: 6, maxLength: 360, description: 'Concise verified operational rule (no secrets/passwords/tokens)' },
+    ruleId: { type: 'string', minLength: 1, maxLength: 64, description: 'Specific learned rule ID for mode:forget' },
+    versionId: { type: 'string', minLength: 1, maxLength: 32, description: 'Optional history snapshot ID for mode:rollback (defaults to latest)' },
+  }, ['mode']),
   tool('browser_update_profile', 'updateProfile', 'Update ONLY notes/remark and/or group for one or 1–50 Profiles (never touches proxy, IP, fingerprint, extensions, or deletion). Refreshes local cache automatically.', {
     profile: { type: 'string', minLength: 1, maxLength: PROFILE_VALUE_LIMIT, description: 'Single profile name or ID' },
     profiles: { type: 'array', minItems: 1, maxItems: 50, items: { type: 'string', minLength: 1, maxLength: PROFILE_VALUE_LIMIT }, description: 'Batch of 1–50 profile names or IDs' },
@@ -279,7 +291,9 @@ const tools = [
   tool('browser_act', 'act', 'Execute one action on a window. Use captureId and image-pixel points for clickAt, hoverAt and drag. dblclick and rightClick accept a ref or visual points. setChecked requires match with role checkbox and checked. Omit ref and waitFor. upload selects files on a native input. uploadChooser explicitly activates a chooser control. Include waitFor.download for the saved path and bytes.', {
     id, ...actionProperties, geometry, receiptOnly, diagnostics,
     taskId: { ...taskId, description: 'Task for any new tab opened by this action. Include it when using a tab that the user already opened. The original tab stays in its current task or remains unassigned.' },
-    type: { enum: [...actionProperties.type.enum, ...coordinateTypes, ...currentFocusActions, 'setChecked', 'upload', 'uploadChooser', 'dropFiles', 'scrollIntoView', 'scrollContainer', 'pasteContent', 'readSelection'] },
+    type: { enum: [...actionProperties.type.enum, ...coordinateTypes, ...currentFocusActions, 'setChecked', 'upload', 'uploadChooser', 'dropFiles', 'scrollIntoView', 'scrollContainer', 'pasteContent', 'readSelection', 'readClipboard'] },
+    dialogAction: { enum: ['accept', 'dismiss'], description: 'How to handle native JS alert/confirm/prompt dialogs triggered by this action (default dismiss; pass accept to confirm delete/save dialogs).' },
+    promptText: { type: 'string', maxLength: 500, description: 'Optional text to submit when dialogAction is accept on a JS prompt() dialog.' },
     timeoutMs: { ...integer(3000, 60000), description: 'Optional navigation timeout in ms for type:navigate (default 24000).' },
     modifiers: { type: 'array', maxItems: 4, items: { enum: ['Alt', 'Control', 'Ctrl', 'Meta', 'Shift'] } },
     content: { type: 'string', maxLength: 100000, description: 'For pasteContent (plain text, sanitized HTML, or TSV without touching OS clipboard).' },
@@ -385,7 +399,7 @@ const tools = [
 ];
 
 const toolsets = {
-  interactive: new Set(['list', 'profiles', 'updateProfile', 'credentials', 'open', 'close', 'finishTask', 'service', 'requestCollection', 'waitCollection',
+  interactive: new Set(['list', 'profiles', 'updateProfile', 'credentials', 'siteSkills', 'open', 'close', 'finishTask', 'service', 'requestCollection',
     'observe', 'find', 'wait', 'capture', 'diagnostic', 'extract', 'feed', 'pageErrors', 'act', 'batch', 'status', 'jobs', 'requestVerification', 'waitHandoff', 'resumeVerification']),
   crawl: new Set(['list', 'profiles', 'updateProfile', 'open', 'close', 'finishTask', 'service', 'requestCollection', 'waitCollection',
     'feed', 'status', 'crawl', 'fanout', 'crawlRows', 'jobs', 'waitJob', 'diagnostic', 'resumeJob', 'stopJob', 'cancelJob', 'requestVerification', 'waitHandoff', 'resumeVerification']),

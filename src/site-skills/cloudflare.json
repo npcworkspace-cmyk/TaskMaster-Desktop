@@ -1,0 +1,31 @@
+{
+  "schemaVersion": 1,
+  "id": "cloudflare",
+  "name": "Cloudflare 控制台实战技能",
+  "version": "1.0.0",
+  "domains": ["dash.cloudflare.com"],
+  "summary": "Turnstile 验证人工交接、DNS 动态行与橙色云朵代理开关、CodeMirror/Monaco 无损粘贴、一次性 API Token 剪贴板读取",
+  "priority": 100,
+  "rules": [
+    {
+      "when": "遇到 Cloudflare Turnstile 人机验证",
+      "do": "Turnstile 不可且禁止绕过。一旦发现 Turnstile 挑战，立即调用 browser_request_verification(reason: 'Cloudflare Turnstile 人机验证') 暂停自动输入并交由人工完成，随后 wait_handoff 等待自动交回。"
+    },
+    {
+      "when": "添加 / 修改 DNS 记录（A / CNAME / TXT / MX / SRV）",
+      "do": "先切换 Type 下拉并等待动态字段渲染完成再填值；Proxy status（橙色小云朵 Proxied / DNS only）使用 setChecked(role: 'switch' 或 'checkbox')；超长或含双引号/换行的 SPF、DKIM TXT 值优先使用 pasteContent(format: 'text') 避免自动补全破坏引号。"
+    },
+    {
+      "when": "编辑 WAF Custom Rules 表达式或 Workers 在线代码（CodeMirror / Monaco）",
+      "do": "不要直接对编辑器容器用普通 fill。先点击编辑器并通过 observe(focus: true) 拿到 focusId，再使用 press(Ctrl+A) 清空并调用 pasteContent(format: 'text') 无损粘贴完整代码/表达式，避免自动缩进打乱语法。"
+    },
+    {
+      "when": "读取仅显示一次的新建 API Token",
+      "do": "创建 API Token 后优先点击页面 Copy 按钮，紧接着调用 browser_act(type: 'readClipboard') 读取剪贴板中的完整 Token（或用 browser_extract / readSelection 核对），切勿在未确认读取前离开页面。"
+    }
+  ],
+  "notes": [
+    "严禁将读取到的 API Token、Global API Key 或 Origin Certificate 私钥写入 Site Skill 经验库（安全护栏也会自动拦截）。",
+    "部署 Workers 或变更 SSL/DNS 后可用 browser_wait(condition: { textGone: 'Deploying' }) 等待完成。"
+  ]
+}

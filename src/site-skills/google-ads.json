@@ -1,0 +1,35 @@
+{
+  "schemaVersion": 1,
+  "id": "google-ads",
+  "name": "Google Ads 广告后台实战技能",
+  "version": "1.0.0",
+  "domains": ["ads.google.com", "payments.google.com", "accounts.google.com"],
+  "summary": "分步登录与 2FA、AngularDart .pane 下拉、batchexecute RPC 核验、payments 跨源 iframe 与报表导出下载",
+  "priority": 100,
+  "rules": [
+    {
+      "when": "分步式登录（账号选择 → 邮箱 → 密码 → 2FA）",
+      "do": "每一步仅出现单个输入框时均可直接调用 browser_credentials(action: 'fill')（自动识别单邮箱框、单密码框、单 TOTP 框），再点击 Next / 下一步；遇到 Passkey、手机点击确认或 reCAPTCHA 立即调用 browser_request_verification 交由人工。"
+    },
+    {
+      "when": "操作 AngularDart / ACX 自定义组件与 .pane 下拉",
+      "do": "Google Ads 按钮和下拉多为 material-button / material-dropdown-select，弹层挂在全局 .pane 容器。优先尝试 selectOption；若为搜索联想型下拉，则 click 打开 → observe 读取 .pane 选项 → 再 click 目标项。"
+    },
+    {
+      "when": "核验保存与修改是否真正成功（batchexecute）",
+      "do": "Google Ads 所有读/写请求都走同一路径 POST /_/AdsUI/.../batchexecute，切勿仅凭 POST 200 判断保存成功！务必配合 waitFor: { text: '已保存' / 'Changes saved' } 或 { textGone: 'Saving' } 或重新 observe 核对新数值。"
+    },
+    {
+      "when": "付款 / 账单页跨源 iframe（payments.google.com）",
+      "do": "账单与绑卡表单位于跨源 OOPIF 中；observe / find / click / fill / credentials(fill) 均已原生支持跨源子帧穿透，操作时如遇多帧请带上目标 frameId。"
+    },
+    {
+      "when": "导出报表（CSV / Excel）与发票 PDF",
+      "do": "点击下载/导出选项时在 browser_act 中传入 waitFor: { download: true }，引擎会等待下载落盘并返回 savedPath、bytes 及 CSV/TXT 表头 preview 摘要。"
+    }
+  ],
+  "notes": [
+    "Google Ads 账户切换（MCC 经理账号 → 子账号）会重载主文档，切换后务必重新 observe 获取新 revision。",
+    "实操中遇到新路径可调用 browser_site_skill(mode: 'learn') 自动沉淀经验。"
+  ]
+}

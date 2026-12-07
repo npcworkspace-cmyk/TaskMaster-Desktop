@@ -48,6 +48,8 @@ async function smoke({ host, dispatch, createWindow, shellRequest, demoBase, gat
     hasProxyTab: Boolean(document.getElementById('tab-proxies')),
     hasSiteSkills: Boolean(document.getElementById('siteSkillsList')),
     hasSecretToggle: Boolean(document.getElementById('allowAgentSecretsCheck')),
+    hasAutoLearnToggle: Boolean(document.getElementById('siteSkillAutoApplyCheck')),
+    autoLearnChecked: Boolean(document.getElementById('siteSkillAutoApplyCheck')?.checked),
     hasRobot: Boolean(document.getElementById('robotSvg') || document.querySelector('.robot-badge svg')),
   }))()`);
   assert.equal(uiCheck.hasNav, true, 'Manager UI navigation must render');
@@ -57,6 +59,8 @@ async function smoke({ host, dispatch, createWindow, shellRequest, demoBase, gat
   assert.equal(uiCheck.hasProxyTab, true, 'Proxy Center tab must render');
   assert.equal(uiCheck.hasSiteSkills, true, 'Site Skills section must render in Toolbox');
   assert.equal(uiCheck.hasSecretToggle, true, 'allowAgentReadSecrets toggle must render in Settings');
+  assert.equal(uiCheck.hasAutoLearnToggle, true, 'siteSkillAutoApply toggle must render in Settings');
+  assert.equal(uiCheck.autoLearnChecked, true, 'siteSkillAutoApply must default to checked (auto-apply with rollback)');
 
   const liveTabCheck = await host.webContents.executeJavaScript(`(() => {
     const liveBtn = document.querySelector('#navMenu [data-tab="live"]');
@@ -224,7 +228,9 @@ async function smoke({ host, dispatch, createWindow, shellRequest, demoBase, gat
 
   // 8b. v1.2.0: Verify Site Skills IPC + Credential Vault + #B5 (batch inside open modal) + #B16 (batch final-step navigation) + #B17 (taskId echo)
   const listedSkills = await shellRequest('siteSkillsList', {});
-  assert.ok(Array.isArray(listedSkills) && listedSkills.some(s => s.id === 'reddit'), 'Built-in Reddit Site Skill must be loaded');
+  for (const sid of ['reddit', 'meta-ads', 'google-ads', 'cloudflare', 'namecheap', 'github']) {
+    assert.ok(Array.isArray(listedSkills) && listedSkills.some(s => s.id === sid), `Built-in Site Skill "${sid}" must be loaded`);
+  }
   const skillTpl = await shellRequest('siteSkillExportTemplate', { copy: true });
   assert.equal(skillTpl.copied, true);
 
@@ -374,6 +380,54 @@ async function smoke({ host, dispatch, createWindow, shellRequest, demoBase, gat
       const clickLogin = await v120Client.send('act', { id: openedModal.id, type: 'click', ref: loginBtn.ref, revision: fillRes.revision });
       assert.equal(clickLogin.ok, true, `#F13.2: clicking Log In with fillRes.revision must NOT fail with stale_ref: ${JSON.stringify(clickLogin)}`);
       await v120Client.send('credentials', { action: 'delete', profile: created.id, credentialId: loginCred.credential.credentialId });
+
+      // #H2: Cross-origin iframe (OOPIF) auto-piercing credentials(fill) + v1.3.0 self-evolving siteSkills (learn -> read -> rollback)!
+      const oopifServer = http.createServer((req, res) => {
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+        res.end(`<!doctype html><title>Cross-Origin Payment Auth</title>
+          <input id="coUser" name="email" type="email" placeholder="Email">
+          <input id="coPass" name="password" type="password" placeholder="Password">`);
+      });
+      await new Promise(r => oopifServer.listen(0, '127.0.0.1', r));
+      const oopifPort = oopifServer.address().port;
+      const oopifHostServer = http.createServer((req, res) => {
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+        res.end(`<!doctype html><title>Host Page</title><h1>Billing</h1>
+          <iframe src="http://localhost:${oopifPort}/" width="420" height="220"></iframe>`);
+      });
+      await new Promise(r => oopifHostServer.listen(0, '127.0.0.1', r));
+      const oopifHostUrl = `http://127.0.0.1:${oopifHostServer.address().port}/`;
+      try {
+        await v120Client.send('act', { id: openedModal.id, type: 'navigate', url: oopifHostUrl });
+        await new Promise(r => setTimeout(r, 250));
+        const coCred = await v120Client.send('credentials', {
+          action: 'save', profile: created.id, origin: oopifHostUrl, username: 'billing@example.com', password: 'OopifPass!9',
+        });
+        const coFill = await v120Client.send('credentials', { action: 'fill', id: openedModal.id, profile: created.id, origin: oopifHostUrl });
+        assert.equal(coFill.ok, true, `#H2: cross-origin iframe credentials(fill) must succeed: ${JSON.stringify(coFill)}`);
+        assert.equal(coFill.filledInChildFrame, true);
+        assert.ok(coFill.filled.includes('username') && coFill.filled.includes('password'));
+        await v120Client.send('credentials', { action: 'delete', profile: created.id, credentialId: coCred.credential.credentialId });
+
+        // Self-evolving Site Skill learn -> read -> rollback on visited host via MCP gateway
+        const learned = await v120Client.send('siteSkills', {
+          mode: 'learn',
+          windowId: openedModal.id,
+          when: '跨源账单页回填',
+          do: '直接调用 credentials(fill) 自动穿透跨源支付子帧。',
+        });
+        assert.equal(learned.applied, true);
+        assert.equal(learned.autoApplied, true);
+        const readSkill = await v120Client.send('siteSkills', { mode: 'read', id: learned.skillId });
+        assert.match(readSkill.text, /跨源账单页回填/);
+        const rolled = await v120Client.send('siteSkills', { mode: 'rollback', id: learned.skillId });
+        assert.equal(rolled.rolledBack, true);
+        assert.equal(rolled.learnedCount, 0);
+        await shellRequest('siteSkillDelete', { id: learned.skillId });
+      } finally {
+        oopifHostServer.close();
+        oopifServer.close();
+      }
 
       // #N9: dirty beforeunload tab -> navigate leaves cleanly <3s, and explicit browser_close + finishTask close cleanly with 0 skipped!
       await v120Client.send('act', { id: openedModal.id, type: 'navigate', url: `${batchUrl}dirty-beforeunload` });

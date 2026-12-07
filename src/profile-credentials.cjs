@@ -424,7 +424,15 @@ function fillLoginFieldsInDocument(payload) {
   const totpInput = segmentedOtpBoxes ? null : (allInputs.find(el => {
     if (el === passwordInput) return false;
     const h = fieldHints(el);
-    return /\b(one-time-code|otp|totp|2fa|mfa|verification|auth.?code|passcode|token)\b/i.test(h);
+    if (/\b(zip|postal|country|area|promo|coupon|referral|invite|currency|language|color|code.?editor)\b/i.test(h)) return false;
+    if (/\b(one-time-code|otp|totp|2fa|mfa|verification|auth.?code|security.?code|passcode|pin.?code|sms.?code|authenticator|token)\b/i.test(h)) {
+      return true;
+    }
+    if (/\b(pin|code)\b/i.test(h) && !/\b(user|email|account|name|phone)\b/i.test(h)) {
+      const t = (el.type || '').toLowerCase();
+      return (el.maxLength > 0 && el.maxLength <= 10) || el.inputMode === 'numeric' || t === 'tel' || t === 'number';
+    }
+    return false;
   }) || null);
   const otpSet = new Set(segmentedOtpBoxes || (totpInput ? [totpInput] : []));
   const userInput = allInputs.find(el => {

@@ -1,0 +1,30 @@
+{
+  "schemaVersion": 1,
+  "id": "github",
+  "name": "GitHub Web 实战操作技能",
+  "version": "1.0.0",
+  "domains": ["github.com"],
+  "summary": "Sudo Mode 二次提权单框回填、CodeMirror 6 在线改 YAML、危险区确认框与 Fine-grained PAT 读取",
+  "priority": 100,
+  "rules": [
+    {
+      "when": "进入 Settings / Secrets / Webhooks 触发 Sudo Mode（/sessions/sudo）",
+      "do": "遇到仅含密码框或仅含 2FA 验证码框的 Sudo 提权页时，直接调用 browser_credentials(action: 'fill') 自动填入密码或实时 6 位 TOTP 码并点击 Confirm / Verify；若要求 Passkey / GitHub Mobile 确认则调用 browser_request_verification 交人工。"
+    },
+    {
+      "when": "CodeMirror 6 在线编辑文件（如 .github/workflows/*.yml）",
+      "do": "点击编辑区并用 observe(focus: true) 获取 focusId；修改大段 YAML 时优先用 press(Ctrl+A) + pasteContent(format: 'text') 无损粘贴，避免缩进错位，完成后点击 Commit changes 并在弹窗内填写提交说明。"
+    },
+    {
+      "when": "危险区受控确认框（删除 / 转移仓库等）",
+      "do": "必须严格按页面提示一字不差 fill 完整的 owner/repo 字符串，待提交按钮从 disabled 解锁后再点击；涉及不可逆删库操作前必须先征得用户明确确认。"
+    },
+    {
+      "when": "Fine-grained PAT 权限矩阵与一次性 Token 复制",
+      "do": "权限区为长页面多折叠下拉，先展开目标分类（Repository permissions / Account permissions）再用 selectOption 设权；生成后点击 Copy 按钮并用 browser_act(type: 'readClipboard') 读取一次性 Token。"
+    }
+  ],
+  "notes": [
+    "严禁把生成的 GitHub PAT（github_pat_ / ghp_）或 Actions Secret 写入 Site Skill 经验库。"
+  ]
+}

@@ -1,0 +1,30 @@
+{
+  "schemaVersion": 1,
+  "id": "namecheap",
+  "name": "Namecheap 域名与 DNS 控制台实战技能",
+  "version": "1.0.0",
+  "domains": ["ap.www.namecheap.com", "www.namecheap.com"],
+  "summary": "老式 Advanced DNS 行内绿勾/垃圾桶图标、原生 confirm() 弹窗显式放行、ul/li 非标准下拉与 2FA 登录",
+  "priority": 100,
+  "rules": [
+    {
+      "when": "删除 DNS 记录或触发原生 JS confirm() 确认弹窗",
+      "do": "Namecheap 部分老旧操作会弹出原生 window.confirm()；默认点击会自动点取消以防误删。当你明确需要确认删除或保存时，必须在触发点击的 browser_act 中显式传入 dialogAction: 'accept' 放行弹窗。"
+    },
+    {
+      "when": "Advanced DNS 行内编辑与无文本图标按钮（绿勾保存 / 垃圾桶删除）",
+      "do": "单元格点击后才会变成输入框；右侧保存绿勾与删除垃圾桶图标若在语义树中已自动识别为 Save / Delete 可直接按 ref 点击，若仍遇歧义请调用 browser_capture(annotate: true) 开启 SoM 编号后精确 clickAt。"
+    },
+    {
+      "when": "切换 Nameservers（BasicDNS ↔ Custom DNS）等 ul/li 模拟下拉",
+      "do": "先尝试 selectOption；若为无 ARIA 角色的老式 ul/li 假下拉，先 click 下拉触发器 → observe 新展开的选项 → 点击目标项 → 等待 Nameserver 1/2 输入框动态出现后再逐行填入并点右侧绿勾保存。"
+    },
+    {
+      "when": "登录与邮件 / TOTP 二次验证",
+      "do": "使用 browser_credentials(action: 'fill') 自动填入账号、密码与 TOTP 验证码；若账号绑定了邮件验证码（非 TOTP），调用 browser_request_verification 提示人工输入邮件码。"
+    }
+  ],
+  "notes": [
+    "Namecheap 控制台混合运行老 AngularJS/jQuery 与新 React 模块，切换标签页后建议等待加载态消失（waitFor: { selectorGone: '.loading,.spinner' }）再操作。"
+  ]
+}

@@ -197,12 +197,31 @@ function validateServiceAction(action, args) {
     }
   }
   if (action === 'siteSkills') {
-    const allowed = ['mode', 'id'];
+    const allowed = ['mode', 'id', 'domain', 'url', 'name', 'when', 'do', 'ruleId', 'versionId', 'windowId'];
     if (Object.keys(args).some(key => !allowed.includes(key)) ||
-        !['list', 'read'].includes(args.mode) ||
-        (args.mode === 'read' && (!nonemptyText(args.id) || args.id.length > 80)) ||
-        (args.mode === 'list' && args.id !== undefined)) {
-      return 'siteSkills expects mode: list or mode: read with id.';
+        !['list', 'read', 'learn', 'forget', 'rollback'].includes(args.mode) ||
+        (args.id !== undefined && (!nonemptyText(args.id) || args.id.length > 80)) ||
+        (args.domain !== undefined && (!nonemptyText(args.domain) || args.domain.length > 200)) ||
+        (args.url !== undefined && (!nonemptyText(args.url) || args.url.length > 2048)) ||
+        (args.name !== undefined && (!nonemptyText(args.name) || args.name.length > 100)) ||
+        (args.when !== undefined && (!nonemptyText(args.when) || args.when.length > 160)) ||
+        (args.do !== undefined && (!nonemptyText(args.do) || args.do.length > 360)) ||
+        (args.ruleId !== undefined && (!nonemptyText(args.ruleId) || args.ruleId.length > 64)) ||
+        (args.versionId !== undefined && (!nonemptyText(args.versionId) || args.versionId.length > 32)) ||
+        (args.windowId !== undefined && (!nonemptyText(args.windowId) || args.windowId.length > 128))) {
+      return 'siteSkills expects mode (list|read|learn|forget|rollback) with valid skill fields.';
+    }
+    if (args.mode === 'read' && !args.id && !args.domain && !args.url) {
+      return 'siteSkills mode:read requires id, domain, or url.';
+    }
+    if (args.mode === 'learn' && (!args.when || !args.do || (!args.id && !args.domain && !args.url && !args.windowId))) {
+      return 'siteSkills mode:learn requires when, do, and a target id, domain, url, or windowId.';
+    }
+    if (args.mode === 'forget' && (!args.id || (!args.ruleId && !args.when))) {
+      return 'siteSkills mode:forget requires id and ruleId or when.';
+    }
+    if (args.mode === 'rollback' && !args.id) {
+      return 'siteSkills mode:rollback requires id.';
     }
   }
   if (action === 'updateProfile') {
@@ -253,6 +272,12 @@ function validateServiceAction(action, args) {
   }
   if (action === 'act' && args.timeoutMs !== undefined && (!Number.isSafeInteger(args.timeoutMs) || args.timeoutMs < 3000 || args.timeoutMs > 60_000)) {
     return 'act timeoutMs must be an integer from 3000 to 60000';
+  }
+  if (action === 'act' && args.dialogAction !== undefined && !['accept', 'dismiss'].includes(args.dialogAction)) {
+    return 'act dialogAction must be accept or dismiss';
+  }
+  if (action === 'act' && args.promptText !== undefined && (typeof args.promptText !== 'string' || args.promptText.length > 500)) {
+    return 'act promptText must be a string up to 500 characters';
   }
   if (['act', 'batch'].includes(action) && !validTaskId(args.taskId)) return 'Use a taskId of up to 80 letters, digits, hyphens or underscores';
   if (action === 'requestCollection' && (Object.keys(args).some(key => !['id', 'reason'].includes(key)) ||
@@ -306,7 +331,9 @@ function validClickMatch(args) {
   const { type, match, waitFor } = args;
   if (type !== 'click' || Object.hasOwn(args, 'ref') || !validMatch(match, CLICK_MATCH_ROLES)) return false;
   return nonemptyText(waitFor) || Boolean(waitFor && typeof waitFor === 'object' &&
-    (nonemptyText(waitFor.text) || nonemptyText(waitFor.targetText) || nonemptyText(waitFor.url) || nonemptyText(waitFor.selector) ||
+    (nonemptyText(waitFor.text) || nonemptyText(waitFor.textGone) || nonemptyText(waitFor.targetText) ||
+    nonemptyText(waitFor.url) || nonemptyText(waitFor.selector) || nonemptyText(waitFor.selectorGone) ||
+    nonemptyText(waitFor.responseUrlIncludes) ||
     waitFor.download === true || nonemptyText(waitFor.download) || waitFor.openedWindow === true || Boolean(waitFor.response)));
 }
 
