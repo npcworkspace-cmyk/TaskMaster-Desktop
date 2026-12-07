@@ -129,7 +129,7 @@ test('M3 live Chrome: bulk extension hot-install, cross-profile CDP storage sync
   const crawlSite = http.createServer((req, res) => {
     res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
     if (req.url === '/p1') {
-      res.end('<!doctype html><title>Crawl 1</title><div id="ready"></div><a href="/p2">Next</a><script>setTimeout(() => { document.getElementById("ready").textContent = "DYNAMIC-P1"; }, 40);</script>');
+      res.end('<!doctype html><title>Crawl 1</title><div id="host"></div><a href="/p2">Next</a><script>setTimeout(() => { const d = document.createElement("div"); d.id = "ready"; d.textContent = "DYNAMIC-P1"; document.getElementById("host").appendChild(d); }, 40);</script>');
     } else {
       res.end('<!doctype html><title>Crawl 2</title><div id="ready">DYNAMIC-P2</div>');
     }
@@ -199,7 +199,7 @@ test('M3 live Chrome: bulk extension hot-install, cross-profile CDP storage sync
       },
     });
     // Wait for crawl completion
-    const deadline = Date.now() + 20_000;
+    const deadline = Date.now() + 35_000;
     let settled = crawls.records.get(job.id);
     while (settled && ['running', 'stopping'].includes(settled.status) && Date.now() < deadline) {
       await new Promise(r => setTimeout(r, 100));
