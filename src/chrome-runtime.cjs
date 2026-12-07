@@ -123,7 +123,8 @@ class CdpBrowserConnection extends EventEmitter {
     this.pages = new Map();          // targetId -> CdpPageAdapter
     this.sessionToPage = new Map();  // sessionId (main or child iframe) -> CdpPageAdapter
     this.downloads = new Map();      // guid -> { page, suggestedFilename, url, state, totalBytes, receivedBytes }
-    this.downloadDirs = new Map();   // browserContextId || 'default' -> downloadPath
+    this.downloadDirs = new Map();
+    this.creatingTargets = 0;   // browserContextId || 'default' -> downloadPath
     this.versionInfo = null;
 
     this.ws.addEventListener('message', event => this.onRawMessage(event.data));
@@ -340,20 +341,25 @@ class CdpBrowserConnection extends EventEmitter {
     if (Number.isInteger(height) && height > 0) baseParams.height = height;
 
     let created;
+    this.creatingTargets = (this.creatingTargets || 0) + 1;
     try {
-      created = await this.send('Target.createTarget', { ...baseParams, ...(background ? { background: true } : {}) });
-    } catch {
-      // Fallback for older Chromium kernels that reject the background flag (#35).
-      created = await this.send('Target.createTarget', baseParams);
+      try {
+        created = await this.send('Target.createTarget', { ...baseParams, ...(background ? { background: true } : {}) });
+      } catch {
+        // Fallback for older Chromium kernels that reject the background flag (#35).
+        created = await this.send('Target.createTarget', baseParams);
+      }
+      const targetId = created.targetId;
+      const targets = await this.listPageTargets().catch(() => []);
+      const info = targets.find(item => item.targetId === targetId) || { targetId, url, browserContextId };
+      const page = await this.attachTarget(info);
+      if (!background) {
+        await page.bringToFront().catch(() => {});
+      }
+      return page;
+    } finally {
+      this.creatingTargets = Math.max(0, (this.creatingTargets || 1) - 1);
     }
-    const targetId = created.targetId;
-    const targets = await this.listPageTargets().catch(() => []);
-    const info = targets.find(item => item.targetId === targetId) || { targetId, url, browserContextId };
-    const page = await this.attachTarget(info);
-    if (!background) {
-      await page.bringToFront().catch(() => {});
-    }
-    return page;
   }
 
   async configureDownloads(downloadPath, browserContextId) {

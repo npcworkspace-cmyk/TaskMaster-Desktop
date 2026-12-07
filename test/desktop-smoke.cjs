@@ -223,7 +223,25 @@ async function smoke({ host, dispatch, createWindow, shellRequest, demoBase, gat
     const batchServer = http.createServer((req, res) => {
       if (req.url === '/done') {
         res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
-        res.end('<!doctype html><title>Done</title><h1>Submitted OK</h1>');
+        res.end('<!doctype html><title>Done</title><body style="height:1600px"><h1>Submitted OK</h1><button id="doneBtn">OK</button></body>');
+        return;
+      }
+      if (req.url === '/login') {
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+        res.end(`<!doctype html><title>Reactive Login</title>
+          <form onsubmit="event.preventDefault(); document.getElementById('out').textContent='LoggedIn';">
+            <input id="u" name="username" type="text" placeholder="Username">
+            <input id="p" name="password" type="password" placeholder="Password">
+            <button id="loginBtn" type="submit" disabled>Log In</button>
+          </form>
+          <div id="out" role="status"></div>
+          <script>
+            const check = () => {
+              if (u.value && p.value) setTimeout(() => { loginBtn.disabled = false; }, 50);
+            };
+            u.addEventListener('input', check);
+            p.addEventListener('input', check);
+          </script>`);
         return;
       }
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
@@ -243,7 +261,7 @@ async function smoke({ host, dispatch, createWindow, shellRequest, demoBase, gat
       const listed = (Array.isArray(winList) ? winList : winList.windows || []).find(w => w.id === openedModal.id);
       assert.equal(listed?.taskId, modalTaskId, '#B17: browser_list must echo taskId');
 
-      // #B5: multi-step form batch inside an ALREADY-OPEN modal must NOT trip code:"dialog"!
+      // #B5 & #F14.2: multi-step form batch inside an ALREADY-OPEN modal must NOT trip code:"dialog" and must compact intermediate steps!
       const modalBatch = await v120Client.send('batch', {
         id: openedModal.id,
         steps: [
@@ -253,6 +271,7 @@ async function smoke({ host, dispatch, createWindow, shellRequest, demoBase, gat
       });
       assert.equal(modalBatch.ok, true, `#B5: batch inside pre-existing open modal must succeed: ${JSON.stringify(modalBatch)}`);
       assert.equal(modalBatch.completed, 2);
+      assert.equal(modalBatch.results[0].snapshot, undefined, '#F14.2: intermediate modal batch step must return compact page summary');
 
       // #B16: batch whose final step navigates must return ok:true, verified:true, navigated:true!
       const navBatch = await v120Client.send('batch', {
@@ -265,6 +284,48 @@ async function smoke({ host, dispatch, createWindow, shellRequest, demoBase, gat
       assert.equal(navBatch.ok, true, `#B16: final-step navigation batch must succeed: ${JSON.stringify(navBatch)}`);
       assert.equal(navBatch.verified, true);
       assert.equal(navBatch.navigated, true);
+
+      // #F7: window.task & window.taskId MUST stay intact after browser_act / browser_batch (never overwritten by feedback!)
+      const stAfter = await v120Client.send('status', { id: openedModal.id });
+      assert.equal(stAfter.taskId, modalTaskId, '#F7: status.taskId must remain original taskId');
+      assert.equal(stAfter.task, modalTaskId, `#F7: status.task must NOT be overwritten with feedback: ${stAfter.task}`);
+      const listAfter = await v120Client.send('list', {});
+      const listedAfter = (Array.isArray(listAfter) ? listAfter : listAfter.windows || []).find(w => w.id === openedModal.id);
+      assert.equal(listedAfter?.task, modalTaskId, '#F7: browser_list task must stay original taskId');
+
+      // #F12: concurrent capture(fullPage:true) + capture(rect) + capture(viewport) must serialize cleanly with zero stale_ref/timeout!
+      const obsDone = await v120Client.send('observe', { id: openedModal.id, scope: 'visible' });
+      const [cFull, cRect, cVp] = await Promise.all([
+        v120Client.send('capture', { id: openedModal.id, revision: obsDone.revision, fullPage: true }),
+        v120Client.send('capture', { id: openedModal.id, revision: obsDone.revision, rect: { x: 0, y: 0, width: 200, height: 120 } }),
+        v120Client.send('capture', { id: openedModal.id, revision: obsDone.revision, maxWidth: 640 }),
+      ]);
+      assert.equal(cFull.fullPage, true);
+      assert.ok(cRect.width > 0 && cVp.width > 0);
+
+      // #F13: credentials(fill) waits for reactive form validation so returned revision immediately clicks Log In without stale_ref!
+      await v120Client.send('act', { id: openedModal.id, type: 'navigate', url: `${batchUrl}login` });
+      const loginCred = await v120Client.send('credentials', {
+        action: 'save',
+        profile: created.id,
+        origin: batchUrl,
+        username: 'reactive_user',
+        password: 'ReactivePass!9',
+      });
+      const fillRes = await v120Client.send('credentials', {
+        action: 'fill',
+        id: openedModal.id,
+        profile: created.id,
+        origin: batchUrl,
+      });
+      assert.equal(fillRes.ok, true);
+      assert.ok(fillRes.revision, '#F13: credentials(fill) must return settled revision');
+      const obsLogin = await v120Client.send('observe', { id: openedModal.id, scope: 'visible' });
+      const loginBtn = obsLogin.elements.find(e => e.name === 'Log In');
+      assert.ok(loginBtn && loginBtn.state?.disabled !== true, '#F13: Log In button must already be enabled after fill settle');
+      const clickLogin = await v120Client.send('act', { id: openedModal.id, type: 'click', ref: loginBtn.ref, revision: fillRes.revision });
+      assert.equal(clickLogin.ok, true, `#F13: clicking Log In with fillRes.revision must NOT fail with stale_ref: ${JSON.stringify(clickLogin)}`);
+      await v120Client.send('credentials', { action: 'delete', profile: created.id, credentialId: loginCred.credential.credentialId });
     } finally {
       await v120Client.send('finishTask', { taskId: modalTaskId }).catch(() => {});
       batchServer.close();

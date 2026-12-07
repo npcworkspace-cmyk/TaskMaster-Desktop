@@ -2245,11 +2245,23 @@ class BrowserEngine {
         await this.checkTargetDocument({ document: current.key });
         const metrics = await this.command('Page.getLayoutMetrics');
         const refreshed = metrics.cssVisualViewport || metrics.cssLayoutViewport;
-        if (!refreshed || viewportFields.some(field => refreshed[field] !== viewport[field])) {
+        if (!refreshed) {
           throw contextError('stale_ref', 'The viewport changed during capture.');
         }
-        if (options.fullPage && ['x', 'y', 'width', 'height'].some(field => metrics.cssContentSize?.[field] !== documentRect?.[field])) {
-          throw contextError('stale_ref', 'The document size changed during capture.');
+        if (options.fullPage) {
+          // captureBeyondViewport temporarily toggles the ~15px OS scrollbar on tall pages (#F12):
+          // verify zoom/scale and document dimensions (within scrollbar tolerance) without false stale_ref.
+          if (refreshed.scale !== viewport.scale || refreshed.zoom !== viewport.zoom ||
+              Math.abs((refreshed.clientWidth || 0) - (viewport.clientWidth || 0)) > 20 ||
+              Math.abs((refreshed.clientHeight || 0) - (viewport.clientHeight || 0)) > 20) {
+            throw contextError('stale_ref', 'The viewport changed during capture.');
+          }
+          if (Math.abs((metrics.cssContentSize?.width || 0) - (documentRect?.width || 0)) > 20 ||
+              Math.abs((metrics.cssContentSize?.height || 0) - (documentRect?.height || 0)) > 20) {
+            throw contextError('stale_ref', 'The document size changed during capture.');
+          }
+        } else if (viewportFields.some(field => refreshed[field] !== viewport[field])) {
+          throw contextError('stale_ref', 'The viewport changed during capture.');
         }
         if (target) {
           const result = await this.command('DOM.getContentQuads', { backendNodeId: target.backendId });
@@ -3476,8 +3488,20 @@ class BrowserEngine {
       const markPopupInput = () => { if (popupInput) this.popupEvidence = popups; };
       const windowOpened = () => {
         if (popups.length >= 9) return undefined;
-        const matching = expectedTabUrl ? popups.filter(window => window.url === expectedTabUrl) : popups;
-        return matching.length === 1 ? matching[0] : undefined;
+        // Single newly opened tab during this click/Enter is unambiguously the popup even if it started at about:blank or 302-redirected (#F2).
+        if (popups.length === 1) return popups[0];
+        if (expectedTabUrl) {
+          const exact = popups.filter(w => w.url === expectedTabUrl);
+          if (exact.length === 1) return exact[0];
+          try {
+            const expHost = new URL(expectedTabUrl).hostname.toLowerCase().replace(/^www\./, '');
+            const byHost = popups.filter(w => {
+              try { return new URL(w.url).hostname.toLowerCase().replace(/^www\./, '') === expHost; } catch { return false; }
+            });
+            if (byHost.length === 1) return byHost[0];
+          } catch {}
+        }
+        return undefined;
       };
       const verifiedTab = () => Boolean(windowOpened());
       const finish = async (result) => {
@@ -3505,7 +3529,7 @@ class BrowserEngine {
           ...(result.pendingMutations?.length ? { pendingMutations: result.pendingMutations } : {}),
           ...(focusedBefore ? { scopedPreflight: true } : {}) };
         return { ...result, outcome, type,
-          ...(openedWindow ? { openedWindow, openedWindowId: openedWindow.id, openedWindowUrl: opened.url } : {}),
+          ...(openedWindow ? { openedWindow, openedWindowId: openedWindow.id, openedWindowUrl: openedWindow.url || opened.url } : {}),
           ...(openedDetail ? { openedDetail } : {}), ...(selection ? { selection } : {}),
           elapsedMs: Math.round(performance.now() - start) };
       };
@@ -4078,21 +4102,31 @@ class BrowserEngine {
           this.contents.navigationHistory.goBack();
         } else if (type === 'reload') {
           attempted = true;
+          const reloadRequestedAt = performance.now();
           const reloadWait = typeof this.contents.once === 'function' ? new Promise(resolve => {
             const timer = setTimeout(() => { cleanup(); resolve(); }, 5000);
             timer.unref?.();
             let startedNewLoad = false;
             const onStart = () => { startedNewLoad = true; };
-            const onFinish = () => { cleanup(); resolve(); };
+            const onFinish = () => {
+              if (startedNewLoad || performance.now() - reloadRequestedAt >= 100) {
+                cleanup();
+                resolve();
+              }
+            };
             const onStop = () => { if (startedNewLoad) { cleanup(); resolve(); } };
             const cleanup = () => {
               clearTimeout(timer);
               this.contents.off?.('did-start-loading', onStart);
+              this.contents.off?.('did-start-navigation', onStart);
+              this.contents.off?.('did-navigate', onStart);
               this.contents.off?.('did-finish-load', onFinish);
               this.contents.off?.('did-stop-loading', onStop);
             };
             this.contents.on?.('did-start-loading', onStart);
-            this.contents.once('did-finish-load', onFinish);
+            this.contents.on?.('did-start-navigation', onStart);
+            this.contents.on?.('did-navigate', onStart);
+            this.contents.on?.('did-finish-load', onFinish);
             this.contents.on?.('did-stop-loading', onStop);
           }) : null;
           this.contents.reload();
@@ -4154,15 +4188,32 @@ class BrowserEngine {
         }
         let version = this.signals.version;
         let after = await this.readCurrent(false, false, before.scopedFrameId);
-        // Settle brief blank/stale frame right after reload or SPA route transition (#B14).
-        if (type === 'reload' && !after.elements.length) {
-          const hydrateUntil = performance.now() + 2500;
-          while (!after.elements.length && performance.now() < hydrateUntil) {
-            await this.signals.wait(version, Math.min(350, hydrateUntil - performance.now()), signal).catch(() => {});
+        // Settle blank/loading frame right after reload or cross-document redirect (#B14 / #F6).
+        const readReadyState = async () => {
+          try {
+            const res = await this.command('Runtime.evaluate', { expression: 'document.readyState', returnByValue: true });
+            return res?.result?.value || 'complete';
+          } catch {
+            return 'complete';
+          }
+        };
+        const hasVisibleActionable = cur => cur.elements.some(e => ACTIONABLE.has(e.data.role) && e.data.inView !== false);
+        const needsHydrate = type === 'reload' || after.key !== before.key || (after.url !== before.url && !after.elements.length);
+        if (needsHydrate) {
+          let readyState = await readReadyState();
+          const hydrateStart = performance.now();
+          const maxHydrateMs = type === 'reload' ? 2200 : 1800;
+          const hydrateUntil = hydrateStart + maxHydrateMs;
+          while (performance.now() < hydrateUntil) {
+            const emptyOrLoading = !after.elements.length || readyState === 'loading' || (!after.title && hasPendingRead());
+            const missingActionable = !hasVisibleActionable(after) && (performance.now() - hydrateStart < (hasPendingRead() ? 1500 : 900));
+            if (!emptyOrLoading && !missingActionable) break;
+            await this.signals.wait(version, Math.min(200, hydrateUntil - performance.now()), signal).catch(() => {});
             version = this.signals.version;
             after = await this.readCurrent(false, false, before.scopedFrameId);
+            readyState = await readReadyState();
           }
-        } else if (after.url !== before.url && (!after.elements.length || (after.title === before.title && after.key === before.key))) {
+        } else if (after.url !== before.url && after.title === before.title && after.key === before.key) {
           await this.signals.wait(version, 350, signal).catch(() => {});
           version = this.signals.version;
           after = await this.readCurrent(false, false, before.scopedFrameId);

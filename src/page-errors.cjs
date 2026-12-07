@@ -92,6 +92,8 @@ function subscribeNetwork(contents, listener, onConsoleFallback) {
         if (params.requestId && req?.url) {
           requests.set(params.requestId, {
             method: req.method,
+            type: params.type,
+            url: req.url,
             initiatorOrigin: webUrl(params.documentURL)?.origin || webUrl(params.initiator?.url)?.origin || null,
           });
           if (requests.size > 256) requests.delete(requests.keys().next().value);
@@ -105,6 +107,20 @@ function subscribeNetwork(contents, listener, onConsoleFallback) {
             url: prev.url,
             method: params.request.method,
             initiatorOrigin: webUrl(params.documentURL)?.origin || webUrl(prev.url)?.origin,
+          });
+        }
+      } else if (method === 'Network.loadingFailed' && params.requestId) {
+        const meta = requests.get(params.requestId);
+        requests.delete(params.requestId);
+        const mapped = cdpResourceMap[params.type || meta?.type] || 'other';
+        if (meta && mapped === 'mainFrame' && !params.canceled) {
+          listener({
+            kind: 'network_error',
+            resourceType: 'mainFrame',
+            url: meta.url,
+            method: meta.method || 'GET',
+            errorText: String(params.errorText || 'net::ERR_FAILED').slice(0, 80),
+            initiatorOrigin: meta.initiatorOrigin || webUrl(contents.getURL())?.origin,
           });
         }
       } else if (method === 'Network.responseReceived') {
@@ -170,6 +186,10 @@ function opaqueRoute(state, path) {
   return createHmac('sha256', state.key).update(path).digest('hex').slice(0, 12);
 }
 
+function isBrowserErrorUrl(value) {
+  return typeof value === 'string' && /^chrome-error:\/\//i.test(value);
+}
+
 class PageErrorTap {
   constructor(contents, { ttlMs = TTL_MS } = {}) {
     this.contents = contents;
@@ -178,9 +198,16 @@ class PageErrorTap {
     this.onNavigate = (details, url, isInPlace, mainFrame) => {
       if ((details?.isMainFrame ?? mainFrame) === false) return;
       const state = this.current;
-      if (!state || (details?.isSameDocument ?? isInPlace) || !this.sameDocument(state, details?.url ?? url)) {
+      const navUrl = details?.url ?? url;
+      if (state && isBrowserErrorUrl(navUrl)) {
+        state.onErrorPage = true;
+        state.refreshing = false;
+        return;
+      }
+      if (!state || (details?.isSameDocument ?? isInPlace) || !this.sameDocument(state, navUrl)) {
         return this.stop();
       }
+      state.onErrorPage = false;
       state.rows.length = 0;
       state.first = state.cursor = this.sequence;
       state.refreshing = true;
@@ -192,13 +219,39 @@ class PageErrorTap {
     this.onCommit = (_event, url, status) => {
       const state = this.current;
       if (!state) return;
+      if (isBrowserErrorUrl(url)) {
+        state.onErrorPage = true;
+        state.refreshing = false;
+        return;
+      }
       if (!this.sameDocument(state, url)) return this.stop();
+      state.onErrorPage = false;
       if (!state.refreshing) return;
       state.refreshing = false;
       state.unsubscribe?.reinstallConsoleBridge?.();
       if (Number.isSafeInteger(status) && status >= 400 && status <= 599) {
         this.push(state, { kind: 'http', status, resourceType: 'mainFrame', routeId: opaqueRoute(state, webUrl(url).pathname) });
       }
+    };
+    this.onFailLoad = (_event, _code, reason, url, mainFrame) => {
+      const state = this.current;
+      if (!state || mainFrame === false) return;
+      const parsed = webUrl(url);
+      if (parsed && !this.sameDocument(state, parsed.href) && parsed.origin !== state.origin) return;
+      state.onErrorPage = true;
+      state.refreshing = false;
+      const errText = String(reason || 'net::ERR_FAILED').slice(0, 80);
+      const normErr = errText.replace(/^net::/i, '').toLowerCase();
+      const now = Date.now();
+      if (state.lastNetErrNorm === normErr && now - (state.lastNetErrAt || 0) < 250) return;
+      this.push(state, {
+        kind: 'network_error',
+        resourceType: 'mainFrame',
+        error: errText,
+        ...(parsed && { routeId: opaqueRoute(state, parsed.pathname) }),
+      });
+      state.lastNetErrNorm = normErr;
+      state.lastNetErrAt = now;
     };
     this.onLoadStopped = () => {
       const state = this.current;
@@ -249,6 +302,7 @@ class PageErrorTap {
     this.contents.on('did-start-navigation', this.onNavigate);
     this.contents.on('will-redirect', this.onRedirect);
     this.contents.on('did-navigate', this.onCommit);
+    this.contents.on('did-fail-load', this.onFailLoad);
     this.contents.on('did-stop-loading', this.onLoadStopped);
     this.contents.on('did-navigate-in-page', this.onNavigateInPage);
     this.contents.on('render-process-gone', this.onGone);
@@ -268,6 +322,7 @@ class PageErrorTap {
     this.contents.off('did-start-navigation', this.onNavigate);
     this.contents.off('will-redirect', this.onRedirect);
     this.contents.off('did-navigate', this.onCommit);
+    this.contents.off('did-fail-load', this.onFailLoad);
     this.contents.off('did-stop-loading', this.onLoadStopped);
     this.contents.off('did-navigate-in-page', this.onNavigateInPage);
     this.contents.off('render-process-gone', this.onGone);
@@ -282,7 +337,28 @@ class PageErrorTap {
   }
 
   onNetwork(state, details) {
-    if (this.current !== state || !Number.isSafeInteger(details.statusCode)) return;
+    if (this.current !== state) return;
+    if (details.kind === 'network_error' && details.resourceType === 'mainFrame') {
+      const url = webUrl(details.url);
+      if (url && !this.sameDocument(state, url.href) && url.origin !== state.origin) return;
+      state.onErrorPage = true;
+      state.refreshing = false;
+      const errText = String(details.errorText || 'net::ERR_FAILED').slice(0, 80);
+      const normErr = errText.replace(/^net::/i, '').toLowerCase();
+      const now = Date.now();
+      if (state.lastNetErrNorm === normErr && now - (state.lastNetErrAt || 0) < 250) return;
+      this.push(state, {
+        kind: 'network_error',
+        resourceType: 'mainFrame',
+        error: errText,
+        ...(methods.has(details.method) && { method: details.method }),
+        ...(url && { routeId: opaqueRoute(state, url.pathname) }),
+      });
+      state.lastNetErrNorm = normErr;
+      state.lastNetErrAt = now;
+      return;
+    }
+    if (!Number.isSafeInteger(details.statusCode)) return;
     if (details.resourceType === 'mainFrame') {
       if (details.statusCode >= 400 && details.statusCode <= 599) {
         const url = webUrl(details.url);
@@ -333,7 +409,10 @@ class PageErrorTap {
     if ((after !== undefined && (!Number.isSafeInteger(after) || after < 0)) ||
         !Number.isSafeInteger(limit) || limit < 1 || limit > MAX_READ) throw Error('Invalid page error cursor or row limit.');
     const state = this.current;
-    if (!state || this.contents.isDestroyed?.() || !this.sameDocument(state, this.contents.getURL())) return this.stop();
+    const liveUrl = this.contents.getURL?.();
+    if (!state || this.contents.isDestroyed?.() || (!isBrowserErrorUrl(liveUrl) && !this.sameDocument(state, liveUrl))) {
+      return this.stop();
+    }
     const previous = Math.max(state.first, Math.min(after, this.sequence));
     const rows = state.rows.filter(row => row.seq > previous).slice(0, limit);
     const next = rows.at(-1)?.seq ?? previous;

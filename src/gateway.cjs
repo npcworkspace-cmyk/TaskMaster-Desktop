@@ -10,7 +10,7 @@ const { SNAPSHOT_ACTIONS, RECEIPT_ACTIONS, projectBrowserResponse } = require('.
 const { MAX_UPLOAD_FILES, validUploadPaths } = require('./file-upload.cjs');
 const { coordinateTypes, usesCoordinates, validGesture } = require('./realtime-input.cjs');
 const { currentFocusActions, validFocusInput } = require('./focus-input.cjs');
-const { MAX_FORM_STEPS, validFormBatch } = require('./form-batch.cjs');
+const { MAX_FORM_STEPS, validFormBatch, validateFormBatchError } = require('./form-batch.cjs');
 const { MAX_READ: MAX_PAGE_ERRORS_READ } = require('./page-errors.cjs');
 const { MAX_IMAGE_SIDE, validViewportOptions } = require('./visual.cjs');
 const { validVerificationWatch } = require('./verification-watch.cjs');
@@ -414,7 +414,7 @@ async function startGateway({ dispatch, endpointFile = defaultEndpointFile(), on
           return;
         }
         if (steps.length > 1 && !validFormBatch(steps)) {
-          invalid('A multi-step batch only accepts exact named fill, selectOption and setChecked edits.');
+          invalid(validateFormBatchError(steps) || 'A multi-step batch requires valid fill, selectOption, setChecked, click, press, or waitFor steps.');
           return;
         }
         if (browserArgs.steps.some(step => step && (Object.hasOwn(step, 'files') || ['upload', 'uploadChooser', 'dropFiles'].includes(step.type)))) {

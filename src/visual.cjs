@@ -147,7 +147,7 @@ async function captureRegion({ engine, options = {} }) {
   const send = resolved.send ?? ((method, params) => engine.command(method, params));
   const dpr = Number.isFinite(resolved.dpr) && resolved.dpr >= 1 ? resolved.dpr : 1;
   let scale = Math.min(1, maxWidth / (dpr * rect.width), maxHeight / (dpr * rect.height));
-  const deadline = performance.now() + SCREENSHOT_TIMEOUT_MS;
+  const deadline = performance.now() + (fullPage ? 8000 : SCREENSHOT_TIMEOUT_MS);
   let tryParked = !fullPage && !options.annotate && !options.preferCDP && engine.presented === false && typeof engine.contents?.capturePage === 'function';
   let image;
   let somMarks;

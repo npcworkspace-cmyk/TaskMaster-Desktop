@@ -32,11 +32,29 @@ function extractionOptions(options) {
 }
 
 function readRows({ selector, fields, offset, limit }) {
-  const elements = document.querySelectorAll(selector);
+  const deepQueryAll = (root, sel, out = [], seen = new Set(), depth = 0) => {
+    if (!root || depth > 10) return out;
+    try {
+      for (const el of root.querySelectorAll(sel)) {
+        if (!seen.has(el)) { seen.add(el); out.push(el); }
+      }
+    } catch {}
+    const all = root.querySelectorAll ? root.querySelectorAll('*') : [];
+    for (const el of all) {
+      if (el.shadowRoot) deepQueryAll(el.shadowRoot, sel, out, seen, depth + 1);
+    }
+    return out;
+  };
+  const lightMatches = document.querySelectorAll(selector);
+  const elements = lightMatches.length ? Array.from(lightMatches) : deepQueryAll(document, selector);
   const normalize = value => String(value ?? '').replace(/\s+/g, ' ').trim().slice(0, 480);
   let used = 0;
   function field(root, spec) {
-    const el = spec.selector ? root.querySelector(spec.selector) : root;
+    let el = spec.selector ? root.querySelector(spec.selector) : root;
+    if (!el && spec.selector) {
+      if (root.shadowRoot) el = deepQueryAll(root.shadowRoot, spec.selector)[0] || null;
+      if (!el) el = deepQueryAll(root, spec.selector)[0] || null;
+    }
     if (!el) return spec.type === 'boolean' ? false : null;
     if (el.matches('input[type=file]')) {
       const attribute = spec.attribute?.toLowerCase();
@@ -90,12 +108,10 @@ function checkSelector(selector, state) {
   return state === 'hidden' ? !visible : visible;
 }
 
-// Selector-free Readability-style clean Markdown article extractor (#M8).
+// Selector-free Readability-style clean Markdown article extractor (#M8, pierces open Shadow DOM & <slot> #F8).
 function readArticle({ maxChars = 24000 } = {}) {
-  const skipTags = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'SVG', 'CANVAS', 'IFRAME', 'NAV', 'FOOTER', 'ASIDE', 'HEADER', 'FORM', 'BUTTON']);
-  const root = document.querySelector('article,main,[role="main"]') || document.body;
-  if (!root) return { mode: 'article', title: document.title || '', markdown: '', textLength: 0 };
-
+  const skipTags = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'SVG', 'CANVAS', 'IFRAME', 'NAV', 'FOOTER', 'ASIDE', 'HEADER', 'TEMPLATE', 'BUTTON', 'INPUT', 'TEXTAREA', 'SELECT']);
+  const inlineTags = new Set(['SPAN', 'A', 'STRONG', 'B', 'EM', 'I', 'SMALL', 'CODE', 'KBD', 'MARK', 'ABBR', 'TIME', 'SUB', 'SUP', 'LABEL']);
   const clean = s => String(s || '').replace(/\s+/g, ' ').trim();
   const safeHref = raw => {
     if (!raw) return '';
@@ -107,62 +123,156 @@ function readArticle({ maxChars = 24000 } = {}) {
       return /^https?:$/.test(u.protocol) && !u.username && !u.password ? u.href.slice(0, 512) : '';
     } catch { return ''; }
   };
+  const isHidden = el => {
+    if (!el || el.nodeType !== 1) return false;
+    if (el.matches?.('[hidden],[aria-hidden="true"]')) return true;
+    try {
+      const st = getComputedStyle(el);
+      if (st.display === 'none' || st.visibility === 'hidden') return true;
+    } catch {}
+    return false;
+  };
+  const composedChildren = el => {
+    if (!el) return [];
+    if (el.nodeType === 1 && el.tagName === 'SLOT' && typeof el.assignedNodes === 'function') {
+      const assigned = el.assignedNodes({ flatten: true });
+      return assigned.length ? assigned : Array.from(el.childNodes);
+    }
+    if (el.nodeType === 1 && el.shadowRoot) {
+      return Array.from(el.shadowRoot.childNodes);
+    }
+    return Array.from(el.childNodes || []);
+  };
+  const deepQueryFirst = (node, sel, depth = 0) => {
+    if (!node || depth > 8) return null;
+    try {
+      const direct = node.querySelector?.(sel);
+      if (direct) return direct;
+    } catch {}
+    const list = node.querySelectorAll ? node.querySelectorAll('*') : [];
+    for (const el of list) {
+      if (el.shadowRoot) {
+        const found = deepQueryFirst(el.shadowRoot, sel, depth + 1);
+        if (found) return found;
+      }
+    }
+    return null;
+  };
+  const root = document.querySelector('article,main,[role="main"]') || deepQueryFirst(document, 'article,main,[role="main"]') || document.body;
+  if (!root) return { mode: 'article', title: document.title || '', markdown: '', textLength: 0 };
+
+  const deepText = (node, { withLinks = false, seen = new Set(), depth = 0 } = {}) => {
+    if (!node || depth > 24 || seen.has(node)) return '';
+    seen.add(node);
+    if (node.nodeType === 3) return node.textContent || '';
+    if (node.nodeType !== 1) return '';
+    if (skipTags.has(node.tagName) || isHidden(node)) return '';
+    if (withLinks && node.tagName === 'A') {
+      const label = clean(deepText(node, { withLinks: false, seen: new Set(), depth: depth + 1 }));
+      const href = safeHref(node.getAttribute('href'));
+      return href && label ? `[${label}](${href})` : label;
+    }
+    const parts = [];
+    for (const child of composedChildren(node)) {
+      const t = deepText(child, { withLinks, seen, depth: depth + 1 });
+      if (t) parts.push(t);
+    }
+    return parts.join(parts.length > 1 && !inlineTags.has(node.tagName) ? ' ' : '');
+  };
+
+  const isPureInline = (el, depth = 0) => {
+    if (!el || el.nodeType !== 1 || depth > 6) return false;
+    if (!inlineTags.has(el.tagName) || el.shadowRoot) return false;
+    for (const c of el.children) {
+      if (!isPureInline(c, depth + 1)) return false;
+    }
+    return true;
+  };
 
   const blocks = [];
   let chars = 0;
   const push = line => {
-    const trimmed = line.trim();
+    const trimmed = clean(line);
     if (!trimmed || chars >= maxChars) return;
+    if (blocks.length && blocks[blocks.length - 1] === trimmed) return;
     blocks.push(trimmed);
     chars += trimmed.length + 2;
   };
 
-  function walk(node) {
-    if (!node || chars >= maxChars) return;
-    if (node.nodeType === 1) {
-      if (skipTags.has(node.tagName)) return;
-      if (node.matches?.('[hidden],[aria-hidden="true"]')) return;
-      const tag = node.tagName;
-      if (/^H[1-6]$/.test(tag)) {
-        const level = Number(tag[1]);
-        const txt = clean(node.innerText);
-        if (txt) push('#'.repeat(level) + ' ' + txt);
-        return;
-      }
-      if (tag === 'LI') {
-        const txt = clean(node.innerText);
-        if (txt) push('- ' + txt);
-        return;
-      }
-      if (tag === 'P' || tag === 'BLOCKQUOTE') {
-        const parts = [];
-        for (const child of node.childNodes) {
-          if (child.nodeType === 3) parts.push(child.textContent);
-          else if (child.nodeType === 1 && child.tagName === 'A') {
-            const label = clean(child.textContent);
-            const href = safeHref(child.getAttribute('href'));
-            parts.push(href && label ? `[${label}](${href})` : label);
-          } else if (child.nodeType === 1 && !skipTags.has(child.tagName)) {
-            parts.push(child.textContent);
-          }
-        }
-        const txt = clean(parts.join(''));
-        if (txt) push((tag === 'BLOCKQUOTE' ? '> ' : '') + txt);
-        return;
-      }
-      if (tag === 'A' && !node.closest('p,li,h1,h2,h3,h4,h5,h6')) {
-        const href = safeHref(node.getAttribute('href'));
-        const label = clean(node.textContent);
-        if (href && (href.startsWith('mailto:') || href.startsWith('tel:'))) {
-          push(`[${label || href}](${href})`);
-          return;
-        }
-      }
-      for (const child of node.children) walk(child);
+  const visited = new Set();
+  function walk(node, depth = 0) {
+    if (!node || chars >= maxChars || depth > 30 || visited.has(node)) return;
+    visited.add(node);
+    if (node.nodeType !== 1) return;
+    if (skipTags.has(node.tagName) || isHidden(node)) return;
+    const tag = node.tagName;
+    if (/^H[1-6]$/.test(tag)) {
+      const level = Number(tag[1]);
+      const txt = clean(deepText(node));
+      if (txt) push('#'.repeat(level) + ' ' + txt);
+      return;
     }
+    if (tag === 'LI' || node.getAttribute?.('role') === 'listitem') {
+      const txt = clean(deepText(node, { withLinks: true }));
+      if (txt) push('- ' + txt);
+      return;
+    }
+    if (tag === 'P' || tag === 'BLOCKQUOTE') {
+      const txt = clean(deepText(node, { withLinks: true }));
+      if (txt) push((tag === 'BLOCKQUOTE' ? '> ' : '') + txt);
+      return;
+    }
+    if (tag === 'A' && !node.closest?.('p,li,h1,h2,h3,h4,h5,h6')) {
+      const href = safeHref(node.getAttribute('href'));
+      const label = clean(deepText(node));
+      if (href && (href.startsWith('mailto:') || href.startsWith('tel:'))) {
+        push(`[${label || href}](${href})`);
+        return;
+      }
+    }
+
+    const children = composedChildren(node);
+    let inlineBuf = [];
+    const flushInline = () => {
+      if (!inlineBuf.length) return;
+      const joined = clean(inlineBuf.join(' '));
+      inlineBuf = [];
+      if (joined) push(joined);
+    };
+
+    for (const child of children) {
+      if (chars >= maxChars) break;
+      if (child.nodeType === 3) {
+        const t = clean(child.textContent);
+        if (t) inlineBuf.push(t);
+        continue;
+      }
+      if (child.nodeType !== 1) continue;
+      if (skipTags.has(child.tagName) || isHidden(child)) continue;
+      if (isPureInline(child)) {
+        visited.add(child);
+        if (child.tagName === 'A') {
+          const href = safeHref(child.getAttribute('href'));
+          const label = clean(deepText(child));
+          if (href && (href.startsWith('mailto:') || href.startsWith('tel:'))) {
+            inlineBuf.push(`[${label || href}](${href})`);
+          } else if (label) {
+            inlineBuf.push(label);
+          }
+        } else {
+          const t = clean(deepText(child, { withLinks: true }));
+          if (t) inlineBuf.push(t);
+        }
+        continue;
+      }
+      flushInline();
+      walk(child, depth + 1);
+    }
+    flushInline();
   }
+
   walk(root);
-  const markdown = (blocks.length ? blocks.join('\n\n') : clean(root.innerText)).slice(0, maxChars);
+  const markdown = (blocks.length ? blocks.join('\n\n') : clean(deepText(root))).slice(0, maxChars);
   return {
     mode: 'article',
     title: clean(document.title).slice(0, 300),

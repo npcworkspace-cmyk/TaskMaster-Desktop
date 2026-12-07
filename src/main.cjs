@@ -639,7 +639,8 @@ function publicWindow(entry) {
     ...(entry.privateLogin && { privateLogin: true }),
     status: browserDialog ? 'dialog' : humanLock ? 'locked' : status,
     ...(boundTaskId && { taskId: boundTaskId }),
-    task: task || boundTaskId,
+    task: boundTaskId || task || '',
+    ...(entry.lastActionFeedback && { lastActionFeedback: entry.lastActionFeedback }),
     download, navigation,
     ...(browserDialog && { dialog: browserDialog }),
   };
@@ -695,9 +696,19 @@ function wireInstancePopups(conn, profileId, provider) {
   wiredConnections.add(conn);
 
   conn.on('target-created', async info => {
-    if (quitting || !info?.targetId || !info.openerId) return;
+    if (quitting || !info?.targetId) return;
     if (targetToWindow.has(info.targetId)) return;
-    const openerEntry = targetToWindow.get(info.openerId);
+    let openerEntry = info.openerId ? targetToWindow.get(info.openerId) : undefined;
+    // BitBrowser & rel="noopener" cross-site target="_blank" tabs often omit info.openerId (#F2):
+    // match the unique window in the same profile actively dispatching a popup-capable click/Enter when not created by openTab().
+    if (!openerEntry && !conn.creatingTargets) {
+      const candidates = [...windows.values()].filter(e =>
+        e.profileId === profileId &&
+        !e.closingTab &&
+        !e.temporaryProfile?.closing &&
+        Boolean(e.engine?.popupEvidence));
+      if (candidates.length === 1) openerEntry = candidates[0];
+    }
     if (!openerEntry || windows.get(openerEntry.id) !== openerEntry) return;
     if (openerEntry.closingTab || profileChanges.has(openerEntry.profileId)) return;
     if (openerEntry.temporaryProfile?.closing) return;
@@ -711,7 +722,7 @@ function wireInstancePopups(conn, profileId, provider) {
         profileId: openerEntry.profileId,
         provider,
         offscreen: openerEntry.offscreen,
-        taskScope: openerEntry.taskScope,
+        taskScope: triggeredBy || openerEntry.taskScope,
         familyId: openerEntry.familyId,
         openedForJob: openerEntry.activeJobId || openerEntry.openedForJob,
         temporaryProfile: openerEntry.temporaryProfile,
@@ -720,15 +731,22 @@ function wireInstancePopups(conn, profileId, provider) {
       });
       openerEntry.engine.openedWindow({ id: child.id, url: info.url || 'about:blank' }, {
         read: async () => {
-          const signal = AbortSignal.timeout(400);
+          const signal = AbortSignal.timeout(1200);
           while (!signal.aborted && !childPage.isDestroyed() &&
             (childPage.isLoadingMainFrame() || childPage.getURL() === 'about:blank')) {
             await once(childPage, 'did-stop-loading', { signal }).catch(() => undefined);
           }
           if (windows.get(child.id) !== child || childPage.isDestroyed()) return undefined;
+          await childPage.refreshTitle?.().catch(() => {});
           const loaded = childPage.getURL();
           const title = childPage.getTitle() || child.title;
-          return { id: child.id, url: loaded && loaded !== 'about:blank' ? loaded : (info.url || 'about:blank'), title };
+          const childTaskId = (triggeredBy || child.taskScope)?.taskId;
+          return {
+            id: child.id,
+            url: loaded && loaded !== 'about:blank' ? loaded : (info.url || 'about:blank'),
+            title,
+            ...(childTaskId ? { taskId: childTaskId } : {}),
+          };
         },
         claim: () => {
           if (triggeredBy && !child.temporaryProfile && windows.get(child.id) === child) {
@@ -819,6 +837,9 @@ function attachPageEntry({
 
   page.on('did-navigate', (_event, url, status) => {
     if (status === 429) navigationAdmission.backOff(profileId, url);
+    if (Number.isInteger(status) && status >= 200 && status < 400 && entry.navigation?.error) {
+      report(entry, { navigation: undefined });
+    }
     updated();
     logWindowEvent(entry, 'tab.navigate', 'completed');
   });
@@ -832,8 +853,19 @@ function attachPageEntry({
   });
 
   page.on('did-finish-load', () => {
-    if (entry.navigation?.loading) report(entry, { navigation: undefined });
+    if (entry.navigation?.loading || entry.navigation?.error) report(entry, { navigation: undefined });
+    const liveTitle = page.getTitle();
+    if (liveTitle && liveTitle !== entry.title) report(entry, { title: liveTitle });
     updated();
+  });
+
+  page.on('did-stop-loading', () => {
+    const liveUrl = page.getURL();
+    if (entry.navigation?.error && liveUrl && /^https?:\/\//i.test(liveUrl) && !page.isLoadingMainFrame?.()) {
+      report(entry, { navigation: undefined });
+    }
+    const liveTitle = page.getTitle();
+    if (liveTitle && liveTitle !== entry.title) report(entry, { title: liveTitle });
   });
 
   page.on('download-will-begin', () => {
@@ -2057,6 +2089,13 @@ async function dispatchBrowser(action, args, source, client) {
         await fillOne(args.usernameRef, 'username', loginName);
         await fillOne(args.passwordRef, 'password', found.password);
         await fillOne(args.totpRef, 'totp', totp?.code);
+        // Settle reactive form validation (e.g. unlocking disabled Log In button) before capturing final revision (#F13).
+        await new Promise(r => setTimeout(r, 140));
+        await winEntry.page.sendCommand?.('Runtime.evaluate', {
+          expression: 'new Promise(r => requestAnimationFrame(() => requestAnimationFrame(() => r(true))))',
+          awaitPromise: true,
+          returnByValue: true,
+        }).catch(() => {});
         const afterSnap = await winEntry.engine.observe({ scope: 'visible' }).catch(() => null);
         return {
           ok: filled.length > 0,
@@ -2077,6 +2116,13 @@ async function dispatchBrowser(action, args, source, client) {
         totpCode: totp?.code || '',
       })})` };
       const fillRes = await winEntry.page.executeJavaScriptInIsolatedWorld(1024, [script]);
+      // Settle reactive form validation before capturing final revision (#F13).
+      await new Promise(r => setTimeout(r, 140));
+      await winEntry.page.sendCommand?.('Runtime.evaluate', {
+        expression: 'new Promise(r => requestAnimationFrame(() => requestAnimationFrame(() => r(true))))',
+        awaitPromise: true,
+        returnByValue: true,
+      }).catch(() => {});
       const afterSnap = await winEntry.engine.observe({ scope: 'visible' }).catch(() => null);
       return {
         ok: Boolean(fillRes?.ok),
@@ -2416,7 +2462,21 @@ async function dispatchWindowAction(action, args, source, client, sessionId, ent
     return callback();
   });
 
-  if (action === 'status') return { ...(source === 'human' ? publicWindow(entry) : agentWindow(entry)), jobs: allJobs(args.id) };
+  if (action === 'status') {
+    if (!entry.privateLogin && entry.page && !entry.page.isDestroyed?.()) {
+      await entry.page.refreshTitle?.().catch(() => {});
+      const liveUrl = entry.page.getURL?.();
+      const liveTitle = entry.page.getTitle?.();
+      const patch = {};
+      if (liveUrl && liveUrl !== entry.url) patch.url = liveUrl;
+      if (liveTitle && liveTitle !== entry.title) patch.title = liveTitle;
+      if (entry.navigation?.error && liveUrl && /^https?:\/\//i.test(liveUrl) && !entry.page.isLoadingMainFrame?.()) {
+        if (liveTitle || entry.navigation.url !== liveUrl) patch.navigation = undefined;
+      }
+      if (Object.keys(patch).length) report(entry, patch);
+    }
+    return { ...(source === 'human' ? publicWindow(entry) : agentWindow(entry)), jobs: allJobs(args.id) };
+  }
   if (action === 'scriptVersions') return jobs.scriptVersions(entry.id);
   if (action === 'requestVerification') {
     if (entry.handoff.verification) return { ready: false, after: entry.handoff.revision, verification: entry.handoff.verification };
@@ -2583,10 +2643,26 @@ async function dispatchWindowAction(action, args, source, client, sessionId, ent
     });
   }
   if (action === 'capture') {
-    return readPage(() => entry.engine.enqueue(() => captureRegion({
-      engine: entry.engine,
-      options: { ...args, preferCDP: true },
-    })));
+    const prevCapture = entry.captureQueue || Promise.resolve();
+    const runCapture = prevCapture.catch(() => {}).then(() =>
+      readPage(() => entry.engine.enqueue(async () => {
+        const res = await captureRegion({
+          engine: entry.engine,
+          options: { ...args, preferCDP: true },
+        });
+        if (args.fullPage === true) {
+          // Wait one animation frame after captureBeyondViewport so concurrent captures never see transient layout shift (#F12).
+          await entry.engine.command('Runtime.evaluate', {
+            expression: 'new Promise(r => requestAnimationFrame(() => r(true)))',
+            awaitPromise: true,
+            returnByValue: true,
+          }).catch(() => null);
+        }
+        return res;
+      })),
+    );
+    entry.captureQueue = runCapture.catch(() => {});
+    return runCapture;
   }
   if (action !== 'act' && action !== 'batch' && action !== 'setViewport') throw Error('未知浏览器指令。');
 
@@ -2637,7 +2713,7 @@ async function dispatchWindowAction(action, args, source, client, sessionId, ent
     }
     report(entry, {
       status: result?.ok === false ? 'failed' : 'ready',
-      task: result?.error || (typeof result?.feedback === 'string' ? result.feedback : ''),
+      lastActionFeedback: result?.error || (typeof result?.feedback === 'string' ? result.feedback : ''),
     });
     const landedUrl = (act.type === 'navigate' ? entry.view.webContents.getURL() : result?.diff?.urlChanged) || '';
     const matchedSkill = landedUrl ? siteSkills?.matchUrl(landedUrl) : null;

@@ -26,11 +26,14 @@ function projectSnapshot(snapshot) {
   return { ...snapshot, elements, dialogs, visualSpace };
 }
 
-function projectReceipt(receipt, receiptOnly = false) {
+function projectReceipt(receipt, receiptOnly = false, { allowExistingDialog = false } = {}) {
   if (!receipt?.snapshot) return receipt;
   const { snapshot, ...result } = receipt;
+  const hasBlockingDialog = allowExistingDialog
+    ? Boolean(result.diff?.addedDialogs?.length)
+    : Boolean(snapshot.dialogs?.length);
   if (receiptOnly && result.ok === true && result.verified === true && !result.blocker &&
-      !snapshot.ambiguous && !snapshot.dialogs?.length && typeof snapshot.revision === 'string') {
+      !snapshot.ambiguous && !hasBlockingDialog && typeof snapshot.revision === 'string') {
     const { title, url, revision, source, truncated } = snapshot;
     return { ...result, page: { title, url, revision, source, truncated } };
   }
@@ -42,7 +45,13 @@ function projectBrowserResponse(action, result, geometry, receiptOnly) {
   if (action === 'observe' || action === 'find') return projectSnapshot(result);
   if (RECEIPT_ACTIONS.has(action)) return projectReceipt(result, receiptOnly);
   if (action === 'batch' && Array.isArray(result?.results)) {
-    return { ...result, results: result.results.map(receipt => projectReceipt(receipt, result.microBatch === true)) };
+    const lastIdx = result.results.length - 1;
+    return {
+      ...result,
+      results: result.results.map((receipt, idx) =>
+        projectReceipt(receipt, result.microBatch === true && idx < lastIdx, { allowExistingDialog: result.microBatch === true }),
+      ),
+    };
   }
   return result;
 }

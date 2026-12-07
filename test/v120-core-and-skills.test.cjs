@@ -14,10 +14,14 @@ const { spawn } = require('node:child_process');
 const { BrowserEngine } = require('../src/browser.cjs');
 const { captureRegion } = require('../src/visual.cjs');
 const { projectBrowserResponse } = require('../src/browser-response.cjs');
+const { createFailureDiagnostics, captureFailureImage } = require('../src/failure-diagnostics.cjs');
+const { PageErrorTap } = require('../src/page-errors.cjs');
+const { validateFormBatchError } = require('../src/form-batch.cjs');
 const { NativeChromeProvider } = require('../src/chrome-runtime.cjs');
 const { BitBrowserProvider } = require('../src/bitbrowser-provider.cjs');
 const {
   generateTotp,
+  validateTotpSecret,
   loadProfileCredentials,
   normalizeOrigin,
   originMatchScore,
@@ -1044,6 +1048,275 @@ test('v1.2.2 #R1-#R8 regression suite: high-DPI viewport reset, RTE consume-and-
         `#R5: SPA click must wait for new route title instead of returning old title: ${JSON.stringify({ url: spaClick.snapshot.url, title: spaClick.snapshot.title })}`);
       assert.ok(spaClick.snapshot.elements.some(e => e.name === 'Allow people to follow you'),
         '#R5: SPA click snapshot must include new route DOM controls');
+    } finally {
+      await chrome.shutdownAll().catch(() => {});
+      server.close();
+    }
+  } finally {
+    await fsp.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('v1.2.3 #F1-#F14 deep audit suite: strict Base32 TOTP, Shadow DOM article extract, gallery/video uploadChooser, reload hydration, CDP failure diagnostic image, chrome-error pageErrors, modal batch projection & role error, noopener 302 openedWindow', async () => {
+  const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'tm-v123-f1f14-'));
+  const imgA = path.join(tmpDir, 'avatar_1.png');
+  const imgB = path.join(tmpDir, 'post_image.jpg');
+  const vidMp4 = path.join(tmpDir, 'post_video.mp4');
+  await fsp.writeFile(imgA, Buffer.from([137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13]));
+  await fsp.writeFile(imgB, Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0, 16, 74, 70, 73, 70, 0, 1, 1, 0, 0, 1, 0, 1, 0, 0, 0xff, 0xd9]));
+  await fsp.writeFile(vidMp4, Buffer.from([0, 0, 0, 24, 0x66, 0x74, 0x79, 0x70, 0x69, 0x73, 0x6f, 0x6d, 0, 0, 0, 1]));
+
+  try {
+    // #F4: Strict Base32 validation rejects non-Base32 garbage & never emits fake TOTP codes
+    assert.equal(validateTotpSecret('JBSWY3DPEHPK3PXP'), true);
+    assert.equal(validateTotpSecret('jbsw y3dp ehpk 3pxp'), true);
+    assert.equal(validateTotpSecret('otpauth://totp/Reddit:u?secret=JBSWY3DPEHPK3PXP'), true);
+    for (const bad of ['!!!not-base32!!!', '123456', 'JBSWY3DP0189XXXX', 'SHORTBASE32', 'JBSW-Y3DP-EHPK-3PXP', 'otpauth://totp/x?secret=!!!bad!!!']) {
+      assert.equal(validateTotpSecret(bad), false, `#F4: must reject invalid TOTP secret "${bad}"`);
+      assert.equal(generateTotp(bad), null, `#F4: generateTotp must return null for "${bad}"`);
+    }
+    const vault = await loadProfileCredentials(path.join(tmpDir, 'creds.json'), null);
+    await assert.rejects(
+      () => vault.save('p-f4', { origin: 'https://www.reddit.com', username: 'u', totpSecret: '!!!not-base32!!!' }),
+      { code: 'invalid_totp_secret' },
+    );
+
+    // #F14.2: Precise match.role error message & compact intermediate modal batch projection
+    const roleErr = validateFormBatchError([
+      { type: 'fill', match: { name: 'Title', role: 'textbox' }, text: 'Hello' },
+      { type: 'click', match: { name: 'Toggle Item', role: 'menuitemcheckbox' } },
+    ]);
+    assert.match(roleErr, /Unsupported match\.role "menuitemcheckbox" for click in batch/i);
+
+    const modalBatchRaw = {
+      microBatch: true,
+      ok: true,
+      verified: true,
+      completed: 3,
+      requested: 3,
+      results: [
+        { ok: true, verified: true, snapshot: { title: 'Modal', url: 'https://example.com', revision: 'r1', source: 'chromium-standard', truncated: false, dialogs: [{ ref: 'e1' }], elements: Array.from({ length: 45 }, (_, i) => ({ ref: `e${i}` })) } },
+        { ok: true, verified: true, snapshot: { title: 'Modal', url: 'https://example.com', revision: 'r2', source: 'chromium-standard', truncated: false, dialogs: [{ ref: 'e1' }], elements: Array.from({ length: 45 }, (_, i) => ({ ref: `e${i}` })) } },
+        { ok: true, verified: true, snapshot: { title: 'Modal', url: 'https://example.com', revision: 'r3', source: 'chromium-standard', truncated: false, dialogs: [{ ref: 'e1' }], elements: Array.from({ length: 45 }, (_, i) => ({ ref: `e${i}` })) } },
+      ],
+    };
+    const projectedBatch = projectBrowserResponse('batch', modalBatchRaw, false, false);
+    assert.equal(projectedBatch.results[0].snapshot, undefined, '#F14.2: intermediate modal step 0 must compact to page summary');
+    assert.equal(projectedBatch.results[0].page.revision, 'r1');
+    assert.equal(projectedBatch.results[1].snapshot, undefined, '#F14.2: intermediate modal step 1 must compact to page summary');
+    assert.ok(Array.isArray(projectedBatch.results[2].snapshot?.elements), '#F14.2: final step keeps full snapshot');
+
+    // #F14.1: PageErrorTap preserves chrome-error://chromewebdata/ and records Document Network.loadingFailed
+    const { EventEmitter } = require('node:events');
+    const mockDebugger = new EventEmitter();
+    mockDebugger.isAttached = () => true;
+    mockDebugger.sendCommand = async () => ({});
+    const mockPage = Object.assign(new EventEmitter(), {
+      id: 99,
+      url: 'https://reddit.example/settings',
+      getURL() { return this.url; },
+      debugger: mockDebugger,
+    });
+    const tap = new PageErrorTap(mockPage);
+    try {
+      assert.equal(tap.start().active, true);
+      mockPage.emit('did-start-navigation', { url: mockPage.url, isMainFrame: true, isSameDocument: false });
+      mockDebugger.emit('message', {}, 'Network.requestWillBeSent', {
+        requestId: 'req-doc-1', type: 'Document', documentURL: mockPage.url,
+        request: { url: mockPage.url, method: 'GET' },
+      }, '');
+      mockDebugger.emit('message', {}, 'Network.loadingFailed', {
+        requestId: 'req-doc-1', type: 'Document', canceled: false, errorText: 'net::ERR_PROXY_CONNECTION_FAILED',
+      }, '');
+      mockPage.url = 'chrome-error://chromewebdata/';
+      mockPage.emit('did-navigate', {}, 'chrome-error://chromewebdata/', 0);
+      const errRead = tap.read(0);
+      assert.equal(errRead.active, true, '#F14.1: stream must remain active on chrome-error://');
+      assert.equal(errRead.rows.length, 1);
+      assert.equal(errRead.rows[0].kind, 'network_error');
+      assert.equal(errRead.rows[0].error, 'net::ERR_PROXY_CONNECTION_FAILED');
+    } finally {
+      tap.stop();
+    }
+
+    // Real Chrome 158 tests: #F1 (multi-file Gallery + MP4), #F2 (noopener + 302 openedWindow), #F6 (reload hydration), #F8 (Shadow DOM article), #F9 (CDP failure diagnostic image)
+    const server = http.createServer((req, res) => {
+      if (req.url === '/redirect-ads') {
+        res.writeHead(302, { Location: '/ads/register?utm=tmd' });
+        res.end();
+        return;
+      }
+      if (req.url === '/ads/register?utm=tmd') {
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+        res.end('<!doctype html><html><head><title>Reddit Ads Register</title></head><body><h1>Advertise on Reddit</h1></body></html>');
+        return;
+      }
+      if (req.url === '/public-docs') {
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+        res.end(`<!doctype html><html><head><title>Example Domains Help</title></head><body>
+          <form role="search"><input type="search" placeholder="Search docs"></form>
+          <h1>Example Domains</h1>
+          <p>This domain is for use in illustrative examples in documents.</p>
+          <button id="disabledBtn" disabled>Cannot Click</button>
+        </body></html>`);
+        return;
+      }
+      if (req.url === '/settings/preferences') {
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+        res.end(`<!doctype html><html><head><title>Reddit Settings - Preferences</title></head><body>
+          <nav>Top Nav Should Be Stripped</nav>
+          <main>
+            <h1>Settings</h1>
+            <div id="settingsHost"></div>
+          </main>
+          <script>
+            // Simulate delayed Shadow DOM hydration after reload (#F6) + nested Shadow DOM / <slot> article content (#F8)
+            setTimeout(() => {
+              const host = document.getElementById('settingsHost');
+              const sr = host.attachShadow({ mode: 'open' });
+              sr.innerHTML = \`
+                <section>
+                  <h2>Language</h2>
+                  <div class="row"><span>Display language</span><span>English</span></div>
+                  <h2>Content</h2>
+                  <div class="row"><span>Show mature content</span><span>See NSFW posts in your feeds</span></div>
+                  <h2>Accessibility</h2>
+                  <slot></slot>
+                  <button id="hydratedBtn">Save Preferences</button>
+                </section>
+              \`;
+              const slotted = document.createElement('p');
+              slotted.textContent = 'Reduce Motion animations in feed';
+              host.appendChild(slotted);
+            }, 180);
+          </script>
+        </body></html>`);
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.end(`<!doctype html><html><head><title>Submit Media & Popup</title></head><body>
+        <main>
+          <h1>Create Post</h1>
+          <div id="mediaUploader"></div>
+          <a id="adsLink" href="/redirect-ads" target="_blank" rel="noopener">Advertise on Reddit</a>
+        </main>
+        <script>
+          const upHost = document.getElementById('mediaUploader');
+          const sr = upHost.attachShadow({ mode: 'open' });
+          sr.innerHTML = \`
+            <button id="addMediaBtn" type="button">Add images or video</button>
+            <input id="mediaInput" type="file" multiple accept="image/*,video/*" style="display:none">
+            <div id="preview"></div>
+          \`;
+          const btn = sr.getElementById('addMediaBtn');
+          const inp = sr.getElementById('mediaInput');
+          const preview = sr.getElementById('preview');
+          btn.addEventListener('click', () => inp.click());
+          inp.addEventListener('change', e => {
+            const names = Array.from(e.target.files || []).map(f => f.name);
+            if (!names.length) return;
+            window.__lastUploaded = names;
+            preview.innerHTML = names.length > 1
+              ? '<div>Gallery: Page 1 / Page ' + names.length + ' (' + names.join(', ') + ')</div>'
+              : '<div>Media Ready: ' + names[0] + '</div>';
+            // Consume-and-clear exactly like Reddit Shreddit RTE & Gallery/Video uploader (#F1)
+            e.target.value = '';
+          });
+        </script>
+      </body></html>`);
+    });
+    await new Promise(r => server.listen(0, '127.0.0.1', r));
+    const baseUrl = `http://127.0.0.1:${server.address().port}`;
+    const chrome = new NativeChromeProvider({ userDataRoot: tmpDir });
+    try {
+      const { instance, page } = await chrome.openTab('v123-f', { url: `${baseUrl}/`, launchMode: 'headless' });
+      const engine = new BrowserEngine({ view: { webContents: page }, id: 'v123-tab' });
+
+      // #F1: Gallery (2 images) + MP4 Video uploadChooser on consume-and-clear Shadow DOM uploader
+      const obs0 = await engine.observe({ scope: 'visible' });
+      const addMediaBtn = obs0.elements.find(e => e.name === 'Add images or video');
+      assert.ok(addMediaBtn);
+      const galRes = await engine.act({ type: 'uploadChooser', ref: addMediaBtn.ref, revision: obs0.revision, files: [imgA, imgB] });
+      assert.equal(galRes.ok, true, `#F1 gallery uploadChooser must succeed: ${JSON.stringify(galRes)}`);
+      assert.equal(galRes.verified, true);
+      assert.equal(galRes.upload?.consumedByPage, true);
+      assert.equal(galRes.upload?.files?.length, 2);
+
+      const obs1 = await engine.observe({ scope: 'visible' });
+      const addMediaBtn2 = obs1.elements.find(e => e.name === 'Add images or video');
+      const vidRes = await engine.act({ type: 'uploadChooser', ref: addMediaBtn2.ref, revision: obs1.revision, files: [vidMp4] });
+      assert.equal(vidRes.ok, true, `#F1 video uploadChooser must succeed: ${JSON.stringify(vidRes)}`);
+      assert.equal(vidRes.verified, true);
+      assert.equal(vidRes.upload?.consumedByPage, true);
+      assert.equal(vidRes.upload?.files?.[0]?.name, 'post_video.mp4');
+
+      // #F2: rel="noopener" target="_blank" link that 302-redirects to /ads/register
+      const onPopupTarget = async info => {
+        if (!info?.targetId || info.targetId === page.targetId || instance.conn.creatingTargets) return;
+        if (!engine.popupEvidence) return;
+        const childPage = await instance.conn.attachTarget(info).catch(() => null);
+        if (!childPage) return;
+        engine.openedWindow({ id: 'child-ads-tab', url: info.url || 'about:blank' }, {
+          read: async () => {
+            const end = Date.now() + 1200;
+            while (Date.now() < end && (childPage.isLoadingMainFrame() || childPage.getURL() === 'about:blank')) {
+              await new Promise(r => setTimeout(r, 40));
+            }
+            await childPage.refreshTitle?.().catch(() => {});
+            return { id: 'child-ads-tab', url: childPage.getURL(), title: childPage.getTitle(), taskId: 't-f2' };
+          },
+        });
+      };
+      instance.conn.on('target-created', onPopupTarget);
+      try {
+        const obsPopup = await engine.observe({ scope: 'visible' });
+        const adsLink = obsPopup.elements.find(e => e.name === 'Advertise on Reddit');
+        assert.ok(adsLink);
+        const popRes = await engine.act({
+          type: 'click',
+          ref: adsLink.ref,
+          revision: obsPopup.revision,
+          waitFor: { openedWindow: true, timeoutMs: 3000 },
+        });
+        assert.equal(popRes.ok, true);
+        assert.equal(popRes.verified, true, `#F2: waitFor.openedWindow must match 302-redirected noopener tab: ${JSON.stringify(popRes)}`);
+        assert.equal(popRes.openedWindow?.id, 'child-ads-tab');
+        assert.match(popRes.openedWindow?.url || '', /\/ads\/register\?utm=tmd$/);
+        assert.equal(popRes.openedWindow?.taskId, 't-f2');
+      } finally {
+        instance.conn.off('target-created', onPopupTarget);
+      }
+
+      // #F6 & #F8: Delayed Shadow DOM hydration on reload + browser_extract(mode: "article") piercing Shadow DOM & <slot>
+      await page.loadURL(`${baseUrl}/settings/preferences`);
+      const relRes = await engine.act({ type: 'reload' });
+      assert.equal(relRes.ok, true);
+      assert.ok(relRes.snapshot.elements.some(e => e.name === 'Save Preferences'),
+        `#F6: reload must wait for hydrated elements instead of empty snapshot: ${JSON.stringify(relRes.snapshot.elements)}`);
+      const article = await engine.extract({ mode: 'article' });
+      assert.equal(article.mode, 'article');
+      assert.match(article.markdown, /Display language/, '#F8: article extract must pierce open Shadow DOM');
+      assert.match(article.markdown, /Show mature content/, '#F8: article extract must include Shadow DOM setting items');
+      assert.match(article.markdown, /Reduce Motion animations in feed/, '#F8: article extract must traverse <slot> assignedNodes');
+      assert.equal(article.markdown.includes('Top Nav Should Be Stripped'), false, '#F8: <nav> must still be stripped');
+
+      // #F9: captureFailureImage on real CdpPageAdapter (no Electron capturePage) captures JPEG on public doc page & omits /settings/
+      const diagStore = createFailureDiagnostics();
+      const settingsCap = captureFailureImage({ view: { webContents: page }, engine }, 'click');
+      assert.equal(settingsCap, undefined, '#F9: /settings/preferences must remain omitted as sensitive URL');
+
+      await page.loadURL(`${baseUrl}/public-docs`);
+      const pubObs = await engine.observe({ scope: 'visible' });
+      const pubCap = captureFailureImage({ view: { webContents: page }, engine }, 'click');
+      assert.equal(typeof pubCap, 'function', '#F9: public docs page must be eligible for diagnostic image');
+      const diagRec = diagStore.failure('scope-f9', { capture: pubCap });
+      assert.equal(diagRec.screenshot, 'pending');
+      const readDiag = await diagStore.read(diagRec.id, true);
+      assert.equal(readDiag.screenshot, 'available', `#F9: public docs page must capture JPEG via CDP fallback: ${JSON.stringify(readDiag)}`);
+      assert.equal(readDiag.image?.mimeType, 'image/jpeg');
+      assert.ok(readDiag.image?.bytes > 500 && readDiag.image?.width > 0);
+      diagStore.clear();
+      assert.ok(pubObs.elements.length > 0);
     } finally {
       await chrome.shutdownAll().catch(() => {});
       server.close();

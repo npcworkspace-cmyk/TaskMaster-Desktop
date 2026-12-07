@@ -4,18 +4,28 @@ const { createHmac, randomUUID } = require('node:crypto');
 const { openProfileData } = require('./profile-data.cjs');
 
 const BASE32_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
+const STRICT_BASE32_PADDED_RE = /^[A-Z2-7]{16,128}=*$/;
+
+function normalizeBase32Strict(raw) {
+  const compact = String(raw || '').replace(/\s+/g, '').toUpperCase();
+  if (!compact || !STRICT_BASE32_PADDED_RE.test(compact)) return null;
+  const unpadded = compact.replace(/=+$/, '');
+  const padLen = compact.length - unpadded.length;
+  // Trailing '=' padding (when present) must be RFC 4648 valid (total length multiple of 8, max 6 pads).
+  if (padLen > 0 && (padLen > 6 || compact.length % 8 !== 0)) return null;
+  if (unpadded.length < 16 || unpadded.length > 128) return null;
+  return unpadded;
+}
 
 function decodeBase32(raw) {
-  const cleaned = String(raw || '')
-    .toUpperCase()
-    .replace(/[^A-Z2-7]/g, '');
+  const cleaned = normalizeBase32Strict(raw);
   if (!cleaned) return null;
   let bits = 0;
   let value = 0;
   const bytes = [];
   for (const ch of cleaned) {
     const idx = BASE32_ALPHABET.indexOf(ch);
-    if (idx < 0) continue;
+    if (idx < 0) return null;
     value = (value << 5) | idx;
     bits += 5;
     if (bits >= 8) {
@@ -47,7 +57,12 @@ function parseTotpSpec(raw) {
       return { secret: '', step: 30, digits: 6, algorithm: 'sha1' };
     }
   }
-  return { secret: text.replace(/[\s-]+/g, '').toUpperCase(), step: 30, digits: 6, algorithm: 'sha1' };
+  return { secret: text.replace(/\s+/g, '').toUpperCase(), step: 30, digits: 6, algorithm: 'sha1' };
+}
+
+function validateTotpSecret(raw) {
+  const spec = parseTotpSpec(raw);
+  return Boolean(spec.secret && normalizeBase32Strict(spec.secret));
 }
 
 function extractTotpSecret(raw) {
@@ -449,6 +464,7 @@ function fillLoginFieldsInDocument(payload) {
 
 module.exports = {
   decodeBase32,
+  validateTotpSecret,
   extractTotpSecret,
   generateTotp,
   normalizeOrigin,
