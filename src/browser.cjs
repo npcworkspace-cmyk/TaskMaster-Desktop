@@ -3220,31 +3220,60 @@ class BrowserEngine {
         };
 
         if (coverInfo?.stickyEdge) {
-          const step = Math.max(96, (coverInfo.coverWidth || 140) + 28);
-          const deltas = coverInfo.stickyEdge === 'left'
-            ? [-step, -step * 2, step, step * 2]
-            : [step, step * 2, -step, -step * 2];
-          for (const deltaX of deltas) {
-            const scrolled = await call(function scrollHorizontalAncestor(dx) {
-              let cur = this.assignedSlot || this.parentElement || this.getRootNode?.()?.host || null;
-              for (let d = 0; cur && d < 24; d++) {
-                if (cur.nodeType === 1) {
-                  const st = getComputedStyle(cur);
-                  if (cur.scrollWidth > cur.clientWidth + 1 && !['hidden', 'visible', 'clip'].includes(st.overflowX)) {
-                    const beforeX = cur.scrollLeft;
-                    try { cur.scrollBy({ left: dx, behavior: 'instant' }); } catch { cur.scrollLeft = beforeX + dx; }
-                    if (cur.scrollLeft === beforeX) cur.scrollLeft = beforeX + dx;
-                    return cur.scrollLeft !== beforeX;
-                  }
+          // Step 1: Center target horizontally inside its scroll container first so narrow dual-sticky gaps
+          // (left sticky + right sticky) are never overshot by a blind fixed delta (#DB3).
+          const centered = await call(function centerTargetHorizontally() {
+            let cur = this.assignedSlot || this.parentElement || this.getRootNode?.()?.host || null;
+            for (let d = 0; cur && d < 24; d++) {
+              if (cur.nodeType === 1) {
+                const st = getComputedStyle(cur);
+                if (cur.scrollWidth > cur.clientWidth + 1 && !['hidden', 'visible', 'clip'].includes(st.overflowX)) {
+                  const scRect = cur.getBoundingClientRect();
+                  const tRect = this.getBoundingClientRect();
+                  const dx = Math.round((tRect.left + tRect.width / 2) - (scRect.left + scRect.width / 2));
+                  if (Math.abs(dx) < 2) return false;
+                  const beforeX = cur.scrollLeft;
+                  try { cur.scrollBy({ left: dx, behavior: 'instant' }); } catch { cur.scrollLeft = beforeX + dx; }
+                  if (cur.scrollLeft === beforeX) cur.scrollLeft = beforeX + dx;
+                  return cur.scrollLeft !== beforeX;
                 }
-                cur = cur.assignedSlot || cur.parentElement || cur.getRootNode?.()?.host || null;
               }
-              return false;
-            }, [deltaX]).catch(() => false);
-            if (!scrolled) continue;
+              cur = cur.assignedSlot || cur.parentElement || cur.getRootNode?.()?.host || null;
+            }
+            return false;
+          }).catch(() => false);
+          if (centered) {
             onScroll?.();
             await delay(40);
-            if (await retryHitAfterScroll()) break;
+            await retryHitAfterScroll();
+          }
+          if (!chosenPoint) {
+            const step = Math.max(72, (coverInfo.coverWidth || 120) + 24);
+            const deltas = coverInfo.stickyEdge === 'left'
+              ? [-step, -step * 2, step, step * 2]
+              : [step, step * 2, -step, -step * 2];
+            for (const deltaX of deltas) {
+              const scrolled = await call(function scrollHorizontalAncestor(dx) {
+                let cur = this.assignedSlot || this.parentElement || this.getRootNode?.()?.host || null;
+                for (let d = 0; cur && d < 24; d++) {
+                  if (cur.nodeType === 1) {
+                    const st = getComputedStyle(cur);
+                    if (cur.scrollWidth > cur.clientWidth + 1 && !['hidden', 'visible', 'clip'].includes(st.overflowX)) {
+                      const beforeX = cur.scrollLeft;
+                      try { cur.scrollBy({ left: dx, behavior: 'instant' }); } catch { cur.scrollLeft = beforeX + dx; }
+                      if (cur.scrollLeft === beforeX) cur.scrollLeft = beforeX + dx;
+                      return cur.scrollLeft !== beforeX;
+                    }
+                  }
+                  cur = cur.assignedSlot || cur.parentElement || cur.getRootNode?.()?.host || null;
+                }
+                return false;
+              }, [deltaX]).catch(() => false);
+              if (!scrolled) continue;
+              onScroll?.();
+              await delay(40);
+              if (await retryHitAfterScroll()) break;
+            }
           }
         }
 
