@@ -8,7 +8,12 @@ const { writeJson } = require('./profile-data.cjs');
 
 const MAX_IMPORT_BYTES = 2 * 1024 * 1024; // 2 MiB total uncompressed cap
 const MAX_ZIP_ENTRIES = 32;
+const MAX_ZIP_SCANNED = 512;
 const ALLOWED_ZIP_EXTENSIONS = new Set(['.json', '.md', '.txt']);
+
+function stripBom(text) {
+  return String(text || '').replace(/^\uFEFF/, '');
+}
 
 function slugifyId(raw) {
   const clean = String(raw || '')
@@ -136,6 +141,7 @@ function readZipArchive(zipPath) {
       }
       const files = new Map();
       let entryCount = 0;
+      let scannedEntries = 0;
       let totalBytes = 0;
       let failed = false;
 
@@ -158,6 +164,10 @@ function readZipArchive(zipPath) {
       });
       zipfile.on('entry', entry => {
         if (failed) return;
+        scannedEntries++;
+        if (scannedEntries > MAX_ZIP_SCANNED) {
+          return abort(Object.assign(new Error(`Site Skill 压缩包条目数超过安全上限（${MAX_ZIP_SCANNED}）。`), { code: 'site_skill_too_large' }));
+        }
         const rawName = String(entry.fileName || '');
         if (/\/$/.test(rawName)) {
           zipfile.readEntry();
@@ -219,7 +229,7 @@ async function parseSiteSkillFile(filePath) {
   const ext = path.extname(resolved).toLowerCase();
   if (ext === '.json') {
     let parsed;
-    try { parsed = JSON.parse(await fsp.readFile(resolved, 'utf8')); }
+    try { parsed = JSON.parse(stripBom(await fsp.readFile(resolved, 'utf8'))); }
     catch { throw Object.assign(new Error('Site Skill JSON 解析失败，请检查 JSON 语法。'), { code: 'invalid_site_skill' }); }
     return validateSkillManifest(parsed, { fallbackName: path.basename(resolved, '.json') });
   }
@@ -232,7 +242,7 @@ async function parseSiteSkillFile(filePath) {
       throw Object.assign(new Error('ZIP 压缩包内必须包含 site-skill.json（或单个 JSON 说明文件）。'), { code: 'invalid_site_skill' });
     }
     let parsed;
-    try { parsed = JSON.parse(entries.get(preferredManifest)); }
+    try { parsed = JSON.parse(stripBom(entries.get(preferredManifest))); }
     catch { throw Object.assign(new Error(`压缩包中的 ${preferredManifest} 不是合法 JSON。`), { code: 'invalid_site_skill' }); }
 
     const extraDocs = [...entries.entries()]
@@ -317,13 +327,16 @@ async function openSiteSkills({ builtinDir, userDir }) {
     }
   }
 
-  async function persist() {
-    if (!indexPath) return;
-    await writeJson(indexPath, {
+  let persistQueue = Promise.resolve();
+  function persist() {
+    if (!indexPath) return Promise.resolve();
+    const next = persistQueue.catch(() => {}).then(() => writeJson(indexPath, {
       schemaVersion: 1,
       disabledIds: [...disabledIds],
       skills: [...userSkills.values()],
-    });
+    }));
+    persistQueue = next;
+    return next;
   }
 
   function mergedAll() {

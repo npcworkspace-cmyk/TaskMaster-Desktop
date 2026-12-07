@@ -964,37 +964,60 @@ function selectAriaOption(option, change) {
   if (!this.isConnected || this.closest('[inert]') || this.matches(':disabled,[aria-disabled="true"]')) return null;
   const role = (this.getAttribute('role') || '').toLowerCase();
   const root = this.getRootNode();
-  let container = null;
+  const containers = [];
   if (role === 'listbox' || role === 'menu') {
-    container = this;
+    containers.push(this);
   } else {
     const controlled = (this.getAttribute('aria-controls') || this.getAttribute('aria-owns') || '').trim().split(/\s+/u).filter(Boolean);
     for (const id of controlled) {
       const el = root.getElementById?.(id) || this.ownerDocument.getElementById(id);
-      if (el) { container = el; break; }
+      if (el) containers.push(el);
     }
-    if (!container && role === 'combobox') container = this;
+    if (role === 'combobox') {
+      containers.push(this);
+      // Also search visible document-level listbox/menu portals opened by comboboxes (e.g. Radix, Lit, HeadlessUI).
+      const portals = this.ownerDocument.querySelectorAll('[role="listbox"],[role="menu"]');
+      for (const p of portals) {
+        if (p.isConnected && !p.closest('[hidden],[inert],[aria-hidden="true"]')) {
+          const r = p.getBoundingClientRect();
+          if (r.width > 0 && r.height > 0) containers.push(p);
+        }
+      }
+    }
   }
-  if (!container) return null;
+  if (!containers.length) return null;
 
   const norm = v => String(v || '').normalize('NFKC').replace(/\s+/gu, ' ').trim().toLowerCase();
+  const seen = new Set();
   const collectOptions = (node, out = [], depth = 0) => {
     if (!node || depth > 8) return out;
     const list = node.querySelectorAll ? node.querySelectorAll('*') : [];
     for (const el of list) {
+      if (seen.has(el)) continue;
       const r = (el.getAttribute?.('role') || '').toLowerCase();
-      if (r === 'option' || r === 'menuitemradio') out.push(el);
+      if (r === 'option' || r === 'menuitemradio') {
+        seen.add(el);
+        out.push(el);
+      }
       if (el.shadowRoot) collectOptions(el.shadowRoot, out, depth + 1);
     }
     return out;
   };
-  const allOptions = collectOptions(container).filter(el =>
+  const allOptions = [];
+  for (const c of containers) collectOptions(c, allOptions);
+  const enabledOptions = allOptions.filter(el =>
     el.isConnected && !el.matches(':disabled,[aria-disabled="true"]') && !el.closest('[hidden],[inert],[aria-hidden="true"]'));
-  if (!allOptions.length) return null;
+  if (!enabledOptions.length) {
+    // Signal caller that a collapsed combobox needs expanding before selecting options.
+    if (!change && role === 'combobox' && this.getAttribute('aria-expanded') === 'false') {
+      return { needsExpand: true };
+    }
+    return null;
+  }
 
   const wantVal = option.value !== undefined ? norm(option.value) : null;
   const wantLabel = option.label !== undefined ? norm(option.label) : null;
-  const matches = allOptions.filter(el => {
+  const matches = enabledOptions.filter(el => {
     const elVal = norm(el.getAttribute('data-value') ?? el.getAttribute('value') ?? el.value ?? '');
     const elLabel = norm(el.getAttribute('aria-label') || el.innerText || el.textContent || '');
     if (wantVal !== null) return elVal === wantVal || elLabel === wantVal;
@@ -1003,18 +1026,27 @@ function selectAriaOption(option, change) {
   if (matches.length !== 1) return null;
   const target = matches[0];
   const wasSelected = target.getAttribute('aria-selected') === 'true' || target.getAttribute('aria-checked') === 'true';
+  const prevComboText = role === 'combobox' ? norm(this.value || this.innerText || this.textContent || '') : '';
   if (change && !wasSelected) {
     target.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
     target.click();
   }
-  const nowSelected = target.isConnected
-    ? (target.getAttribute('aria-selected') === 'true' || target.getAttribute('aria-checked') === 'true' || target.hasAttribute('selected') || change)
-    : Boolean(change);
+  const comboChanged = role === 'combobox' && (
+    norm(this.value || this.innerText || this.textContent || '') !== prevComboText ||
+    this.getAttribute('aria-expanded') === 'false'
+  );
+  const nowSelected = !change
+    ? wasSelected
+    : (!target.isConnected ||
+       target.getAttribute('aria-selected') === 'true' ||
+       target.getAttribute('aria-checked') === 'true' ||
+       target.hasAttribute('selected') ||
+       comboChanged);
   return {
     value: target.getAttribute('data-value') ?? target.getAttribute('value') ?? (target.innerText || target.textContent || '').trim(),
     label: (target.getAttribute('aria-label') || target.innerText || target.textContent || '').replace(/\s+/g, ' ').trim(),
-    selected: nowSelected,
-    changed: Boolean(change && !wasSelected),
+    selected: Boolean(nowSelected),
+    changed: Boolean(change && !wasSelected && nowSelected),
     ariaListbox: true,
   };
 }
@@ -1024,29 +1056,58 @@ function detectCoveringOverlays() {
   if (vw <= 0 || vh <= 0) return [];
   const vwArea = vw * vh;
   const out = [];
-  const nodes = document.querySelectorAll('body > *, html > *');
-  for (const el of nodes) {
-    if (out.length >= 3) break;
-    if (!el || el.id === '__tm_som_overlay__' || el.tagName === 'SCRIPT' || el.tagName === 'STYLE') continue;
-    const role = (el.getAttribute('role') || '').toLowerCase();
-    if (role === 'dialog' || role === 'alertdialog') continue;
+  const seen = new Set();
+  const inspectCandidate = (el, hostInfo) => {
+    if (!el || seen.has(el) || out.length >= 3) return;
+    seen.add(el);
+    if (el.id === '__tm_som_overlay__' || el.tagName === 'SCRIPT' || el.tagName === 'STYLE') return;
+    const role = (el.getAttribute?.('role') || '').toLowerCase();
+    if (role === 'dialog' || role === 'alertdialog') return;
     const st = getComputedStyle(el);
-    if (st.display === 'none' || st.visibility === 'hidden' || Number(st.opacity) === 0 || st.pointerEvents === 'none') continue;
-    if (st.position !== 'fixed' && st.position !== 'absolute') continue;
+    if (st.display === 'none' || st.visibility === 'hidden' || Number(st.opacity) === 0 || st.pointerEvents === 'none') return;
+    if (st.position !== 'fixed' && st.position !== 'absolute') return;
     const z = Number.parseInt(st.zIndex, 10);
-    if (!Number.isFinite(z) || z < 999) continue;
+    if (!Number.isFinite(z) || z < 999) return;
     const r = el.getBoundingClientRect();
     const covArea = Math.max(0, Math.min(vw, r.right) - Math.max(0, r.left)) * Math.max(0, Math.min(vh, r.bottom) - Math.max(0, r.top));
-    if (covArea < vwArea * 0.55) continue;
+    if (covArea < vwArea * 0.55) return;
     out.push({
       kind: 'overlay',
       tag: el.tagName.toLowerCase(),
-      ...(el.id && { id: el.id.slice(0, 64) }),
+      ...((el.id || hostInfo?.id) && { id: (el.id || hostInfo.id).slice(0, 64) }),
       ...(typeof el.className === 'string' && el.className.trim() && { className: el.className.trim().slice(0, 100) }),
       zIndex: z,
       rect: { x: Math.round(r.left), y: Math.round(r.top), width: Math.round(r.width), height: Math.round(r.height) },
       hint: 'Non-semantic high z-index overlay detected (possibly browser extension); use browser_capture + clickAt to dismiss.',
     });
+  };
+  const topNodes = document.querySelectorAll('body > *, html > *');
+  for (const el of topNodes) {
+    if (out.length >= 3) break;
+    inspectCandidate(el, null);
+    // Also inspect direct children inside open extension Shadow DOM hosts (e.g. Immersive Translate).
+    if (el.shadowRoot && out.length < 3) {
+      for (const inner of el.shadowRoot.querySelectorAll('*')) {
+        if (out.length >= 3) break;
+        inspectCandidate(inner, { id: el.id });
+      }
+    }
+  }
+  // Fallback center hit-test catches deeply nested fixed overlays.
+  if (out.length < 3) {
+    let cur = document.elementFromPoint(Math.floor(vw / 2), Math.floor(vh / 2));
+    for (let depth = 0; cur && depth < 16 && out.length < 3; depth++) {
+      inspectCandidate(cur, null);
+      if (cur.shadowRoot) {
+        const inner = cur.shadowRoot.elementFromPoint(Math.floor(vw / 2), Math.floor(vh / 2));
+        if (inner && inner !== cur) {
+          inspectCandidate(inner, { id: cur.id });
+          cur = inner;
+          continue;
+        }
+      }
+      cur = cur.parentElement;
+    }
   }
   return out;
 }
@@ -1242,18 +1303,36 @@ class BrowserEngine {
     this.recentMutations = [];
     this.mutationListeners = new Set();
     if (typeof this.contents.debugger?.on === 'function') {
+      const TELEMETRY_WRITE_RE = /(?:^|\/)(?:events?|telemetry|analytics|beacon|metrics|logging|pixel|collect|sentry|datadog|rum|track(?:ing)?)(?:\/|$|\?)/i;
+      const rootDomain = rawUrl => {
+        try {
+          const h = new URL(rawUrl).hostname.toLowerCase().replace(/^www\./, '');
+          const parts = h.split('.').filter(Boolean);
+          return parts.length <= 2 ? h : parts.slice(-2).join('.');
+        } catch { return ''; }
+      };
       this.requestMethods = new Map();
       this.contents.debugger.on('message', (_ev, method, params) => {
         if (method === 'Network.requestWillBeSent' && params?.requestId && params?.request?.method) {
           const m = String(params.request.method).toUpperCase();
           this.requestMethods.set(params.requestId, m);
           if (this.requestMethods.size > 512) this.requestMethods.delete(this.requestMethods.keys().next().value);
-          if (['POST', 'PUT', 'PATCH', 'DELETE'].includes(m)) {
+          const isPing = params.type === 'Ping';
+          if (!isPing && ['POST', 'PUT', 'PATCH', 'DELETE'].includes(m)) {
             let pathname = '';
             try { pathname = new URL(params.request.url).pathname.slice(0, 100); } catch {}
-            this.mutationPending.set(params.requestId, { method: m, url: params.request.url, path: pathname, at: Date.now() });
+            const pageDomain = rootDomain(this.contents.getURL?.() || '');
+            const reqDomain = rootDomain(params.request.url || '');
+            const firstParty = !pageDomain || !reqDomain || pageDomain === reqDomain;
+            const telemetry = !firstParty || TELEMETRY_WRITE_RE.test(pathname);
+            this.mutationPending.set(params.requestId, {
+              method: m, url: params.request.url, path: pathname, telemetry, at: Date.now(),
+            });
             if (this.mutationPending.size > 128) this.mutationPending.delete(this.mutationPending.keys().next().value);
           }
+        } else if (method === 'Network.loadingFailed' && params?.requestId) {
+          this.requestMethods.delete(params.requestId);
+          this.mutationPending.delete(params.requestId);
         } else if (method === 'Network.responseReceived' && params?.requestId && params?.response) {
           const reqMethod = this.requestMethods.get(params.requestId) || '';
           this.requestMethods.delete(params.requestId);
@@ -2171,7 +2250,11 @@ class BrowserEngine {
       }
       return {
         ok: true,
-        viewport: { width: layoutVp.clientWidth, height: layoutVp.clientHeight, overridden: !reset },
+        viewport: {
+          width: Number.isFinite(layoutVp.clientWidth) ? Math.round(layoutVp.clientWidth) : layoutVp.clientWidth,
+          height: Number.isFinite(layoutVp.clientHeight) ? Math.round(layoutVp.clientHeight) : layoutVp.clientHeight,
+          overridden: !reset,
+        },
         ...(reset ? {} : { requested: { width, height } }),
       };
     });
@@ -2625,12 +2708,21 @@ class BrowserEngine {
         return changed;
       }
       // Fallback for ARIA listbox / combobox controls with role="option" (#B11).
-      const ariaPre = await call(selectAriaOption, [option, false]);
-      if (!ariaPre) throw contextError('not_actionable', 'Select one explicit enabled option in a native select or ARIA listbox control.');
+      let ariaPre = await call(selectAriaOption, [option, false]);
+      if (ariaPre?.needsExpand) {
+        await call(function expandCombobox() { this.click(); return true; }, [], true);
+        await delay(140);
+        ariaPre = await call(selectAriaOption, [option, false]);
+      }
+      if (!ariaPre || ariaPre.needsExpand) {
+        throw contextError('not_actionable', 'Select one explicit enabled option in a native select or ARIA listbox control.');
+      }
       await this.checkTargetDocument(target);
       if (ariaPre.selected) return ariaPre;
       const ariaChanged = await call(selectAriaOption, [option, true], true);
-      if (!ariaChanged) throw contextError('not_actionable', 'The selected ARIA option changed before it could be applied.');
+      if (!ariaChanged || !ariaChanged.selected) {
+        throw contextError('not_actionable', 'The selected ARIA option changed before it could be applied.');
+      }
       return ariaChanged;
     });
   }
@@ -2813,11 +2905,10 @@ class BrowserEngine {
       await this.command('Input.dispatchDragEvent', { type: 'drop', x: routed.x, y: routed.y, data: dragData }, target.sessionId);
       await delay(120);
     } finally {
-      const readRes = await this.command('Runtime.evaluate', {
-        expression: `globalThis[${JSON.stringify(probeKey)}]?.readAndClean?.() || null`,
-        returnByValue: true,
-      }, target.sessionId).catch(() => null);
-      if (readRes?.result?.value) probeResult = readRes.result.value;
+      const readRes = await this.pageEval(target.frameId, function cleanupDropProbe(key) {
+        return globalThis[key]?.readAndClean?.() || null;
+      }, [probeKey], target.sessionId).catch(() => null);
+      if (readRes) probeResult = readRes;
     }
     return {
       count: selection.length,
@@ -3663,16 +3754,21 @@ class BrowserEngine {
         } else if (type === 'reload') {
           attempted = true;
           const reloadWait = typeof this.contents.once === 'function' ? new Promise(resolve => {
-            const timer = setTimeout(() => { cleanup(); resolve(); }, 4000);
+            const timer = setTimeout(() => { cleanup(); resolve(); }, 5000);
             timer.unref?.();
-            const done = () => { cleanup(); resolve(); };
+            let startedNewLoad = false;
+            const onStart = () => { startedNewLoad = true; };
+            const onFinish = () => { cleanup(); resolve(); };
+            const onStop = () => { if (startedNewLoad) { cleanup(); resolve(); } };
             const cleanup = () => {
               clearTimeout(timer);
-              this.contents.off?.('did-finish-load', done);
-              this.contents.off?.('did-stop-loading', done);
+              this.contents.off?.('did-start-loading', onStart);
+              this.contents.off?.('did-finish-load', onFinish);
+              this.contents.off?.('did-stop-loading', onStop);
             };
-            this.contents.once('did-finish-load', done);
-            this.contents.once('did-stop-loading', done);
+            this.contents.on?.('did-start-loading', onStart);
+            this.contents.once('did-finish-load', onFinish);
+            this.contents.on?.('did-stop-loading', onStop);
           }) : null;
           this.contents.reload();
           if (reloadWait) await reloadWait;
@@ -3706,8 +3802,8 @@ class BrowserEngine {
         const deadline = performance.now() + timeout;
         let extendedDeadline = deadline;
         const actionMutationsNow = () => this.recentMutations.filter(m => m.at >= actionStartedAt);
-        const hasPendingWrite = () => [...this.mutationPending.values()].some(m => m.at >= actionStartedAt);
-        const hasSucceededWrite = () => actionMutationsNow().some(m => m.ok);
+        const hasPendingWrite = () => [...this.mutationPending.values()].some(m => m.at >= actionStartedAt && !m.telemetry);
+        const hasSucceededWrite = () => actionMutationsNow().some(m => m.ok && !m.telemetry);
         const downloadOnly = Boolean(condition.download && !condition.text && !condition.url && !condition.selector);
         if (downloadOnly) await downloads.wait(timeout, signal);
         if (options.receiptOnly === true && downloadOnly && typeof condition.download === 'string' && downloads.matched) {
@@ -3729,8 +3825,14 @@ class BrowserEngine {
         let version = this.signals.version;
         let after = await this.readCurrent(false, false, before.scopedFrameId);
         // Settle brief blank/stale frame right after reload or SPA route transition (#B14).
-        if ((type === 'reload' && !after.elements.length) ||
-            (after.url !== before.url && (!after.elements.length || (after.title === before.title && after.key === before.key)))) {
+        if (type === 'reload' && !after.elements.length) {
+          const hydrateUntil = performance.now() + 2500;
+          while (!after.elements.length && performance.now() < hydrateUntil) {
+            await this.signals.wait(version, Math.min(350, hydrateUntil - performance.now()), signal).catch(() => {});
+            version = this.signals.version;
+            after = await this.readCurrent(false, false, before.scopedFrameId);
+          }
+        } else if (after.url !== before.url && (!after.elements.length || (after.title === before.title && after.key === before.key))) {
           await this.signals.wait(version, 350, signal).catch(() => {});
           version = this.signals.version;
           after = await this.readCurrent(false, false, before.scopedFrameId);

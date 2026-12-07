@@ -490,8 +490,12 @@ function loggedOperation(source, action, args, client, run) {
     }
   };
 
+  const safeLogArgs = { ...args };
+  if (privateTab) safeLogArgs.url = undefined;
+  if (Object.hasOwn(safeLogArgs, 'password')) safeLogArgs.password = '[redacted]';
+  if (Object.hasOwn(safeLogArgs, 'totpSecret')) safeLogArgs.totpSecret = '[redacted]';
   return activityLog ? trackOperation(activityLog, {
-    source, action, args: privateTab ? { ...args, url: undefined } : args, client,
+    source, action, args: safeLogArgs, client,
     windowDetails: result => operationWindow(args, result),
   }, exec) : exec();
 }

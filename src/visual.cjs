@@ -183,12 +183,18 @@ async function captureRegion({ engine, options = {} }) {
         return false;
       }
 
-      function collectNodes(root, out = [], depth = 0) {
-        if (!root || depth > 12 || out.length > 800) return out;
+      const vw = window.innerWidth, vh = window.innerHeight;
+      const cLeft = Math.max(0, crop.left), cTop = Math.max(0, crop.top);
+      const cRight = Math.min(vw, crop.right), cBottom = Math.min(vh, crop.bottom);
+
+      function collectNodes(root, inPortal = false, out = { portal: [], main: [] }, depth = 0) {
+        if (!root || depth > 12 || (out.portal.length + out.main.length) > 1500) return out;
         const all = root.querySelectorAll ? root.querySelectorAll('*') : [];
         for (const el of all) {
-          if (out.length > 800) break;
+          if ((out.portal.length + out.main.length) > 1500) break;
           if (el.id === '__tm_som_overlay__') continue;
+          const elRole = (el.getAttribute?.('role') || '').toLowerCase();
+          const nextPortal = inPortal || elRole === 'dialog' || elRole === 'alertdialog' || elRole === 'menu' || elRole === 'listbox' || (el.tagName === 'DIALOG' && el.hasAttribute('open'));
           const isSemantic = el.matches && el.matches(semanticSel);
           let isHeuristic = false;
           if (!isSemantic && el.hasAttribute && el.hasAttribute('tabindex')) {
@@ -200,20 +206,23 @@ async function captureRegion({ engine, options = {} }) {
               }
             }
           }
-          if (isSemantic || isHeuristic) out.push(el);
-          if (el.shadowRoot) collectNodes(el.shadowRoot, out, depth + 1);
+          if (isSemantic || isHeuristic) {
+            const r = el.getBoundingClientRect();
+            if (r.width >= 4 && r.height >= 4 && r.right > cLeft && r.left < cRight && r.bottom > cTop && r.top < cBottom) {
+              (nextPortal ? out.portal : out.main).push(el);
+            }
+          }
+          if (el.shadowRoot) collectNodes(el.shadowRoot, nextPortal, out, depth + 1);
         }
         return out;
       }
 
-      const nodes = collectNodes(document);
+      const collected = collectNodes(document);
+      const nodes = [...collected.portal, ...collected.main];
       const host = document.createElement('div');
       host.id = '__tm_som_overlay__';
       host.style.cssText = 'position:fixed;inset:0;pointer-events:none;z-index:2147483647;overflow:hidden;';
       const marks = [];
-      const vw = window.innerWidth, vh = window.innerHeight;
-      const cLeft = Math.max(0, crop.left), cTop = Math.max(0, crop.top);
-      const cRight = Math.min(vw, crop.right), cBottom = Math.min(vh, crop.bottom);
       for (const el of nodes) {
         if (marks.length >= 40) break;
         const r = el.getBoundingClientRect();

@@ -599,3 +599,178 @@ test('v1.2.0 Real Chrome E2E: #B1 #B2 #B3 #B4 #B6 #B7-fill #B8 #B9 #B10 #B11 #B1
     await fsp.rm(tmpRoot, { recursive: true, force: true });
   }
 });
+
+test('v1.2.1 double-blind hardening: otpauth params, empty-secret preservation, UTF-8 BOM & ZIP flood, Shadow host autofill, 6-box OTP, Shadow overlay & closed combobox', async () => {
+  const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'tm-v121-blind-'));
+  try {
+    // 1. otpauth:// honors custom digits=8, period=60, algorithm=SHA256
+    const customUri = 'otpauth://totp/Example:alice?secret=JBSWY3DPEHPK3PXP&digits=8&period=60&algorithm=SHA256';
+    const t8 = generateTotp(customUri, { timeMs: 1_700_000_000_000 });
+    assert.equal(t8.digits, 8);
+    assert.equal(t8.period, 60);
+    assert.equal(t8.algorithm, 'sha256');
+    assert.match(t8.code, /^\d{8}$/);
+
+    // 2. save() with empty password/totpSecret does NOT wipe existing encrypted secrets
+    const vault = await loadProfileCredentials(path.join(tmpDir, 'creds.json'), null);
+    const created = await vault.save('p1', {
+      origin: 'https://www.reddit.com',
+      username: 'alice',
+      password: 'KeepMyPassword!9',
+      totpSecret: customUri,
+    });
+    await vault.save('p1', {
+      credentialId: created.credentialId,
+      username: 'alice_updated',
+      password: '',
+      totpSecret: '',
+    });
+    const afterEmptyUpdate = vault.get('p1', { credentialId: created.credentialId, includeSecrets: true });
+    assert.equal(afterEmptyUpdate.username, 'alice_updated');
+    assert.equal(afterEmptyUpdate.password, 'KeepMyPassword!9', 'Empty string password must NOT wipe existing password');
+    assert.equal(afterEmptyUpdate.totpSecret, customUri, 'Empty string totpSecret must preserve full otpauth:// URI');
+
+    // 3. BitBrowser syncCredentialToProfile skips empty password/totpSecret instead of wiping BitBrowser archive
+    const sentBodies = [];
+    const bitServer = http.createServer((req, res) => {
+      let body = '';
+      req.on('data', d => { body += d; });
+      req.on('end', () => {
+        sentBodies.push(JSON.parse(body || '{}'));
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ success: true, data: {} }));
+      });
+    });
+    await new Promise(r => bitServer.listen(0, '127.0.0.1', r));
+    try {
+      const bit = new BitBrowserProvider({ baseUrl: `http://127.0.0.1:${bitServer.address().port}` });
+      await bit.syncCredentialToProfile('bit-1', { username: 'alice_updated', password: '', totpSecret: '' });
+      assert.equal(sentBodies[0].userName, 'alice_updated');
+      assert.equal(Object.hasOwn(sentBodies[0], 'password'), false, 'Must NOT send empty password to BitBrowser');
+      assert.equal(Object.hasOwn(sentBodies[0], 'faSecretKey'), false, 'Must NOT send empty 2FA to BitBrowser');
+    } finally {
+      bitServer.close();
+    }
+
+    // 4. Site Skills: Windows UTF-8 BOM JSON imports cleanly & ZIP entry-flood (>512 dirs) rejected
+    const skills = await openSiteSkills({ builtinDir: path.join(__dirname, '..', 'src', 'site-skills'), userDir: path.join(tmpDir, 'skills') });
+    const bomFile = path.join(tmpDir, 'bom-skill.json');
+    const bomContent = '\uFEFF' + JSON.stringify({
+      id: 'bom-site',
+      name: 'BOM Site',
+      domains: ['bom.example.com'],
+      summary: 'Imported from Windows Notepad UTF-8 BOM',
+      rules: [{ when: 'open', do: 'verify cleanly' }],
+    });
+    await fsp.writeFile(bomFile, bomContent, 'utf8');
+    const importedBom = await skills.importFromFile(bomFile);
+    assert.equal(importedBom.id, 'bom-site');
+
+    const floodEntries = Array.from({ length: 520 }, (_, i) => ({ name: `dir_${i}/`, content: '' }));
+    floodEntries.push({ name: 'site-skill.json', content: JSON.stringify({ id: 'flood', name: 'Flood', domains: ['flood.test'], summary: 'x' }) });
+    const floodZip = path.join(tmpDir, 'flood.zip');
+    await fsp.writeFile(floodZip, buildZipBuffer(floodEntries));
+    await assert.rejects(() => skills.importFromFile(floodZip), err => err.code === 'site_skill_too_large');
+
+    // 5. Real Chrome E2E: Shadow host label autofill + 6-box segmented OTP + Shadow extension overlay + closed ARIA combobox + telemetry POST /events non-verification
+    const server = http.createServer((req, res) => {
+      if (req.url === '/events' && req.method === 'POST') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end('{"tracked":true}');
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.end(`<!doctype html>
+<html>
+<body style="margin:0;padding:16px;font-family:sans-serif">
+  <faceplate-text-input id="wcUser" name="username" label="Email or username"></faceplate-text-input>
+  <faceplate-text-input id="wcPass" name="password" label="Password"></faceplate-text-input>
+  <div id="otpRow" style="display:flex;gap:4px;margin-top:8px">
+    <input maxlength="1" style="width:28px"><input maxlength="1" style="width:28px"><input maxlength="1" style="width:28px">
+    <input maxlength="1" style="width:28px"><input maxlength="1" style="width:28px"><input maxlength="1" style="width:28px">
+  </div>
+  <div style="margin-top:10px">
+    <button id="comboBtn" role="combobox" aria-expanded="false" aria-controls="comboList" aria-label="Choose Country">Select...</button>
+    <div id="comboList" role="listbox" hidden>
+      <div role="option" data-value="us" aria-selected="false">United States</div>
+      <div role="option" data-value="jp" aria-selected="false">Japan</div>
+    </div>
+  </div>
+  <button id="noopTelemetryBtn" onclick="fetch('/events',{method:'POST',body:'1'})">Dead Button With Telemetry</button>
+  <div id="extShadowHost"></div>
+  <script>
+    for (const [id, type] of [['wcUser','text'], ['wcPass','password']]) {
+      const host = document.getElementById(id);
+      const sr = host.attachShadow({ mode: 'open' });
+      // Inner input intentionally has NO name/id/placeholder — hints live only on Shadow host (just like Reddit Shreddit!)
+      sr.innerHTML = '<input type="' + type + '" style="width:180px;height:26px">';
+    }
+    const comboBtn = document.getElementById('comboBtn');
+    const comboList = document.getElementById('comboList');
+    comboBtn.addEventListener('click', () => {
+      comboList.hidden = false;
+      comboBtn.setAttribute('aria-expanded', 'true');
+    });
+    for (const opt of comboList.querySelectorAll('[role="option"]')) {
+      opt.addEventListener('click', () => {
+        for (const o of comboList.querySelectorAll('[role="option"]')) o.setAttribute('aria-selected', 'false');
+        opt.setAttribute('aria-selected', 'true');
+        comboBtn.textContent = opt.textContent;
+        comboBtn.setAttribute('aria-expanded', 'false');
+        comboList.hidden = true;
+      });
+    }
+    const extHost = document.getElementById('extShadowHost');
+    const extSr = extHost.attachShadow({ mode: 'open' });
+    extSr.innerHTML = '<div id="extInnerBackdrop" style="display:none;position:fixed;inset:0;z-index:2147483640;background:rgba(0,0,0,0.4)">Ext Shadow Modal</div>';
+    window.__showShadowExt = () => { extSr.getElementById('extInnerBackdrop').style.display = 'block'; };
+  </script>
+</body>
+</html>`);
+    });
+    await new Promise(r => server.listen(0, '127.0.0.1', r));
+    const chrome = new NativeChromeProvider({ userDataRoot: path.join(tmpDir, 'chrome') });
+    try {
+      const { page } = await chrome.openTab('v121-e2e', { url: `http://127.0.0.1:${server.address().port}/`, launchMode: 'headless' });
+      const engine = new BrowserEngine({ view: { webContents: page }, id: 'v121-tab' });
+
+      // Shadow host label inference + 6-box segmented OTP autofill
+      const filled = await page.executeJavaScriptInIsolatedWorld(1027, [{
+        code: `(${fillLoginFieldsInDocument.toString()})(${JSON.stringify({ username: 'shreddit_user', password: 'ShredditPass!1', totpCode: '918273' })})`,
+      }]);
+      assert.equal(filled.ok, true);
+      assert.deepEqual(filled.filled, ['username', 'password', 'totp']);
+      const otpJoined = (await page.sendCommand('Runtime.evaluate', {
+        expression: `Array.from(document.querySelectorAll('#otpRow input')).map(i => i.value).join('')`,
+        returnByValue: true,
+      }))?.result?.value;
+      assert.equal(otpJoined, '918273', '6-box segmented OTP must fill each digit cleanly');
+
+      // Closed ARIA combobox auto-expands and selects option!
+      const obs1 = await engine.observe({ scope: 'all' });
+      const combo = obs1.elements.find(e => e.role === 'combobox' && e.name === 'Choose Country');
+      assert.ok(combo);
+      const comboRes = await engine.act({ type: 'selectOption', ref: combo.ref, revision: obs1.revision, option: { label: 'Japan' } });
+      assert.equal(comboRes.ok, true);
+      assert.equal(comboRes.verified, true, `Closed ARIA combobox must auto-expand & select: ${JSON.stringify(comboRes)}`);
+      assert.equal(comboRes.selection.value, 'jp');
+
+      // Telemetry POST /events must NOT falsely verify a no-op button click!
+      const obs2 = await engine.observe({ scope: 'all' });
+      const deadBtn = obs2.elements.find(e => e.name === 'Dead Button With Telemetry');
+      const deadRes = await engine.act({ type: 'click', ref: deadBtn.ref, revision: obs2.revision });
+      assert.equal(deadRes.verified, false, 'Background telemetry POST /events MUST NOT falsely verify a dead click');
+
+      // Extension overlay inside open Shadow DOM must be surfaced in observe.blockers!
+      await page.sendCommand('Runtime.evaluate', { expression: 'window.__showShadowExt()' });
+      const obsOverlay = await engine.observe({ scope: 'visible' });
+      assert.ok(Array.isArray(obsOverlay.blockers) && obsOverlay.blockers.some(b => b.id === 'extInnerBackdrop'),
+        `Shadow DOM extension overlay must appear in observe.blockers: ${JSON.stringify(obsOverlay.blockers)}`);
+    } finally {
+      await chrome.shutdownAll().catch(() => {});
+      server.close();
+    }
+  } finally {
+    await fsp.rm(tmpDir, { recursive: true, force: true });
+  }
+});

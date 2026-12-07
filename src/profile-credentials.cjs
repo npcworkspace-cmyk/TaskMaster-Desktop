@@ -26,34 +26,50 @@ function decodeBase32(raw) {
   return bytes.length ? Buffer.from(bytes) : null;
 }
 
-function extractTotpSecret(raw) {
+function parseTotpSpec(raw) {
   const text = String(raw || '').trim();
-  if (!text) return '';
+  if (!text) return { secret: '', step: 30, digits: 6, algorithm: 'sha1' };
   if (/^otpauth:\/\//i.test(text)) {
     try {
       const parsed = new URL(text);
-      const sec = parsed.searchParams.get('secret') || '';
-      return sec.replace(/\s+/g, '').toUpperCase();
+      const sec = (parsed.searchParams.get('secret') || '').replace(/\s+/g, '').toUpperCase();
+      const rawDigits = Number.parseInt(parsed.searchParams.get('digits') || '', 10);
+      const rawPeriod = Number.parseInt(parsed.searchParams.get('period') || '', 10);
+      const rawAlg = String(parsed.searchParams.get('algorithm') || 'sha1').toLowerCase().replace(/[^a-z0-9]/g, '');
+      const algorithm = ['sha1', 'sha256', 'sha512'].includes(rawAlg) ? rawAlg : 'sha1';
+      return {
+        secret: sec,
+        digits: Number.isInteger(rawDigits) && rawDigits >= 6 && rawDigits <= 8 ? rawDigits : 6,
+        step: Number.isInteger(rawPeriod) && rawPeriod >= 10 && rawPeriod <= 300 ? rawPeriod : 30,
+        algorithm,
+      };
     } catch {
-      return '';
+      return { secret: '', step: 30, digits: 6, algorithm: 'sha1' };
     }
   }
-  return text.replace(/[\s-]+/g, '').toUpperCase();
+  return { secret: text.replace(/[\s-]+/g, '').toUpperCase(), step: 30, digits: 6, algorithm: 'sha1' };
 }
 
-// RFC 6238 / RFC 4226 TOTP generator (SHA-1 default, 30s period, 6 digits).
-function generateTotp(rawSecret, { timeMs = Date.now(), step = 30, digits = 6, algorithm = 'sha1' } = {}) {
-  const secret = extractTotpSecret(rawSecret);
-  const key = decodeBase32(secret);
+function extractTotpSecret(raw) {
+  return parseTotpSpec(raw).secret;
+}
+
+// RFC 6238 / RFC 4226 TOTP generator (honors otpauth:// digits/period/algorithm; SHA-1 / 30s / 6-digit defaults).
+function generateTotp(rawSecret, { timeMs = Date.now(), step, digits, algorithm } = {}) {
+  const spec = parseTotpSpec(rawSecret);
+  const key = decodeBase32(spec.secret);
   if (!key || !key.length) return null;
-  const period = Number.isInteger(step) && step > 0 ? step : 30;
-  const length = Number.isInteger(digits) && digits >= 6 && digits <= 8 ? digits : 6;
+  const period = Number.isInteger(step) && step > 0 ? step : spec.step;
+  const length = Number.isInteger(digits) && digits >= 6 && digits <= 8 ? digits : spec.digits;
+  const alg = ['sha1', 'sha256', 'sha512'].includes(String(algorithm || '').toLowerCase())
+    ? String(algorithm).toLowerCase()
+    : spec.algorithm;
   const epochSec = Math.floor(timeMs / 1000);
   const counter = Math.floor(epochSec / period);
   const buf = Buffer.alloc(8);
   buf.writeUInt32BE(Math.floor(counter / 0x100000000), 0);
   buf.writeUInt32BE(counter >>> 0, 4);
-  const hmac = createHmac(algorithm, key).update(buf).digest();
+  const hmac = createHmac(alg, key).update(buf).digest();
   const offset = hmac[hmac.length - 1] & 0x0f;
   const binary = ((hmac[offset] & 0x7f) << 24)
     | ((hmac[offset + 1] & 0xff) << 16)
@@ -61,7 +77,7 @@ function generateTotp(rawSecret, { timeMs = Date.now(), step = 30, digits = 6, a
     | (hmac[offset + 3] & 0xff);
   const code = String(binary % (10 ** length)).padStart(length, '0');
   const remainingSeconds = period - (epochSec % period);
-  return { code, remainingSeconds, period, digits: length };
+  return { code, remainingSeconds, period, digits: length, algorithm: alg };
 }
 
 function normalizeOrigin(raw) {
@@ -200,12 +216,15 @@ async function loadProfileCredentials(filename, safeStorage) {
     const email = String(input.email || '').trim().slice(0, 200);
     const phone = String(input.phone || '').trim().slice(0, 64);
     const recoveryNotes = String(input.recoveryNotes || '').trim().slice(0, 500);
-    const hasPasswordInput = typeof input.password === 'string';
-    const hasTotpInput = typeof input.totpSecret === 'string';
-    const totpClean = hasTotpInput ? extractTotpSecret(input.totpSecret) : undefined;
-    if (hasTotpInput && input.totpSecret.trim() && (!totpClean || !decodeBase32(totpClean))) {
+    const hasPasswordInput = typeof input.password === 'string' && input.password.length > 0;
+    const rawTotpStr = typeof input.totpSecret === 'string' ? input.totpSecret.trim() : '';
+    const hasTotpInput = rawTotpStr.length > 0;
+    const totpClean = hasTotpInput ? extractTotpSecret(rawTotpStr) : undefined;
+    if (hasTotpInput && (!totpClean || !decodeBase32(totpClean))) {
       throw Object.assign(new Error('totpSecret 必须是有效的 Base32 密钥或 otpauth:// URI。'), { code: 'invalid_totp_secret' });
     }
+    // Preserve full otpauth:// URI (with custom digits/period/algorithm) when provided.
+    const storedTotp = hasTotpInput ? (/^otpauth:\/\//i.test(rawTotpStr) ? rawTotpStr : totpClean) : '';
     if (!username && !email && !hasPasswordInput && !hasTotpInput) {
       throw Object.assign(new Error('请至少提供 username、email、password 或 totpSecret 之一。'), { code: 'invalid_credential' });
     }
@@ -224,13 +243,13 @@ async function loadProfileCredentials(filename, safeStorage) {
       const now = new Date().toISOString();
       if (existing) {
         if (normOrigin) existing.origin = normOrigin;
-        if (input.platform !== undefined) existing.platform = platform;
-        if (input.username !== undefined) existing.username = username;
+        if (input.platform !== undefined && platform) existing.platform = platform;
+        if (input.username !== undefined && username) existing.username = username;
         if (input.email !== undefined) existing.email = email;
         if (input.phone !== undefined) existing.phone = phone;
         if (input.recoveryNotes !== undefined) existing.recoveryNotes = recoveryNotes;
         if (hasPasswordInput) existing.encryptedPassword = encryptField(input.password, safeStorage);
-        if (hasTotpInput) existing.encryptedTotpSecret = encryptField(totpClean, safeStorage);
+        if (hasTotpInput) existing.encryptedTotpSecret = encryptField(storedTotp, safeStorage);
         if (input.source) existing.source = String(input.source).slice(0, 40);
         existing.updatedAt = now;
         return { ...existing };
@@ -245,7 +264,7 @@ async function loadProfileCredentials(filename, safeStorage) {
         ...(phone && { phone }),
         ...(recoveryNotes && { recoveryNotes }),
         encryptedPassword: hasPasswordInput ? encryptField(input.password, safeStorage) : '',
-        encryptedTotpSecret: hasTotpInput ? encryptField(totpClean, safeStorage) : '',
+        encryptedTotpSecret: hasTotpInput ? encryptField(storedTotp, safeStorage) : '',
         source: String(input.source || 'tmd_vault').slice(0, 40),
         updatedAt: now,
       };
@@ -308,6 +327,9 @@ function fillLoginFieldsInDocument(payload) {
 
   function setInputValue(el, value) {
     el.focus({ preventScroll: false });
+    try {
+      el.dispatchEvent(new InputEvent('beforeinput', { bubbles: true, composed: true, cancelable: true, inputType: 'insertReplacementText', data: '' }));
+    } catch {}
     const proto = Object.getPrototypeOf(el);
     const desc = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')
       || Object.getOwnPropertyDescriptor(proto, 'value');
@@ -319,10 +341,36 @@ function fillLoginFieldsInDocument(payload) {
   }
 
   function fieldHints(el) {
-    return [
+    const parts = [
       el.type, el.name, el.id, el.autocomplete, el.placeholder,
       el.getAttribute('aria-label'), el.getAttribute('data-testid'),
-    ].filter(Boolean).join(' ').toLowerCase();
+    ];
+    // Walk up Shadow DOM hosts (e.g. Reddit <faceplate-text-input name="username" label="...">, Shoelace <sl-input>)
+    let root = el.getRootNode?.();
+    for (let depth = 0; root && root.host && depth < 6; depth++) {
+      const host = root.host;
+      parts.push(
+        host.getAttribute?.('name'),
+        host.id,
+        host.getAttribute?.('label'),
+        host.getAttribute?.('placeholder'),
+        host.getAttribute?.('aria-label'),
+        host.getAttribute?.('autocomplete'),
+        host.getAttribute?.('data-testid'),
+      );
+      root = host.getRootNode?.();
+    }
+    try {
+      if (el.labels?.length) {
+        for (const lbl of el.labels) parts.push(lbl.textContent);
+      }
+      const rootNode = el.getRootNode?.();
+      if (el.id && rootNode?.querySelector) {
+        const lbl = rootNode.querySelector(`label[for="${CSS.escape(el.id)}"]`);
+        if (lbl) parts.push(lbl.textContent);
+      }
+    } catch {}
+    return parts.filter(Boolean).join(' ').toLowerCase();
   }
 
   const allInputs = collectInputs(document).filter(isVisible);
@@ -330,19 +378,25 @@ function fillLoginFieldsInDocument(payload) {
   const skipped = [];
 
   const passwordInput = allInputs.find(el => (el.type || '').toLowerCase() === 'password') || null;
-  const totpInput = allInputs.find(el => {
+  // Detect segmented single-char OTP boxes (e.g. 6 consecutive maxlength="1" inputs).
+  const singleCharInputs = allInputs.filter(el => el !== passwordInput && el.maxLength === 1 && ['text', 'tel', 'number', ''].includes((el.type || 'text').toLowerCase()));
+  const segmentedOtpBoxes = (totpCode && singleCharInputs.length >= totpCode.length && singleCharInputs.length <= 8)
+    ? singleCharInputs.slice(0, totpCode.length)
+    : null;
+  const totpInput = segmentedOtpBoxes ? null : (allInputs.find(el => {
     if (el === passwordInput) return false;
     const h = fieldHints(el);
     return /\b(one-time-code|otp|totp|2fa|mfa|verification|auth.?code|passcode|token)\b/i.test(h);
-  }) || null;
+  }) || null);
+  const otpSet = new Set(segmentedOtpBoxes || (totpInput ? [totpInput] : []));
   const userInput = allInputs.find(el => {
-    if (el === passwordInput || el === totpInput) return false;
+    if (el === passwordInput || otpSet.has(el)) return false;
     const t = (el.type || 'text').toLowerCase();
     if (!['text', 'email', 'tel', ''].includes(t)) return false;
     const h = fieldHints(el);
     if (/\b(search|query|filter|captcha)\b/i.test(h)) return false;
     return t === 'email' || /\b(user|login|email|account|identifier|phone|mobile|name)\b/i.test(h);
-  }) || (passwordInput ? allInputs.find(el => el !== passwordInput && el !== totpInput && ['text', 'email', 'tel', ''].includes((el.type || 'text').toLowerCase())) : null);
+  }) || (passwordInput ? allInputs.find(el => el !== passwordInput && !otpSet.has(el) && ['text', 'email', 'tel', ''].includes((el.type || 'text').toLowerCase())) : null);
 
   if (username) {
     if (userInput && setInputValue(userInput, username)) filled.push('username');
@@ -353,8 +407,15 @@ function fillLoginFieldsInDocument(payload) {
     else skipped.push('password');
   }
   if (totpCode) {
-    if (totpInput && setInputValue(totpInput, totpCode)) filled.push('totp');
-    else skipped.push('totp');
+    if (segmentedOtpBoxes) {
+      const okAll = segmentedOtpBoxes.every((box, i) => setInputValue(box, totpCode[i] || ''));
+      if (okAll) filled.push('totp');
+      else skipped.push('totp');
+    } else if (totpInput && setInputValue(totpInput, totpCode)) {
+      filled.push('totp');
+    } else {
+      skipped.push('totp');
+    }
   }
 
   return {
@@ -364,7 +425,7 @@ function fillLoginFieldsInDocument(payload) {
     detectedFields: {
       username: Boolean(userInput),
       password: Boolean(passwordInput),
-      totp: Boolean(totpInput),
+      totp: Boolean(totpInput || segmentedOtpBoxes),
     },
     protected: true,
   };

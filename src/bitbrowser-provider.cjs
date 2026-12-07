@@ -446,9 +446,9 @@ class BitBrowserProvider extends EventEmitter {
     const id = String(bitProfileId || '').trim();
     if (!id) throw new Error('请指定比特环境 ID。');
     const body = { ids: [id] };
-    if (typeof username === 'string') body.userName = username.slice(0, 200);
-    if (typeof password === 'string') body.password = password.slice(0, 256);
-    if (typeof totpSecret === 'string') body.faSecretKey = totpSecret.slice(0, 256);
+    if (typeof username === 'string' && username.trim()) body.userName = username.trim().slice(0, 200);
+    if (typeof password === 'string' && password.length > 0) body.password = password.slice(0, 256);
+    if (typeof totpSecret === 'string' && totpSecret.trim()) body.faSecretKey = totpSecret.trim().slice(0, 256);
     if (typeof platform === 'string' && platform.trim()) body.platform = platform.trim().slice(0, 120);
     if (typeof url === 'string' && url.trim()) body.url = url.trim().slice(0, 400);
     if (typeof remark === 'string') body.remark = remark.slice(0, 500);
