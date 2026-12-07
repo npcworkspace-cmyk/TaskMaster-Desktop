@@ -19,6 +19,7 @@ const { BitBrowserProvider } = require('../src/bitbrowser-provider.cjs');
 const {
   generateTotp,
   loadProfileCredentials,
+  normalizeOrigin,
   originMatchScore,
   fillLoginFieldsInDocument,
 } = require('../src/profile-credentials.cjs');
@@ -766,6 +767,283 @@ test('v1.2.1 double-blind hardening: otpauth params, empty-secret preservation, 
       const obsOverlay = await engine.observe({ scope: 'visible' });
       assert.ok(Array.isArray(obsOverlay.blockers) && obsOverlay.blockers.some(b => b.id === 'extInnerBackdrop'),
         `Shadow DOM extension overlay must appear in observe.blockers: ${JSON.stringify(obsOverlay.blockers)}`);
+    } finally {
+      await chrome.shutdownAll().catch(() => {});
+      server.close();
+    }
+  } finally {
+    await fsp.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('v1.2.2 #R1-#R8 regression suite: high-DPI viewport reset, RTE consume-and-clear uploadChooser, nested Shadow listbox, 1200ms delayed POST, 700ms SPA pushState, delta+truncated priority, BitBrowser encoded origin & fixed-ball auto-dodge + clickAt verify', async () => {
+  const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'tm-v122-r1r8-'));
+  const sampleImg = path.join(tmpDir, 'post_image.jpg');
+  await fsp.writeFile(sampleImg, Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0, 16, 74, 70, 73, 70, 0, 1, 1, 0, 0, 1, 0, 1, 0, 0, 0xff, 0xd9]));
+
+  try {
+    // #R7: BitBrowser percent-encoded login redirect URL cleans to standard origin
+    const encodedUrl = 'https%3A%2F%2Fold.reddit.com%2Flogin%2F%3Freason%3Dlor2%26dest%3Dhttps%253A%252F%252Fold.reddit.com%252F';
+    let bitMode = 'urlOnly';
+    const bitServer = http.createServer((req, res) => {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({
+        success: true,
+        data: {
+          id: 'bit-r7',
+          name: 'Reddit-Encoded',
+          platform: bitMode === 'withPlatform' ? 'https://www.reddit.com' : '',
+          url: encodedUrl,
+          userName: 'r7_user',
+          password: 'R7Password!1',
+          faSecretKey: 'JBSWY3DPEHPK3PXP',
+          proxyType: 'noproxy',
+          browserFingerPrint: { coreVersion: '158' },
+        },
+      }));
+    });
+    await new Promise(r => bitServer.listen(0, '127.0.0.1', r));
+    try {
+      const bit = new BitBrowserProvider({ baseUrl: `http://127.0.0.1:${bitServer.address().port}` });
+      const d1 = await bit.getProfileDetail('bit-r7');
+      assert.equal(d1.credential.origin, 'https://old.reddit.com', '#R7: must decode percent-encoded URL to clean origin');
+      assert.doesNotMatch(d1.credential.origin, /%3A|%2F|\?/i);
+      assert.equal(d1.url, 'https://old.reddit.com');
+
+      bitMode = 'withPlatform';
+      const d2 = await bit.getProfileDetail('bit-r7');
+      assert.equal(d2.credential.origin, 'https://www.reddit.com', '#R7: clean platform domain takes precedence as primary origin');
+      assert.equal(normalizeOrigin('http://[::1]:8080/login'), 'http://[::1]:8080', 'IPv6 loopback origin preserved');
+      assert.equal(normalizeOrigin('https://www.reddit.com/login?dest=https%3A%2F%2Fold.reddit.com%2F'), 'https://www.reddit.com', 'valid URL with encoded query param stays clean');
+      assert.equal(normalizeOrigin('old.reddit.com%2Flogin'), 'https://old.reddit.com', 'bare percent-encoded domain+path decoded cleanly');
+      assert.equal(normalizeOrigin('notadomain'), '', 'bare invalid hostname rejected');
+    } finally {
+      bitServer.close();
+    }
+
+    // #R1, #R2, #R3, #R4, #R5, #R6, #R8 on Real Chrome 158
+    const server = http.createServer((req, res) => {
+      if (req.url === '/api/comment' && req.method === 'POST') {
+        setTimeout(() => {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end('{"ok":true,"commentId":"c1"}');
+        }, 1200);
+        return;
+      }
+      if (req.url === '/api/slow-hang' && req.method === 'POST') {
+        setTimeout(() => {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end('{"ok":true}');
+        }, 4200);
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.end(`<!doctype html>
+<html>
+<head><title>R-Suite Home</title>
+<style>
+  body { margin: 0; padding: 16px; font-family: sans-serif; min-height: 2600px; }
+  #fixedBall { position: fixed; left: 20px; top: 180px; width: 52px; height: 48px; z-index: 9999; background: rgba(255,0,0,0.6); }
+  #smallBtn { position: absolute; left: 24px; top: 184px; width: 44px; height: 40px; }
+  #extCover { display: none; position: fixed; inset: 0; z-index: 2147483640; background: rgba(0,0,0,0.45); }
+  #extCloseBtn { position: fixed; left: 40px; top: 40px; width: 60px; height: 36px; z-index: 2147483641; }
+</style>
+</head>
+<body>
+  <div id="topControls">
+    <button id="rteImgBtn">Insert RTE Image</button>
+    <input id="rteFileInput" type="file" accept="image/*" style="display:none">
+    <div id="rteBody"></div>
+
+    <x-display-mode id="displayMode" role="listbox" aria-label="Display Mode"></x-display-mode>
+
+    <button id="commentBtn" onclick="fetch('/api/comment',{method:'POST',body:'hi'})">Submit Delayed Comment</button>
+    <button id="hangBtn" onclick="fetch('/api/slow-hang',{method:'POST',body:'hang'})">Submit Hung Write</button>
+    <a id="spaPrivacyLink" href="/settings/privacy">Privacy Settings</a>
+  </div>
+
+  <main id="mainRegion">
+    <h1>Profile Settings</h1>
+    <p>Old page content</p>
+  </main>
+
+  <button id="smallBtn" onclick="window.__smallBtnClicked = true; document.getElementById('rteBody').dataset.hit='1';">Chat</button>
+  <div id="fixedBall">Ball</div>
+
+  <div id="extCover">
+    <button id="extCloseBtn" onclick="document.getElementById('extCover').remove();">X</button>
+  </div>
+
+  <!-- 35 compact sidebar rules (70 visible headings+links > 45 limit) in a tight grid alongside off-screen Reply button to force mode:"delta", truncated:true (#R6) -->
+  <div style="margin-top: 900px; display: flex; gap: 12px; align-items: flex-end;">
+    <div id="sidebarRules" style="width: 360px; display: flex; flex-wrap: wrap; gap: 2px; font-size: 9px; line-height: 10px;">
+      ${Array.from({ length: 35 }, (_, i) => `<div style="width:110px"><h3 style="margin:0;font-size:9px">Rule ${i + 1}</h3><a href="#rule-${i + 1}">Link ${i + 1}</a></div>`).join('')}
+    </div>
+    <div id="commentThread">
+      <button id="offscreenReplyBtn">Reply to u/elefhino</button>
+      <div id="replyMount" style="display:flex;gap:6px;align-items:center;margin-top:6px;"></div>
+    </div>
+  </div>
+
+  <script>
+    // #R2: RTE consume-and-clear file input (sync reads file, inserts preview img, immediately sets input.value = '')
+    const rteInput = document.getElementById('rteFileInput');
+    document.getElementById('rteImgBtn').addEventListener('click', () => rteInput.click());
+    rteInput.addEventListener('change', e => {
+      const f = e.target.files?.[0];
+      if (!f) return;
+      const img = document.createElement('img');
+      img.alt = f.name;
+      img.src = 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==';
+      document.getElementById('rteBody').appendChild(img);
+      e.target.value = '';
+    });
+
+    // #R3: Custom element with role="listbox" whose role="option" nodes live inside nested shadowRoot + slot!
+    const dmHost = document.getElementById('displayMode');
+    const dmSr = dmHost.attachShadow({ mode: 'open' });
+    dmSr.innerHTML = '<div class="outer"><div id="nestedHost"></div></div>';
+    const nested = dmSr.getElementById('nestedHost');
+    const nestedSr = nested.attachShadow({ mode: 'open' });
+    nestedSr.innerHTML = '<div role="option" data-value="light" aria-selected="false">Light</div><div role="option" data-value="dark" aria-selected="true">Dark</div>';
+    for (const opt of nestedSr.querySelectorAll('[role="option"]')) {
+      opt.addEventListener('click', () => {
+        for (const o of nestedSr.querySelectorAll('[role="option"]')) o.setAttribute('aria-selected', 'false');
+        opt.setAttribute('aria-selected', 'true');
+        window.__selectedTheme = opt.getAttribute('data-value');
+      });
+    }
+
+    // #R5: SPA pushState + 700ms async title & main DOM replacement
+    document.getElementById('spaPrivacyLink').addEventListener('click', e => {
+      e.preventDefault();
+      history.pushState({}, '', '/settings/privacy');
+      setTimeout(() => {
+        document.title = 'Privacy Settings - New Route';
+        document.getElementById('mainRegion').innerHTML = '<h1>Privacy Controls</h1><button id="newRouteBtn">Allow people to follow you</button>';
+      }, 700);
+    });
+
+    // #R6: Clicking offscreen Reply mounts a newly focused textbox + Comment/Cancel buttons
+    document.getElementById('offscreenReplyBtn').addEventListener('click', () => {
+      document.getElementById('replyMount').innerHTML =
+        '<textarea id="replyBox" aria-label="Reply to u/elefhino"></textarea>' +
+        '<button id="replySubmitBtn">Comment</button>' +
+        '<button id="replyCancelBtn">Cancel</button>';
+      document.getElementById('replyBox').focus();
+    });
+  </script>
+</body>
+</html>`);
+    });
+    await new Promise(r => server.listen(0, '127.0.0.1', r));
+    const baseUrl = `http://127.0.0.1:${server.address().port}/`;
+    const chrome = new NativeChromeProvider({ userDataRoot: path.join(tmpDir, 'chrome') });
+
+    try {
+      const { page } = await chrome.openTab('v122-e2e', { url: baseUrl, launchMode: 'headless' });
+      const engine = new BrowserEngine({ view: { webContents: page }, id: 'v122-tab' });
+
+      // #R1: setViewport(390, 844) -> simulate scale drift -> reset:true restores native within <=2px!
+      const preM = await page.sendCommand('Page.getLayoutMetrics');
+      const nativeW = Math.round((preM.cssVisualViewport || preM.cssLayoutViewport).clientWidth);
+      const nativeH = Math.round((preM.cssVisualViewport || preM.cssLayoutViewport).clientHeight);
+      await engine.setViewport({ width: 390, height: 844 });
+      await page.sendCommand('Emulation.setPageScaleFactor', { pageScaleFactor: 1.66 }).catch(() => {});
+      const resetRes = await engine.setViewport({ reset: true });
+      assert.equal(resetRes.viewport.overridden, false);
+      assert.ok(Math.abs(resetRes.viewport.width - nativeW) <= 2, `#R1: reset width ${resetRes.viewport.width} must match native ${nativeW}`);
+      assert.ok(Math.abs(resetRes.viewport.height - nativeH) <= 2, `#R1: reset height ${resetRes.viewport.height} must match native ${nativeH}`);
+
+      // #R2: RTE consume-and-clear uploadChooser succeeds with consumedByPage:true!
+      const obs0 = await engine.observe({ scope: 'all', limit: 45 });
+      const rteBtn = obs0.elements.find(e => e.name === 'Insert RTE Image');
+      assert.ok(rteBtn);
+      const upRte = await engine.act({ type: 'uploadChooser', ref: rteBtn.ref, revision: obs0.revision, files: [sampleImg] });
+      assert.equal(upRte.ok, true, `#R2: RTE consume-and-clear uploadChooser must NOT throw upload_unconfirmed: ${JSON.stringify(upRte)}`);
+      assert.equal(upRte.verified, true);
+      assert.equal(upRte.upload.consumedByPage, true);
+
+      // #R3: Nested Shadow DOM ARIA listbox selectOption!
+      const obs1 = await engine.observe({ scope: 'all', limit: 45 });
+      const dm = obs1.elements.find(e => e.role === 'listbox' && e.name === 'Display Mode');
+      assert.ok(dm, 'Display Mode listbox must be observable');
+      const selLight = await engine.act({ type: 'selectOption', ref: dm.ref, revision: obs1.revision, option: { label: 'Light' } });
+      assert.equal(selLight.ok, true, `#R3: nested Shadow DOM selectOption(Light) must succeed: ${JSON.stringify(selLight)}`);
+      assert.equal(selLight.verified, true);
+      assert.equal(selLight.selection.value, 'light');
+      const themeVal = (await page.sendCommand('Runtime.evaluate', { expression: 'window.__selectedTheme', returnByValue: true }))?.result?.value;
+      assert.equal(themeVal, 'light');
+
+      // #R4: 1200ms delayed POST 200 verifies as verified:true; 4200ms hung POST exposes outcome.pendingMutations!
+      const obs2 = await engine.observe({ scope: 'all', limit: 45 });
+      const delayBtn = obs2.elements.find(e => e.name === 'Submit Delayed Comment');
+      const delayRes = await engine.act({ type: 'click', ref: delayBtn.ref, revision: obs2.revision });
+      assert.equal(delayRes.verified, true, `#R4: 1200ms delayed POST 200 must verify: ${JSON.stringify(delayRes)}`);
+
+      const obs2b = await engine.observe({ scope: 'all', limit: 45 });
+      const hangBtn = obs2b.elements.find(e => e.name === 'Submit Hung Write');
+      const hangRes = await engine.act({ type: 'click', ref: hangBtn.ref, revision: obs2b.revision });
+      assert.equal(hangRes.verified, false);
+      assert.equal(hangRes.outcome.state, 'pending_async');
+      assert.ok(Array.isArray(hangRes.outcome.pendingMutations) && hangRes.outcome.pendingMutations.some(m => m.path === '/api/slow-hang'),
+        `#R4: in-flight write timeout must expose outcome.pendingMutations: ${JSON.stringify(hangRes.outcome)}`);
+
+      // #R8a: Small 44x40 button 100% covered by small fixed ball auto-dodges via scroll and succeeds!
+      const obs3 = await engine.observe({ scope: 'all', limit: 45 });
+      const smallBtn = obs3.elements.find(e => e.name === 'Chat');
+      assert.ok(smallBtn);
+      const dodgeRes = await engine.act({ type: 'click', ref: smallBtn.ref, revision: obs3.revision });
+      assert.equal(dodgeRes.ok, true, `#R8a: small fixed floating ball occlusion must auto-dodge: ${JSON.stringify(dodgeRes)}`);
+      const wasDodged = (await page.sendCommand('Runtime.evaluate', { expression: 'Boolean(window.__smallBtnClicked)', returnByValue: true }))?.result?.value;
+      assert.equal(wasDodged, true);
+
+      // #R8b: clickAt closing non-semantic high z-index overlay returns verified:true!
+      await page.sendCommand('Runtime.evaluate', { expression: 'window.scrollTo(0, 0); document.getElementById("extCover").style.display="block";' });
+      const obsOv = await engine.observe({ scope: 'visible' });
+      assert.ok(obsOv.blockers?.some(b => b.id === 'extCover'));
+      const capOv = await captureRegion({ engine, options: { revision: obsOv.revision, maxWidth: 800 } });
+      // Close button is at CSS (40..100, 40..76); map CSS (65, 55) into capture image pixels
+      const ptX = Math.round(65 * capOv.width / capOv.rect.width);
+      const ptY = Math.round(55 * capOv.height / capOv.rect.height);
+      const closeOvRes = await engine.act({ type: 'clickAt', captureId: capOv.captureId, point: { x: ptX, y: ptY } });
+      assert.equal(closeOvRes.ok, true);
+      assert.equal(closeOvRes.verified, true, `#R8b: clickAt dismissing overlay must return verified:true: ${JSON.stringify(closeOvRes)}`);
+
+      // #R6: Long page with 55 pre-existing off-screen sidebar rules + off-screen Reply button:
+      // even when mode:"delta" & truncated:true, newly mounted focused textbox + Comment/Cancel MUST survive!
+      const obsBeforeReply = await engine.observe({ scope: 'visible', limit: 45 });
+      const replyFound = await engine.find({ query: 'Reply to u/elefhino', role: 'button' });
+      assert.ok(replyFound.elements[0]);
+      const replyClick = await engine.act({
+        type: 'click',
+        ref: replyFound.elements[0].ref,
+        revision: replyFound.revision,
+        since: obsBeforeReply.cacheKey,
+        limit: 45,
+      });
+      assert.equal(replyClick.ok, true);
+      assert.equal(replyClick.snapshot.mode, 'delta', `#R6: expected delta mode, got ${replyClick.snapshot.mode}`);
+      assert.equal(replyClick.snapshot.truncated, true, '#R6: snapshot must actually be truncated (>45 visible elements)');
+      assert.ok(replyClick.snapshot.elements.some(e => e.role === 'textbox' && e.name === 'Reply to u/elefhino'),
+        `#R6: newly mounted focused textbox MUST survive truncated delta snapshot: ${JSON.stringify(replyClick.snapshot.elements.map(e => `${e.role}:${e.name}`).slice(0, 15))}`);
+      assert.ok(replyClick.snapshot.elements.some(e => e.role === 'button' && e.name === 'Comment'),
+        '#R6: newly mounted Comment button MUST survive truncated delta snapshot');
+      assert.ok(replyClick.snapshot.elements.some(e => e.role === 'button' && e.name === 'Cancel'),
+        '#R6: newly mounted Cancel button MUST survive truncated delta snapshot');
+
+      // #R5: SPA pushState + 700ms delayed title & DOM replacement settles before returning snapshot!
+      await page.sendCommand('Runtime.evaluate', { expression: 'window.scrollTo(0, 0);' });
+      const obsSpa = await engine.observe({ scope: 'all', limit: 45 });
+      const spaLink = obsSpa.elements.find(e => e.name === 'Privacy Settings');
+      assert.ok(spaLink);
+      const spaClick = await engine.act({ type: 'click', ref: spaLink.ref, revision: obsSpa.revision });
+      assert.equal(spaClick.ok, true);
+      assert.match(spaClick.snapshot.url, /\/settings\/privacy$/);
+      assert.equal(spaClick.snapshot.title, 'Privacy Settings - New Route',
+        `#R5: SPA click must wait for new route title instead of returning old title: ${JSON.stringify({ url: spaClick.snapshot.url, title: spaClick.snapshot.title })}`);
+      assert.ok(spaClick.snapshot.elements.some(e => e.name === 'Allow people to follow you'),
+        '#R5: SPA click snapshot must include new route DOM controls');
     } finally {
       await chrome.shutdownAll().catch(() => {});
       server.close();

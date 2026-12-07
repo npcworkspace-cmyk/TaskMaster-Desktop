@@ -232,6 +232,7 @@ class CdpPageAdapter extends EventEmitter {
         this._url = params.url || this._url;
         this.emit('did-navigate-in-page', {}, this._url, true);
         void this.refreshHistory();
+        void this.refreshTitle();
       } else {
         this.emit('did-navigate-in-page', {}, params.url || '', false);
       }

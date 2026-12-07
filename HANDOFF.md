@@ -4,7 +4,7 @@
 
 | 项目 | 当前状态 |
 |---|---|
-| 正式版本 | `v1.2.1`（`main` 分支） |
+| 正式版本 | `v1.2.2`（`main` 分支） |
 | 远端仓库 | `https://github.com/npcworkspace-cmyk/TaskMaster-Desktop.git` |
 | 架构模式 | 纯 Profile 管理器（Electron 轻量壳）+ **双引擎真实 Chrome CDP**（`NativeChromeProvider` + `BitBrowserProvider`） |
 

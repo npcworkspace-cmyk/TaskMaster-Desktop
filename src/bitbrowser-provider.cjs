@@ -6,6 +6,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { setTimeout: delay } = require('node:timers/promises');
 const { CdpBrowserConnection } = require('./chrome-runtime.cjs');
+const { normalizeOrigin } = require('./profile-credentials.cjs');
 
 const DEFAULT_BASE_URL = 'http://127.0.0.1:54345';
 const DEFAULT_MIN_INTERVAL_MS = 280;
@@ -393,10 +394,16 @@ class BitBrowserProvider extends EventEmitter {
           ...(row.city && { city: String(row.city) }),
           ...(row.country && { country: String(row.country) }),
         };
+    const rawPlatform = String(row.platform || '').trim();
+    const rawUrl = String(row.url || '').trim();
+    const cleanPlatformOrigin = normalizeOrigin(rawPlatform);
+    const cleanUrlOrigin = normalizeOrigin(rawUrl);
+    const cleanOrigin = cleanPlatformOrigin || cleanUrlOrigin || '';
     const credential = (row.userName || row.password || row.faSecretKey) ? {
       credentialId: `bit:${id}`,
-      origin: String(row.url || row.platform || '').trim(),
-      platform: String(row.platform || '').trim(),
+      origin: cleanOrigin,
+      ...(rawUrl && rawUrl !== cleanOrigin ? { rawUrl: rawUrl.slice(0, 400) } : {}),
+      platform: rawPlatform,
       username: String(row.userName || '').trim(),
       password: String(row.password || ''),
       totpSecret: String(row.faSecretKey || '').trim(),
@@ -411,8 +418,9 @@ class BitBrowserProvider extends EventEmitter {
       name: String(row.name || row.seq || id).trim(),
       group: String(row.groupName || row.groupId || '').trim(),
       groupId: row.groupId ? String(row.groupId) : '',
-      platform: String(row.platform || '').trim(),
-      url: String(row.url || '').trim(),
+      platform: rawPlatform,
+      url: cleanUrlOrigin || rawUrl,
+      ...(rawUrl && cleanUrlOrigin && rawUrl !== cleanUrlOrigin ? { rawUrl: rawUrl.slice(0, 400) } : {}),
       notes: String(row.remark || '').trim(),
       coreProduct,
       coreVersion: rawCore ? String(rawCore) : null,

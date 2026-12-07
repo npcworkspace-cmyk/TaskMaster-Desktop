@@ -81,12 +81,28 @@ function generateTotp(rawSecret, { timeMs = Date.now(), step, digits, algorithm 
 }
 
 function normalizeOrigin(raw) {
-  const text = String(raw || '').trim();
+  let text = String(raw || '').trim();
   if (!text) return '';
+  // Safely unwrap percent-encoded URLs (e.g. BitBrowser redirect/login URLs like "https%3A%2F%2Fold.reddit.com%2F...")
+  // without altering query parameters of already-valid http(s):// URLs.
+  for (let pass = 0; pass < 2; pass++) {
+    if (/^https?:\/\//i.test(text) || !/%[0-9a-f]{2}/i.test(text)) break;
+    try {
+      const decoded = decodeURIComponent(text);
+      if (!decoded || decoded === text) break;
+      text = decoded.trim();
+    } catch {
+      break;
+    }
+  }
   const withScheme = /^[a-z][a-z0-9+.-]*:\/\//i.test(text) ? text : `https://${text}`;
   try {
     const u = new URL(withScheme);
     if (!['http:', 'https:'].includes(u.protocol)) return '';
+    if (!u.hostname || u.hostname.includes('%') ||
+        (u.hostname !== 'localhost' && !u.hostname.startsWith('[') && !u.hostname.includes('.'))) {
+      return '';
+    }
     return u.origin.toLowerCase();
   } catch {
     return '';

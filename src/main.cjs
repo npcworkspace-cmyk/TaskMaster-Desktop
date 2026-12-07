@@ -1264,6 +1264,7 @@ async function runFormBatch(entry, steps) {
   let completed = 0;
   let code;
   let navigated = false;
+  let pendingMutations;
   for (const step of steps) {
     if (entry.humanLock) { code = 'human_locked'; break; }
     if (entry.handoff.verification || entry.engine.nativeDialogs?.current) { code = 'dialog'; break; }
@@ -1272,7 +1273,12 @@ async function runFormBatch(entry, steps) {
       ? await entry.engine.wait({ condition: step.condition, timeoutMs: step.timeoutMs })
       : await entry.engine.act(step, entry.actionTaskScope, { formBatch: true });
     results.push(result);
-    if (result.ok !== true || result.verified !== true) { code = result.code || 'unverified_step'; break; }
+    if (result.ok !== true || result.verified !== true) {
+      const stepPending = result.pendingMutations?.length ? result.pendingMutations : result.outcome?.pendingMutations;
+      code = result.code || (stepPending?.length ? 'pending_async' : 'unverified_step');
+      if (stepPending?.length) pendingMutations = stepPending;
+      break;
+    }
     completed++;
     // Only interrupt on NEW dialogs that appeared during this step (#B5), not pre-existing open modals!
     if (result.blocker || result.dialog || result.diff?.addedDialogs?.length || entry.engine.nativeDialogs?.current) {
@@ -1299,6 +1305,7 @@ async function runFormBatch(entry, steps) {
     requested: steps.length,
     results,
     ...(navigated && { navigated: true, url: page.getURL(), title: page.getTitle() }),
+    ...(pendingMutations?.length && { pendingMutations }),
     ...(code && { code }),
   };
 }
@@ -1620,10 +1627,12 @@ async function collectProfileCredentials(profileId, { origin, includeSecrets = f
             (!c.origin || !v.origin || originMatchScore(v.origin, c.origin) > 0)));
         if (!alreadyInVault) {
           const totp = c.totpSecret ? generateTotp(c.totpSecret) : null;
+          const cleanOrigin = normalizeOrigin(c.origin) || normalizeOrigin(c.platform) || '';
           const record = {
             credentialId: c.credentialId,
             profileId,
-            origin: normalizeOrigin(c.origin) || c.origin || '',
+            origin: cleanOrigin,
+            ...(c.rawUrl && c.rawUrl !== cleanOrigin ? { rawUrl: c.rawUrl } : {}),
             platform: c.platform || '',
             username: c.username || '',
             hasPassword: Boolean(c.password),
@@ -1654,7 +1663,8 @@ async function resolveProfileCredentialSecrets(profileId, { credentialId, origin
         candidates.push({
           credentialId: c.credentialId,
           profileId,
-          origin: normalizeOrigin(c.origin) || c.origin || '',
+          origin: normalizeOrigin(c.origin) || normalizeOrigin(c.platform) || '',
+          ...(c.rawUrl ? { rawUrl: c.rawUrl } : {}),
           platform: c.platform || '',
           username: c.username || '',
           password: c.password || '',

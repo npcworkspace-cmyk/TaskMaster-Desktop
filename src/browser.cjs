@@ -989,24 +989,53 @@ function selectAriaOption(option, change) {
 
   const norm = v => String(v || '').normalize('NFKC').replace(/\s+/gu, ' ').trim().toLowerCase();
   const seen = new Set();
+  const visitedNodes = new Set();
+  const isOptionRole = r => r === 'option' || r === 'menuitemradio' || (role === 'listbox' && r === 'radio');
   const collectOptions = (node, out = [], depth = 0) => {
-    if (!node || depth > 8) return out;
+    if (!node || depth > 10 || visitedNodes.has(node)) return out;
+    visitedNodes.add(node);
+    // Recursively enter the container's own shadowRoot as well as slotted elements (#R3).
+    if (node.shadowRoot) collectOptions(node.shadowRoot, out, depth + 1);
+    if (node.tagName === 'SLOT' && typeof node.assignedElements === 'function') {
+      for (const assigned of node.assignedElements({ flatten: true })) {
+        const ar = (assigned.getAttribute?.('role') || '').toLowerCase();
+        if (isOptionRole(ar) && !seen.has(assigned)) {
+          seen.add(assigned);
+          out.push(assigned);
+        }
+        collectOptions(assigned, out, depth + 1);
+      }
+    }
     const list = node.querySelectorAll ? node.querySelectorAll('*') : [];
     for (const el of list) {
-      if (seen.has(el)) continue;
       const r = (el.getAttribute?.('role') || '').toLowerCase();
-      if (r === 'option' || r === 'menuitemradio') {
+      if (isOptionRole(r) && !seen.has(el)) {
         seen.add(el);
         out.push(el);
       }
       if (el.shadowRoot) collectOptions(el.shadowRoot, out, depth + 1);
+      if (el.tagName === 'SLOT' && typeof el.assignedElements === 'function') {
+        collectOptions(el, out, depth + 1);
+      }
     }
     return out;
   };
   const allOptions = [];
   for (const c of containers) collectOptions(c, allOptions);
-  const enabledOptions = allOptions.filter(el =>
-    el.isConnected && !el.matches(':disabled,[aria-disabled="true"]') && !el.closest('[hidden],[inert],[aria-hidden="true"]'));
+  const isOptionVisible = el => {
+    if (!el.isConnected || el.matches(':disabled,[aria-disabled="true"]')) return false;
+    let cur = el;
+    for (let d = 0; cur && d < 20; d++) {
+      if (cur.nodeType === 1) {
+        if (cur.matches('[hidden],[inert],[aria-hidden="true"]')) return false;
+        const st = getComputedStyle(cur);
+        if (st.display === 'none' || st.visibility === 'hidden') return false;
+      }
+      cur = cur.assignedSlot || cur.parentElement || cur.getRootNode?.()?.host || null;
+    }
+    return true;
+  };
+  const enabledOptions = allOptions.filter(isOptionVisible);
   if (!enabledOptions.length) {
     // Signal caller that a collapsed combobox needs expanding before selecting options.
     if (!change && role === 'combobox' && this.getAttribute('aria-expanded') === 'false') {
@@ -1300,10 +1329,11 @@ class BrowserEngine {
     this.lastObservedRefs = new Set();
     this.actionCounter = 0;
     this.mutationPending = new Map();
+    this.readPending = new Map();
     this.recentMutations = [];
     this.mutationListeners = new Set();
     if (typeof this.contents.debugger?.on === 'function') {
-      const TELEMETRY_WRITE_RE = /(?:^|\/)(?:events?|telemetry|analytics|beacon|metrics|logging|pixel|collect|sentry|datadog|rum|track(?:ing)?)(?:\/|$|\?)/i;
+      const TELEMETRY_WRITE_RE = /(?:^|\/)(?:events?|telemetry|analytics|beacon|metrics|logging|pixel|collect|sentry|datadog|rum|reports?|track(?:ing)?)(?:\/|$|\?)/i;
       const rootDomain = rawUrl => {
         try {
           const h = new URL(rawUrl).hostname.toLowerCase().replace(/^www\./, '');
@@ -1318,30 +1348,43 @@ class BrowserEngine {
           this.requestMethods.set(params.requestId, m);
           if (this.requestMethods.size > 512) this.requestMethods.delete(this.requestMethods.keys().next().value);
           const isPing = params.type === 'Ping';
+          let pathname = '';
+          try { pathname = new URL(params.request.url).pathname.slice(0, 100); } catch {}
+          const pageDomain = rootDomain(this.contents.getURL?.() || '');
+          const reqDomain = rootDomain(params.request.url || '');
+          const firstParty = !pageDomain || !reqDomain || pageDomain === reqDomain;
           if (!isPing && ['POST', 'PUT', 'PATCH', 'DELETE'].includes(m)) {
-            let pathname = '';
-            try { pathname = new URL(params.request.url).pathname.slice(0, 100); } catch {}
-            const pageDomain = rootDomain(this.contents.getURL?.() || '');
-            const reqDomain = rootDomain(params.request.url || '');
-            const firstParty = !pageDomain || !reqDomain || pageDomain === reqDomain;
             const telemetry = !firstParty || TELEMETRY_WRITE_RE.test(pathname);
             this.mutationPending.set(params.requestId, {
               method: m, url: params.request.url, path: pathname, telemetry, at: Date.now(),
             });
             if (this.mutationPending.size > 128) this.mutationPending.delete(this.mutationPending.keys().next().value);
+          } else if (m === 'GET' && firstParty && ['XHR', 'Fetch', 'Document'].includes(params.type) && !TELEMETRY_WRITE_RE.test(pathname)) {
+            this.readPending.set(params.requestId, { url: params.request.url, path: pathname, at: Date.now() });
+            if (this.readPending.size > 64) this.readPending.delete(this.readPending.keys().next().value);
           }
         } else if (method === 'Network.loadingFailed' && params?.requestId) {
           this.requestMethods.delete(params.requestId);
           this.mutationPending.delete(params.requestId);
+          this.readPending.delete(params.requestId);
+        } else if ((method === 'Network.loadingFinished' || method === 'Network.requestServedFromCache') && params?.requestId) {
+          if (this.readPending.delete(params.requestId)) {
+            this.signals?.changed();
+          }
         } else if (method === 'Network.responseReceived' && params?.requestId && params?.response) {
           const reqMethod = this.requestMethods.get(params.requestId) || '';
           this.requestMethods.delete(params.requestId);
+          if (this.readPending.delete(params.requestId)) {
+            this.signals?.changed();
+          }
           const pending = this.mutationPending.get(params.requestId);
           if (pending) {
             this.mutationPending.delete(params.requestId);
             const rec = { ...pending, status: params.response.status, ok: params.response.status >= 200 && params.response.status < 400 };
             this.recentMutations.push(rec);
             if (this.recentMutations.length > 32) this.recentMutations.shift();
+            // Wake active settle loop immediately when a tracked non-telemetry write responds (#R4).
+            if (!pending.telemetry) this.signals?.changed();
           }
           for (const listener of this.mutationListeners) {
             try { listener({ ...params, method: reqMethod }); } catch {}
@@ -1403,6 +1446,7 @@ class BrowserEngine {
       semanticsOnly ? [] : Promise.all(routes.map(sessionId =>
         this.command('DOMSnapshot.captureSnapshot', { computedStyles: ['cursor'] }, sessionId).catch(() => null))),
       Promise.all(routes.map(sessionId => this.command('Page.getLayoutMetrics', {}, sessionId).catch(() => null))),
+      this.contents.refreshTitle?.().catch(() => null),
     ]);
     const check = await this.frameSessions.read({ includeExtensions });
     const activeFrames = new Set(frameScope(check.frames, frameId).map(documentKey));
@@ -1666,25 +1710,59 @@ class BrowserEngine {
     const selected = forScope(current, region, frameId);
     const previous = this.cache.get(since) || [...this.cache.values()].find((item) => item.revision === since
       && item.region === region && item.frameId === frameId && item.size === size);
-    const knownRefs = previous
-      ? new Set(previous.elements.map(el => el.ref))
-      : this.lastObservedRefs;
+    // Use full-page lastObservedRefs to distinguish TRULY newly mounted controls from pre-existing off-screen sidebar items that merely scrolled into view (#R6).
+    const allKnownRefs = this.lastObservedRefs.size > 0
+      ? this.lastObservedRefs
+      : (previous ? new Set(previous.elements.map(el => el.ref)) : new Set());
 
-    // When truncating, prioritize focused controls and newly added controls (#B19) so newly expanded reply forms are never dropped.
-    let ordered = selected;
+    let selectedEntries;
     if (selected.length > size) {
-      const prioritized = [];
-      const rest = [];
+      const dialogIds = new Set(selected.filter(isVisibleDialog).map(e => `${e.document}:${e.backendId}`));
+      const primaryFormKeys = new Set();
+      const tier0 = []; // focused controls + visible dialogs & their interactive controls
+      const tier1 = []; // truly newly mounted actionable controls (e.g. reply textbox + Comment/Cancel)
+      const tier2 = []; // pre-existing controls sharing form with tier0/tier1 + status/alert toasts
+      const tier3 = []; // other interactive form/action controls
+      const tier4 = []; // static headings, disclosuretriangles, generic sidebar links
+
       for (const entry of selected) {
         const isFocused = entry.data.state?.focused === true;
-        const isAdded = knownRefs.size > 0 && !knownRefs.has(entry.data.ref);
-        if (isFocused || isAdded) prioritized.push(entry);
-        else rest.push(entry);
+        const isNew = allKnownRefs.size > 0 && !allKnownRefs.has(entry.data.ref);
+        const isActionable = ACTIONABLE.has(entry.data.role);
+        if ((isFocused || (isNew && isActionable)) && entry.formKey) primaryFormKeys.add(entry.formKey);
       }
-      ordered = [...prioritized, ...rest];
+
+      const HIGH_PRIORITY_ROLES = new Set(['textbox', 'searchbox', 'button', 'combobox', 'listbox', 'menuitem', 'switch', 'checkbox', 'radio', 'tab']);
+      for (const entry of selected) {
+        const role = entry.data.role;
+        const isFocused = entry.data.state?.focused === true;
+        const inDialog = isVisibleDialog(entry) || (entry.ancestors || []).some(a => dialogIds.has(`${entry.document}:${a}`));
+        const isNew = allKnownRefs.size > 0 && !allKnownRefs.has(entry.data.ref);
+        if (isFocused || inDialog) {
+          tier0.push(entry);
+        } else if (isNew && ACTIONABLE.has(role)) {
+          tier1.push(entry);
+        } else if ((entry.formKey && primaryFormKeys.has(entry.formKey) && ACTIONABLE.has(role)) || ['status', 'alert'].includes(role) || isNew) {
+          tier2.push(entry);
+        } else if (HIGH_PRIORITY_ROLES.has(role)) {
+          tier3.push(entry);
+        } else {
+          tier4.push(entry);
+        }
+      }
+      selectedEntries = [...tier0, ...tier1, ...tier2, ...tier3, ...tier4].slice(0, size);
+      // Preserve surviving delta ordering when comparable so mode:"delta" still emits newly mounted/focused controls cleanly (#R6).
+      if (previous && previous.key === current.key && previous.url === current.url && previous.region === region && previous.frameId === frameId) {
+        const priorOrder = new Map(previous.elements.map((el, idx) => [el.ref, idx]));
+        const surviving = selectedEntries.filter(e => priorOrder.has(e.data.ref))
+          .sort((a, b) => priorOrder.get(a.data.ref) - priorOrder.get(b.data.ref));
+        const newlyIncluded = selectedEntries.filter(e => !priorOrder.has(e.data.ref));
+        selectedEntries = [...surviving, ...newlyIncluded];
+      }
+    } else {
+      selectedEntries = selected;
     }
 
-    const selectedEntries = ordered.slice(0, size);
     const elements = selectedEntries.map(({ data }) => data);
     const rectByRef = new Map(selectedEntries.filter(e => e.rect).map(e => [e.data.ref, e.rect]));
     let comparable = previous && previous.key === current.key && previous.url === current.url && previous.region === region
@@ -2186,15 +2264,49 @@ class BrowserEngine {
     if (!validViewportOptions(options)) throw contextError('invalid_viewport', 'Use a bounded width and height or reset the viewport.');
     return this.enqueue(async () => {
       const { reset, width, height } = options;
+      const getTargetWindow = async () => {
+        const targetId = this.contents?.targetId;
+        if (targetId) {
+          const byId = await this.command('Browser.getWindowForTarget', { targetId }).catch(() => null);
+          if (byId?.windowId) return byId;
+        }
+        return this.command('Browser.getWindowForTarget').catch(() => null);
+      };
       if (reset) {
         await this.command('Emulation.clearDeviceMetricsOverride');
         await this.command('Emulation.resetPageScaleFactor').catch(() => {});
+        await this.command('Emulation.setPageScaleFactor', { pageScaleFactor: 1 }).catch(() => {});
+        // Only restore saved native OS window bounds if they actually drifted; never mutate untouched high-DPI bounds (#R1).
+        if (this._nativeWindowBounds?.windowId && this._nativeWindowBounds.bounds?.windowState === 'normal') {
+          try {
+            const curWin = await getTargetWindow();
+            const saved = this._nativeWindowBounds.bounds;
+            if (curWin?.windowId === this._nativeWindowBounds.windowId && curWin.bounds?.windowState === 'normal' &&
+                (Math.abs((curWin.bounds.width || 0) - saved.width) > 2 || Math.abs((curWin.bounds.height || 0) - saved.height) > 2)) {
+              await this.command('Browser.setWindowBounds', {
+                windowId: curWin.windowId,
+                bounds: {
+                  ...(Number.isFinite(saved.left) ? { left: saved.left } : {}),
+                  ...(Number.isFinite(saved.top) ? { top: saved.top } : {}),
+                  width: saved.width,
+                  height: saved.height,
+                },
+              });
+            }
+          } catch {}
+        }
       } else {
         if (!this._overriddenViewport) {
-          const pre = await this.command('Page.getLayoutMetrics').catch(() => null);
+          const [pre, preWin] = await Promise.all([
+            this.command('Page.getLayoutMetrics').catch(() => null),
+            getTargetWindow(),
+          ]);
           const preVp = pre?.cssVisualViewport || pre?.cssLayoutViewport;
           if (preVp?.clientWidth > 0 && preVp?.clientHeight > 0) {
-            this._nativeViewport = { width: preVp.clientWidth, height: preVp.clientHeight };
+            this._nativeViewport = { width: preVp.clientWidth, height: preVp.clientHeight, scale: preVp.scale ?? 1 };
+          }
+          if (preWin?.windowId && preWin.bounds?.width > 0 && preWin.bounds?.height > 0) {
+            this._nativeWindowBounds = { windowId: preWin.windowId, bounds: { ...preWin.bounds } };
           }
         }
         await this.command('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 0, mobile: false });
@@ -2208,44 +2320,105 @@ class BrowserEngine {
       this.revisionFrames.clear();
       this.recentRevisions.clear();
       this.signals.changed();
-      // Wait for Chromium compositor/layout reflow after clearDeviceMetricsOverride (#B18).
+
+      const waitLayoutFrame = () => this.command('Runtime.evaluate', {
+        expression: 'new Promise(r => requestAnimationFrame(() => requestAnimationFrame(() => r(true))))',
+        awaitPromise: true,
+        returnByValue: true,
+      }).catch(() => null);
+
       let metrics = await this.command('Page.getLayoutMetrics');
       let layoutVp = metrics?.cssVisualViewport || metrics?.cssLayoutViewport || {};
       if (reset) {
         const expectedNative = this._nativeViewport;
         const overridden = this._overriddenViewport;
-        const deadline = Date.now() + 450;
-        while (Date.now() < deadline) {
-          const w = layoutVp.clientWidth || 0;
-          const h = layoutVp.clientHeight || 0;
+        await waitLayoutFrame();
+        metrics = await this.command('Page.getLayoutMetrics').catch(() => metrics);
+        layoutVp = metrics?.cssVisualViewport || metrics?.cssLayoutViewport || {};
+
+        const isSettled = vp => {
+          const w = vp?.clientWidth || 0;
+          const h = vp?.clientHeight || 0;
+          const sc = vp?.scale ?? 1;
           const stillOverridden = overridden && Math.abs(h - overridden.height) <= 2 && Math.abs(w - overridden.width) <= 24;
-          const matchesNative = !expectedNative || (Math.abs(h - expectedNative.height) <= 24 && Math.abs(w - expectedNative.width) <= 24);
-          if (!stillOverridden && matchesNative && w > 0 && h > 0) break;
-          await delay(35);
-          metrics = await this.command('Page.getLayoutMetrics').catch(() => metrics);
-          layoutVp = metrics?.cssVisualViewport || metrics?.cssLayoutViewport || {};
-        }
-        // If Chromium shrunk the viewport below native height after clearing a tall override, re-nudge via window bounds when available.
-        if (expectedNative && layoutVp.clientHeight > 0 && layoutVp.clientHeight < expectedNative.height - 40) {
+          const matchesNative = !expectedNative || (Math.abs(h - expectedNative.height) <= 16 && Math.abs(w - expectedNative.width) <= 24);
+          return !stillOverridden && matchesNative && Math.abs(sc - 1) <= 0.02 && w > 0 && h > 0;
+        };
+
+        const pollSettled = async (ms) => {
+          const until = Date.now() + ms;
+          while (!isSettled(layoutVp) && Date.now() < until) {
+            await delay(35);
+            metrics = await this.command('Page.getLayoutMetrics').catch(() => metrics);
+            layoutVp = metrics?.cssVisualViewport || metrics?.cssLayoutViewport || {};
+          }
+        };
+
+        await pollSettled(350);
+
+        // Chromium 158 bug (#R1): an earlier Page.captureScreenshot({ clip: { scale < 1 } }) can poison
+        // RenderWidgetHostView's restored surface size (e.g. 640x399 or 753x384) after clearDeviceMetricsOverride.
+        // Force a real native WM_SIZE / compositor resize back to exact saved native bounds without DPR scaling.
+        if (expectedNative && !isSettled(layoutVp)) {
           try {
-            const win = await this.command('Browser.getWindowForTarget');
-            if (win?.windowId && win.bounds?.width && win.bounds?.height && win.bounds.windowState === 'normal') {
-              await this.command('Browser.setWindowBounds', {
-                windowId: win.windowId,
-                bounds: { width: win.bounds.width + 1, height: win.bounds.height },
-              });
-              await delay(30);
-              await this.command('Browser.setWindowBounds', {
-                windowId: win.windowId,
-                bounds: { width: win.bounds.width, height: win.bounds.height },
-              });
-              await delay(60);
-              metrics = await this.command('Page.getLayoutMetrics').catch(() => metrics);
-              layoutVp = metrics?.cssVisualViewport || metrics?.cssLayoutViewport || {};
+            const win = await getTargetWindow();
+            const saved = this._nativeWindowBounds?.bounds;
+            if (win?.windowId && win.bounds?.width > 0 && win.bounds?.height > 0) {
+              if (win.bounds.windowState === 'normal') {
+                const baseW = (saved?.windowState === 'normal' && saved.width > 0) ? saved.width : win.bounds.width;
+                const baseH = (saved?.windowState === 'normal' && saved.height > 0) ? saved.height : win.bounds.height;
+                await this.command('Browser.setWindowBounds', {
+                  windowId: win.windowId,
+                  bounds: { width: baseW + 1, height: baseH },
+                });
+                await delay(80);
+                await this.command('Browser.setWindowBounds', {
+                  windowId: win.windowId,
+                  bounds: {
+                    ...(Number.isFinite(saved?.left) ? { left: saved.left } : {}),
+                    ...(Number.isFinite(saved?.top) ? { top: saved.top } : {}),
+                    width: baseW,
+                    height: baseH,
+                  },
+                });
+                await delay(80);
+                await waitLayoutFrame();
+                metrics = await this.command('Page.getLayoutMetrics').catch(() => metrics);
+                layoutVp = metrics?.cssVisualViewport || metrics?.cssLayoutViewport || {};
+                await pollSettled(400);
+              } else if (win.bounds.windowState === 'maximized') {
+                await this.command('Browser.setWindowBounds', { windowId: win.windowId, bounds: { windowState: 'normal' } });
+                await delay(80);
+                await this.command('Browser.setWindowBounds', { windowId: win.windowId, bounds: { windowState: 'maximized' } });
+                await delay(100);
+                await waitLayoutFrame();
+                metrics = await this.command('Page.getLayoutMetrics').catch(() => metrics);
+                layoutVp = metrics?.cssVisualViewport || metrics?.cssLayoutViewport || {};
+                await pollSettled(400);
+              }
             }
           } catch {}
         }
+
+        // Secondary fallback if Browser.setWindowBounds is unavailable in the host environment.
+        if (expectedNative && !isSettled(layoutVp)) {
+          await this.command('Emulation.setDeviceMetricsOverride', {
+            width: Math.round(expectedNative.width),
+            height: Math.round(expectedNative.height),
+            deviceScaleFactor: 0,
+            mobile: false,
+          }).catch(() => {});
+          await delay(50);
+          await this.command('Emulation.clearDeviceMetricsOverride').catch(() => {});
+          await this.command('Emulation.resetPageScaleFactor').catch(() => {});
+          await this.command('Emulation.setPageScaleFactor', { pageScaleFactor: 1 }).catch(() => {});
+          await waitLayoutFrame();
+          metrics = await this.command('Page.getLayoutMetrics').catch(() => metrics);
+          layoutVp = metrics?.cssVisualViewport || metrics?.cssLayoutViewport || {};
+          await pollSettled(400);
+        }
         this._nativeViewport = null;
+        this._nativeWindowBounds = null;
         this._overriddenViewport = null;
       }
       return {
@@ -2577,6 +2750,76 @@ class BrowserEngine {
           await this.releaseRuntimeObjects(sessionId, object, checked?.result, checked?.exceptionDetails?.exception);
         }
       }
+      if (!chosenPoint && !hover && firstCoveringError?.hit?.backendNodeId) {
+        // #R8: If a small fixed floating widget (e.g. extension icon ball < 8% of viewport) covers 90%+ of a small button,
+        // nudge scroll vertically ±120px once to move the button out from under the fixed widget and retry hit-test.
+        let isSmallFixedWidget = false;
+        try {
+          const hitObj = await this.command('DOM.resolveNode', { backendNodeId: firstCoveringError.hit.backendNodeId }, sessionId).catch(() => null);
+          if (hitObj?.object?.objectId) {
+            try {
+              const checkRes = await this.command('Runtime.callFunctionOn', {
+                objectId: hitObj.object.objectId,
+                functionDeclaration: `function () {
+                  const vw = window.innerWidth || 1, vh = window.innerHeight || 1;
+                  let cur = this;
+                  for (let d = 0; cur && d < 12; d++) {
+                    if (cur.nodeType === 1) {
+                      const st = getComputedStyle(cur);
+                      if (st.position === 'fixed' || st.position === 'sticky') {
+                        const r = cur.getBoundingClientRect();
+                        return r.width > 0 && r.height > 0 && (r.width * r.height) < (vw * vh * 0.08);
+                      }
+                    }
+                    cur = cur.parentElement || cur.getRootNode?.()?.host || null;
+                  }
+                  return false;
+                }`,
+                returnByValue: true,
+              }, sessionId);
+              isSmallFixedWidget = checkRes?.result?.value === true;
+            } finally {
+              await this.releaseRuntimeObjects(sessionId, hitObj.object);
+            }
+          }
+        } catch {}
+
+        if (isSmallFixedWidget) {
+          for (const deltaY of [120, -240, 360]) {
+            await this.pageEval(target.frameId || target.rootFrameId, scrollPage, [0, deltaY], sessionId).catch(() => {});
+            onScroll?.();
+            await delay(40);
+            const retryPoint = await call(inspectClickTarget).catch(() => null);
+            if (!retryPoint) continue;
+            const retrySamples = Array.isArray(retryPoint.candidates) && retryPoint.candidates.length ? retryPoint.candidates : [retryPoint];
+            const retryMetrics = await this.command('Page.getLayoutMetrics', {}, sessionId).catch(() => metrics);
+            const retryVp = viewportFor(retryMetrics, sessionId);
+            for (const s of retrySamples) {
+              const cand = await this.routedPoint(target, s).catch(() => null);
+              if (!cand) continue;
+              const hit = await this.command('DOM.getNodeForLocation', {
+                x: Math.floor(cand.x + (retryVp?.pageX || 0)),
+                y: Math.floor(cand.y + (retryVp?.pageY || 0)),
+              }, sessionId).catch(() => null);
+              if (!hit?.backendNodeId || hit.frameId !== target.frameId) continue;
+              if (hit.backendNodeId === target.backendId) { chosenPoint = cand; break; }
+              const { object } = await this.command('DOM.resolveNode', { backendNodeId: hit.backendNodeId }, sessionId).catch(() => ({}));
+              if (!object?.objectId) continue;
+              let checked;
+              try {
+                checked = await this.command('Runtime.callFunctionOn', {
+                  objectId, functionDeclaration: inspectClickTarget.toString(),
+                  arguments: [{ value: false }, { objectId: object.objectId }], returnByValue: true,
+                }, sessionId);
+                if (checked.result?.value === true) { chosenPoint = cand; break; }
+              } finally {
+                await this.releaseRuntimeObjects(sessionId, object, checked?.result, checked?.exceptionDetails?.exception);
+              }
+            }
+            if (chosenPoint) break;
+          }
+        }
+      }
       if (!chosenPoint) {
         throw firstCoveringError || contextError('not_actionable', 'The click target could not be confirmed.');
       }
@@ -2905,9 +3148,15 @@ class BrowserEngine {
       await this.command('Input.dispatchDragEvent', { type: 'drop', x: routed.x, y: routed.y, data: dragData }, target.sessionId);
       await delay(120);
     } finally {
-      const readRes = await this.pageEval(target.frameId, function cleanupDropProbe(key) {
+      const readRes = await this.withNode(target, call => call(function cleanupDropProbe(key) {
         return globalThis[key]?.readAndClean?.() || null;
-      }, [probeKey], target.sessionId).catch(() => null);
+      }, [probeKey])).catch(async () => {
+        const fb = await this.command('Runtime.evaluate', {
+          expression: `globalThis[${JSON.stringify(probeKey)}]?.readAndClean?.() || null`,
+          returnByValue: true,
+        }, target.sessionId).catch(() => null);
+        return fb?.result?.value || null;
+      });
       if (readRes) probeResult = readRes;
     }
     return {
@@ -2920,7 +3169,7 @@ class BrowserEngine {
     };
   }
 
-  async upload(target, files, onDispatch, allowHidden = false) {
+  async upload(target, files, onDispatch, allowHidden = false, context = {}) {
     const selection = files.map(({ name, bytes }) => ({ name, bytes }));
     await this.checkTargetDocument(target);
     return this.withNode(target, async (call, objectId) => {
@@ -2941,13 +3190,83 @@ class BrowserEngine {
       if (files.length > 1 && !input.multiple) {
         throw contextError('upload_single_file', 'This input accepts a single file.');
       }
-      onDispatch();
-      await this.command('DOM.setFileInputFiles', { objectId, files: files.map(file => file.path) }, target.sessionId);
-      if (!await call(inspectFileInput, [selection])) {
-        throw contextError('upload_unconfirmed', 'The page did not retain the requested file selection. Read its current state before retrying.');
+
+      // Install capture/bubble probe on rootNode (document or shadowRoot) so capture ALWAYS runs BEFORE target's own listeners (#R2).
+      const probeKey = `__tmUploadProbe_${randomUUID().replace(/-/g, '').slice(0, 12)}`;
+      const beforeSigVersion = this.signals?.version ?? 0;
+      await call(function installUploadProbe(key, expected) {
+        const st = { sawSelectionAtCapture: false, changeFired: false, clearedAfterChange: false, disconnectedAfterChange: false };
+        const matchesFiles = list => Boolean(list && list.length === expected.length &&
+          expected.every((f, i) => list[i]?.name === f.name && list[i]?.size === f.bytes));
+        const inputEl = this;
+        const root = inputEl.getRootNode?.() || inputEl.ownerDocument || document;
+        const onCapture = e => {
+          if (e.target !== inputEl) return;
+          st.changeFired = true;
+          if (matchesFiles(inputEl.files)) st.sawSelectionAtCapture = true;
+        };
+        const onBubble = e => {
+          if (e.target !== inputEl) return;
+          if (st.sawSelectionAtCapture && (!inputEl.files || inputEl.files.length === 0)) {
+            st.clearedAfterChange = true;
+          }
+        };
+        root.addEventListener('change', onCapture, true);
+        root.addEventListener('input', onCapture, true);
+        root.addEventListener('change', onBubble, false);
+        globalThis[key] = {
+          readAndClean: () => {
+            root.removeEventListener('change', onCapture, true);
+            root.removeEventListener('input', onCapture, true);
+            root.removeEventListener('change', onBubble, false);
+            if (st.sawSelectionAtCapture && (!inputEl.files || inputEl.files.length === 0)) {
+              st.clearedAfterChange = true;
+            }
+            if (!inputEl.isConnected) {
+              st.disconnectedAfterChange = true;
+            }
+            delete globalThis[key];
+            return st;
+          },
+        };
+        return true;
+      }, [probeKey, selection]).catch(() => {});
+
+      const startedAt = context.actionStartedAt || Date.now();
+      let probeState = null;
+      try {
+        onDispatch();
+        await this.command('DOM.setFileInputFiles', { objectId, files: files.map(file => file.path) }, target.sessionId);
+        // Signal A: Traditional form / avatar modal retains input.files.
+        if (await call(inspectFileInput, [selection])) {
+          await this.checkTargetDocument(target);
+          return { files: selection };
+        }
+      } finally {
+        probeState = await call(function readUploadProbe(key) {
+          return globalThis[key]?.readAndClean?.() || null;
+        }, [probeKey]).catch(() => null);
       }
-      await this.checkTargetDocument(target);
-      return { files: selection };
+
+      // Signal B (#R2): Page synchronously received the exact files in `change` and intentionally cleared `input.value = ""`
+      // or unmounted the input (or triggered DOM/upload mutation). Verify short settle evidence instead of false upload_unconfirmed.
+      const consumedSync = Boolean(probeState?.sawSelectionAtCapture && (probeState?.clearedAfterChange || probeState?.disconnectedAfterChange));
+      let hasUploadEvidence = consumedSync;
+      if (!hasUploadEvidence && probeState?.changeFired) {
+        const settleEnd = Date.now() + 350;
+        while (Date.now() < settleEnd) {
+          const hasNet = this.recentMutations.some(m => m.at >= startedAt && !m.telemetry) ||
+            [...this.mutationPending.values()].some(m => m.at >= startedAt && !m.telemetry);
+          const hasDomMutation = Boolean(probeState?.sawSelectionAtCapture && (this.signals?.version ?? 0) !== beforeSigVersion);
+          if (hasNet || hasDomMutation) { hasUploadEvidence = true; break; }
+          await delay(70);
+        }
+      }
+      if (hasUploadEvidence) {
+        await this.checkTargetDocument(target);
+        return { files: selection, consumedByPage: true };
+      }
+      throw contextError('upload_unconfirmed', 'The page did not retain the requested file selection. Read its current state before retrying.');
     });
   }
 
@@ -2967,7 +3286,7 @@ class BrowserEngine {
     });
   }
 
-  async uploadChooser(target, files, onDispatch, signal) {
+  async uploadChooser(target, files, onDispatch, signal, context = {}) {
     const { frameId, sessionId } = target;
     const { debugger: debuggerApi } = this.contents;
     // Allow both statically linked file inputs AND Shadow DOM / JS-created file choosers (#B3).
@@ -3015,7 +3334,7 @@ class BrowserEngine {
       signal?.throwIfAborted();
       const targetBackendId = staticBackendId || received.backendNodeId;
       try {
-        return await this.upload({ ...target, backendId: targetBackendId }, files, onDispatch, true);
+        return await this.upload({ ...target, backendId: targetBackendId }, files, onDispatch, true, context);
       } catch (uploadErr) {
         // Detached / dynamically constructed JS <input type="file"> (e.g. Reddit / React uploaders):
         // inject directly via CDP DOM.setFileInputFiles using the intercepted backendNodeId.
@@ -3183,6 +3502,7 @@ class BrowserEngine {
             ...(rowAfter ? { after: rowAfter } : {}) } : {}),
           ...(rowId(liveBefore) ? { recordId: rowId(liveBefore) } : {}), ...(boundField ? { field: boundField } : {}),
           ...(textEvidence && result.verified ? { evidence: textEvidence } : {}),
+          ...(result.pendingMutations?.length ? { pendingMutations: result.pendingMutations } : {}),
           ...(focusedBefore ? { scopedPreflight: true } : {}) };
         return { ...result, outcome, type,
           ...(openedWindow ? { openedWindow, openedWindowId: openedWindow.id, openedWindowUrl: opened.url } : {}),
@@ -3594,8 +3914,8 @@ class BrowserEngine {
             const upload = droppingFiles
               ? await this.dropFiles(target, selectedFiles, onDispatch)
               : usingChooser
-                ? await this.uploadChooser(target, selectedFiles, onDispatch, signal)
-                : await this.upload(target, selectedFiles, onDispatch);
+                ? await this.uploadChooser(target, selectedFiles, onDispatch, signal, { actionStartedAt })
+                : await this.upload(target, selectedFiles, onDispatch, false, { actionStartedAt });
             if (!droppingFiles && options.receiptOnly) {
               return finish({
                 ok: true,
@@ -3698,8 +4018,13 @@ class BrowserEngine {
           throw contextError('input_surface_unavailable', 'The trusted input surface is unavailable.');
         }
         let initialScroll, scrollFrame, wheelRoute, wheelBefore;
+        let beforeOverlaysCount = 0;
         let verified = false;
         if (visualPointer) {
+          if (type === 'clickAt') {
+            const preOv = await this.pageEval(before.frameId, detectCoveringOverlays, [], undefined).catch(() => null);
+            beforeOverlaysCount = Array.isArray(preOv) ? preOv.length : 0;
+          }
           const [point, to] = await this.visualPoints(options, before.revision);
           const route = type === 'drag' ? { point, frameId: before.frameId } : await this.visualRoute(point, before);
           if (route.sessionId) await this.visualPoints(options, before.revision);
@@ -3802,7 +4127,12 @@ class BrowserEngine {
         const deadline = performance.now() + timeout;
         let extendedDeadline = deadline;
         const actionMutationsNow = () => this.recentMutations.filter(m => m.at >= actionStartedAt);
-        const hasPendingWrite = () => [...this.mutationPending.values()].some(m => m.at >= actionStartedAt && !m.telemetry);
+        const pendingWritesNow = () => [...this.mutationPending.values()].filter(m => m.at >= actionStartedAt && !m.telemetry);
+        const hasPendingWrite = () => pendingWritesNow().length > 0;
+        const hasPendingRead = () => {
+          const nowTs = Date.now();
+          return [...this.readPending.values()].some(m => m.at >= actionStartedAt && nowTs - m.at < 5000);
+        };
         const hasSucceededWrite = () => actionMutationsNow().some(m => m.ok && !m.telemetry);
         const downloadOnly = Boolean(condition.download && !condition.text && !condition.url && !condition.selector);
         if (downloadOnly) await downloads.wait(timeout, signal);
@@ -3912,31 +4242,91 @@ class BrowserEngine {
         const conditionCanVerify = (!alreadyMatched || Boolean(closingDialog) ||
           ['fill', 'navigate', 'back', 'reload'].includes(type)) &&
           (explicit || type === 'wheelAt' || (!visualPointer && !alternatePointer && !editsFocus));
+        const maxWriteDeadline = Math.max(deadline, performance.now() + 2600);
         while (conditionCanVerify && !downloadOnly && !outcome && !closedDialog) {
           if (modal) break;
-          // Extend settle window briefly while an async write request (POST/PUT/PATCH/DELETE) is in flight (#B8).
-          if (!explicit && hasPendingWrite() && extendedDeadline === deadline) {
-            extendedDeadline = Math.min(deadline + 1200, performance.now() + 1400);
+          // Dynamically extend settle window up to 2.5s whenever an async write (POST/PUT/PATCH/DELETE) is in flight (#R4).
+          if (!explicit && hasPendingWrite()) {
+            extendedDeadline = Math.min(maxWriteDeadline, Math.max(extendedDeadline, performance.now() + 2000));
           }
           const now = performance.now();
           if (now >= extendedDeadline) break;
-          await this.signals.wait(version, Math.min(this.signals.ready ? 450 : 100, extendedDeadline - now), signal);
+          await this.signals.wait(version, Math.min(this.signals.ready ? 350 : 100, extendedDeadline - now), signal);
           version = this.signals.version;
           after = await this.readCurrent(false, false, before.scopedFrameId);
           modal = newModal();
           closedDialog = didCloseDialog();
           outcome = await readOutcome();
         }
+        // #R5: Settle SPA history.pushState / replaceState transitions so title and main DOM reflect the NEW route.
+        const isSpaRouteChange = (() => {
+          if (after.url === before.url || after.key !== before.key || !['click', 'press', 'clickAt'].includes(type)) return false;
+          try {
+            const u0 = new URL(before.url), u1 = new URL(after.url);
+            if (u0.origin === u1.origin && u0.pathname === u1.pathname && u0.search === u1.search) return false; // pure #hash jump
+          } catch {}
+          return true;
+        })();
+        if (isSpaRouteChange) {
+          const beforeRefSet = new Set(before.elements.map(e => e.data.ref));
+          const beforeHeadings = new Set(before.elements
+            .filter(e => e.data.role === 'heading' && e.data.name)
+            .map(e => `${e.data.ref}:${e.data.name}`));
+          const isDomSwapped = cur => {
+            if (cur.title && cur.title !== before.title) return true;
+            if (!beforeRefSet.size) return cur.elements.length > 0;
+            // Detect heading or main-content swap even when a large persistent sidebar keeps overall ref overlap high (#R5).
+            if (cur.elements.some(e => e.data.role === 'heading' && e.data.name && !beforeHeadings.has(`${e.data.ref}:${e.data.name}`))) {
+              return true;
+            }
+            let surviving = 0;
+            let addedActionable = 0;
+            for (const e of cur.elements) {
+              if (beforeRefSet.has(e.data.ref)) surviving++;
+              else if (ACTIONABLE.has(e.data.role)) addedActionable++;
+            }
+            const removed = beforeRefSet.size - surviving;
+            if (removed >= 1 && addedActionable >= 1) return true;
+            const overlap = surviving / Math.max(1, Math.min(beforeRefSet.size, cur.elements.length));
+            return cur.elements.length > 0 && overlap < 0.78;
+          };
+          const spaEnd = performance.now() + 1800;
+          let swappedAt = isDomSwapped(after) ? performance.now() : 0;
+          while (performance.now() < spaEnd) {
+            if (swappedAt && !hasPendingRead() && performance.now() - swappedAt >= 140) break;
+            await this.signals.wait(version, Math.min(200, spaEnd - performance.now()), signal).catch(() => {});
+            version = this.signals.version;
+            after = await this.readCurrent(false, false, before.scopedFrameId);
+            if (isDomSwapped(after)) {
+              if (!swappedAt || hasPendingRead()) swappedAt = performance.now();
+            }
+          }
+        }
         if (target?.record) {
           const row = after.records.get(target.record.key);
           if (row && normalized(row.label) === normalized(target.record.label)) rowAfter = recordFields(row);
         }
         const actionMutations = actionMutationsNow();
+        const pendingMutationsList = pendingWritesNow().map(({ method, path: p }) => ({ method, path: p }));
         const writeSucceeded = hasSucceededWrite();
-        const writePending = !writeSucceeded && hasPendingWrite();
+        const writePending = !writeSucceeded && pendingMutationsList.length > 0;
+        let clickAtDismissedOverlay = false;
+        if (type === 'clickAt' && !explicit) {
+          if (beforeOverlaysCount > 0 || after.effect === before.effect) {
+            await delay(120);
+            after = await this.readCurrent(false, false, before.scopedFrameId).catch(() => after);
+          }
+          if (beforeOverlaysCount > 0) {
+            const postOv = await this.pageEval(after.frameId, detectCoveringOverlays, [], undefined).catch(() => null);
+            const afterOverlaysCount = Array.isArray(postOv) ? postOv.length : 0;
+            if (afterOverlaysCount < beforeOverlaysCount) clickAtDismissedOverlay = true;
+          }
+        }
+        const diff = buildSemanticDiff(before, after, actionMutations);
         if (explicit) verified = !modal && outcome;
         else if (type === 'back' || type === 'reload') verified = newDocument() || after.elements.length > 0;
         else if (type === 'scroll' || type === 'wheelAt') verified = outcome;
+        else if (type === 'clickAt') verified = Boolean(verified || clickAtDismissedOverlay || (diff?.removedCount > 0) || after.effect !== before.effect || writeSucceeded);
         else if (type === 'click' || settingCheckbox) verified = !modal && (outcome || (!settingCheckbox && writeSucceeded));
         let feedback = verified ? (explicit ? 'The expected page state was verified.' : writeSucceeded ? 'The browser observed a successful write request for this action.' : 'The browser reported the resulting state.')
           : writePending ? 'A write request is still in flight; observe before retrying to avoid duplicate submission.'
@@ -3959,9 +4349,9 @@ class BrowserEngine {
         const inputFocus = dispatched && !blocker && ['clickAt', 'dblclick'].includes(type)
           ? await this.rememberFocus().catch(() => undefined) : undefined;
         const focused = inputFocus && !explicit && !verified;
-        const diff = buildSemanticDiff(before, after, actionMutations);
         return finish({ ok: true, verified: Boolean(verified || focused), ...(inputFocus && { focus: inputFocus }),
           ...(state || focused ? { state: state || 'focus_acquired' } : {}),
+          ...(writePending ? { pendingMutations: pendingMutationsList } : {}),
           feedback: focused ? 'The browser identified the current editing focus.' : feedback, ...(download ? { download } : {}), ...(blocker ? { blocker } : {}),
           ...(matchedResponse ? { response: matchedResponse } : {}),
           ...(settingCheckbox && verified ? { changed: true, checked } : {}),
