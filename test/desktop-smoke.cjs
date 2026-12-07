@@ -43,6 +43,8 @@ async function smoke({ host, dispatch, createWindow, shellRequest, demoBase, gat
     title: document.title,
     hasNav: Boolean(document.getElementById('navMenu')),
     hasBitTab: Boolean(document.getElementById('tab-bitbrowser')),
+    hasLiveTab: Boolean(document.getElementById('tab-live')),
+    hasLiveDrawer: Boolean(document.getElementById('liveDrawer')),
     hasProxyTab: Boolean(document.getElementById('tab-proxies')),
     hasSiteSkills: Boolean(document.getElementById('siteSkillsList')),
     hasSecretToggle: Boolean(document.getElementById('allowAgentSecretsCheck')),
@@ -50,9 +52,36 @@ async function smoke({ host, dispatch, createWindow, shellRequest, demoBase, gat
   }))()`);
   assert.equal(uiCheck.hasNav, true, 'Manager UI navigation must render');
   assert.equal(uiCheck.hasBitTab, true, 'BitBrowser tab must render');
+  assert.equal(uiCheck.hasLiveTab, true, 'Dedicated Live Action tab must render');
+  assert.equal(uiCheck.hasLiveDrawer, false, 'Cramped bottom liveDrawer must be removed');
   assert.equal(uiCheck.hasProxyTab, true, 'Proxy Center tab must render');
   assert.equal(uiCheck.hasSiteSkills, true, 'Site Skills section must render in Toolbox');
   assert.equal(uiCheck.hasSecretToggle, true, 'allowAgentReadSecrets toggle must render in Settings');
+
+  const liveTabCheck = await host.webContents.executeJavaScript(`(() => {
+    const liveBtn = document.querySelector('#navMenu [data-tab="live"]');
+    liveBtn.click();
+    const tab = document.getElementById('tab-live');
+    const main = document.querySelector('.main-panel');
+    const stream = document.getElementById('liveStreamList');
+    const streamRect = stream.getBoundingClientRect();
+    const res = {
+      title: document.getElementById('pageTitle').textContent,
+      visible: !tab.hidden,
+      fullHeight: main.classList.contains('is-full-height'),
+      streamHeight: Math.round(streamRect.height),
+      hasSearch: Boolean(document.getElementById('liveSearchInput')),
+      hasProfileFilter: Boolean(document.getElementById('liveProfileFilter')),
+      hasCopyBtn: Boolean(document.getElementById('liveCopyBtn')),
+    };
+    document.querySelector('#navMenu [data-tab="profiles"]').click();
+    return res;
+  })()`);
+  assert.equal(liveTabCheck.title, '执行动作');
+  assert.equal(liveTabCheck.visible, true);
+  assert.equal(liveTabCheck.fullHeight, true);
+  assert.ok(liveTabCheck.streamHeight >= 300, `Live Action stream should fill full tab height, got ${liveTabCheck.streamHeight}px`);
+  assert.equal(liveTabCheck.hasSearch && liveTabCheck.hasProfileFilter && liveTabCheck.hasCopyBtn, true);
 
   // 1. Verify chrome detection & initial service metadata
   const service = await dispatch('service');

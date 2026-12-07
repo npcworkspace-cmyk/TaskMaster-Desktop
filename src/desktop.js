@@ -7,6 +7,7 @@
   const TAB_TITLES = {
     profiles: '环境列表',
     bitbrowser: '比特浏览器',
+    live: '执行动作',
     tools: '工具箱',
     settings: '设置与日志',
   };
@@ -28,9 +29,10 @@
     csvSelectedDomains: new Set(),
     macros: [],
     liveEvents: [],
-    liveExpanded: false,
     liveFilter: 'all',
-    liveAutoExpand: true,
+    liveSearch: '',
+    liveProfile: '',
+    liveAutoScroll: true,
     theme: 'light',
   };
 
@@ -706,7 +708,7 @@
     } catch {}
   }
 
-  // --- Bottom Real-Time Action Broadcast Drawer ---
+  // --- Dedicated Full-Height Live Action Console Tab ---
   function statusBadgeForLive(ev) {
     const dur = ev.elapsedMs !== undefined ? ` ${formatDuration(ev.elapsedMs)}` : '';
     if (ev.status === 'running') return { cls: 'is-running', text: '◌ 进行中' };
@@ -715,12 +717,75 @@
     return { cls: 'is-ok', text: `✓ 成功${dur}` };
   }
 
-  function renderLiveDrawer() {
+  function getFilteredLiveRows() {
+    const q = state.liveSearch.trim().toLowerCase();
+    return state.liveEvents.filter(ev => {
+      if (state.liveFilter === 'issues' && ev.status !== 'error' && ev.status !== 'warn') return false;
+      if (state.liveFilter === 'running' && ev.status !== 'running') return false;
+      if (state.liveProfile && (ev.profileId || '') !== state.liveProfile) return false;
+      if (q) {
+        const hay = `${ev.agent || ''} ${ev.profileName || ''} ${ev.verb || ''} ${ev.detail || ''} ${ev.outcome || ''} ${ev.action || ''}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+  }
+
+  function syncLiveProfileFilterOptions() {
+    const sel = $('liveProfileFilter');
+    if (!sel) return;
+    const seen = new Map();
+    for (const ev of state.liveEvents) {
+      if (ev.profileId && ev.profileName && !seen.has(ev.profileId)) {
+        seen.set(ev.profileId, ev.profileName);
+      }
+    }
+    const prev = state.liveProfile;
+    const entries = [...seen.entries()];
+    sel.innerHTML = '<option value="">全部环境</option>' + entries
+      .map(([id, name]) => `<option value="${escapeHtml(id)}">${escapeHtml(name)}</option>`)
+      .join('');
+    if (prev && seen.has(prev)) sel.value = prev;
+    else if (prev && !seen.has(prev)) {
+      state.liveProfile = '';
+      sel.value = '';
+    }
+  }
+
+  function renderLivePanel() {
+    const total = state.liveEvents.length;
     const latest = state.liveEvents.at(-1);
+    const running = state.liveEvents.filter(e => e.status === 'running');
     const issues = state.liveEvents.filter(e => e.status === 'error' || e.status === 'warn');
+
+    // Update sidebar indicator dot & count badge even when user is viewing another tab
+    const navDot = $('navLiveDot');
+    const navCount = $('navLiveCount');
+    if (navDot) {
+      if (running.length > 0) {
+        navDot.className = 'nav-live-dot is-running';
+        navDot.hidden = false;
+      } else if (latest?.status === 'error') {
+        navDot.className = 'nav-live-dot is-error';
+        navDot.hidden = false;
+      } else if (latest?.status === 'warn') {
+        navDot.className = 'nav-live-dot is-warn';
+        navDot.hidden = false;
+      } else {
+        navDot.hidden = true;
+      }
+    }
+    if (navCount) {
+      navCount.hidden = total === 0;
+      navCount.textContent = issues.length > 0 ? `${issues.length} 异常` : String(total);
+      navCount.classList.toggle('is-error', issues.length > 0);
+    }
+
+    syncLiveProfileFilterOptions();
 
     const dot = $('livePulseDot');
     const headline = $('liveHeadline');
+    const statsSub = $('liveStatsSub');
     const progPill = $('liveProgressPill');
     const errBadge = $('liveErrorCount');
 
@@ -744,21 +809,22 @@
       }
     }
 
+    if (statsSub) {
+      statsSub.textContent = `共 ${total} 条动作 · ${running.length} 进行中 · ${issues.length} 异常`;
+    }
     errBadge.hidden = issues.length === 0;
     errBadge.textContent = `${issues.length} 异常`;
-    $('liveDrawerBody').hidden = !state.liveExpanded;
-    $('liveToggleBtn').textContent = state.liveExpanded ? '收起' : '展开';
 
     const listEl = $('liveStreamList');
-    const rows = state.liveFilter === 'issues' ? issues : state.liveEvents;
+    const rows = getFilteredLiveRows();
     if (!rows.length) {
-      listEl.innerHTML = state.liveFilter === 'issues'
-        ? '<div class="live-empty">当前没有异常或卡点记录</div>'
-        : '<div class="live-empty">Agent 开始操控浏览器后，这里会实时高亮打印每一步核心动作、目标环境与执行结果</div>';
+      listEl.innerHTML = state.liveEvents.length > 0
+        ? '<div class="live-empty">当前筛选条件下没有匹配的动作记录</div>'
+        : '<div class="live-empty">Agent 开始操控浏览器后，这里会以全屏列表实时打印每一步动作、目标环境与执行结果</div>';
       return;
     }
 
-    const wasNearBottom = listEl.scrollHeight - listEl.scrollTop - listEl.clientHeight < 36;
+    const wasNearBottom = listEl.scrollHeight - listEl.scrollTop - listEl.clientHeight < 48;
     listEl.innerHTML = rows.map(ev => {
       const badge = statusBadgeForLive(ev);
       const timeStr = (ev.updatedAt || ev.at || '').slice(11, 19);
@@ -770,7 +836,7 @@
           <span class="live-time">${escapeHtml(timeStr)}</span>
           <span class="live-agent" title="${escapeHtml(ev.agent)}">${escapeHtml(ev.agent || ev.source || 'Agent')}</span>
           ${profCell}
-          <div class="live-action-cell" title="${escapeHtml(`${ev.verb} ${ev.detail} ${ev.outcome}`)}">
+          <div class="live-action-cell">
             <span class="live-verb">${escapeHtml(ev.verb)}</span>
             <span>${escapeHtml(ev.detail)}</span>
             ${ev.outcome ? `<span class="live-outcome-sub">· ${escapeHtml(ev.outcome)}</span>` : ''}
@@ -779,7 +845,7 @@
         </div>`;
     }).join('');
 
-    if (wasNearBottom) {
+    if (state.liveAutoScroll && wasNearBottom) {
       listEl.scrollTop = listEl.scrollHeight;
     }
   }
@@ -790,12 +856,9 @@
     if (idx >= 0) state.liveEvents[idx] = { ...state.liveEvents[idx], ...ev };
     else {
       state.liveEvents.push(ev);
-      if (state.liveEvents.length > 200) state.liveEvents.splice(0, state.liveEvents.length - 200);
+      if (state.liveEvents.length > 500) state.liveEvents.splice(0, state.liveEvents.length - 500);
     }
-    if (state.liveAutoExpand && !state.liveExpanded && (ev.status === 'running' || ev.status === 'error' || ev.status === 'warn')) {
-      state.liveExpanded = true;
-    }
-    renderLiveDrawer();
+    renderLivePanel();
   }
 
   function renderAll() {
@@ -817,6 +880,14 @@
     $('pageTitle').textContent = TAB_TITLES[state.activeTab] || 'TaskMaster';
     document.querySelectorAll('.nav-item').forEach(el => el.classList.toggle('active', el === btn));
     document.querySelectorAll('.tab-panel').forEach(p => { p.hidden = p.id !== `tab-${state.activeTab}`; });
+    document.querySelector('.main-panel')?.classList.toggle('is-full-height', state.activeTab === 'live');
+    if (state.activeTab === 'live') {
+      renderLivePanel();
+      if (state.liveAutoScroll) {
+        const listEl = $('liveStreamList');
+        if (listEl) requestAnimationFrame(() => { listEl.scrollTop = listEl.scrollHeight; });
+      }
+    }
     if (state.activeTab === 'tools') {
       if (state.activeSubtab === 'proxies') void loadSelectedProxy();
       if (state.activeSubtab === 'extensions') void renderExtensions();
@@ -1327,27 +1398,56 @@
   $('refreshLogsBtn').addEventListener('click', () => void loadLogs());
   $('openLogsFolderBtn').addEventListener('click', () => void req('activityLogFolder'));
 
-  // Bottom Live Action Stream Drawer Handlers
-  function toggleLiveDrawer() {
-    state.liveExpanded = !state.liveExpanded;
-    renderLiveDrawer();
-  }
-  $('liveDrawerBar').addEventListener('click', e => {
-    if (e.target.closest('#liveToggleBtn')) return;
-    toggleLiveDrawer();
+  // Dedicated Live Action Tab Handlers
+  $('liveSearchInput').addEventListener('input', e => {
+    state.liveSearch = e.target.value;
+    renderLivePanel();
   });
-  $('liveToggleBtn').addEventListener('click', toggleLiveDrawer);
+  $('liveProfileFilter').addEventListener('change', e => {
+    state.liveProfile = e.target.value;
+    renderLivePanel();
+  });
   $('liveFilterGroup').addEventListener('click', e => {
     const btn = e.target.closest('[data-lfilter]');
     if (!btn) return;
     state.liveFilter = btn.dataset.lfilter;
     $('liveFilterGroup').querySelectorAll('.seg-btn').forEach(b => b.classList.toggle('active', b === btn));
-    renderLiveDrawer();
+    renderLivePanel();
   });
-  $('liveAutoExpandCheck').addEventListener('change', e => { state.liveAutoExpand = e.target.checked; });
+  $('liveAutoScrollCheck').addEventListener('change', e => {
+    state.liveAutoScroll = e.target.checked;
+    if (state.liveAutoScroll) {
+      const listEl = $('liveStreamList');
+      if (listEl) listEl.scrollTop = listEl.scrollHeight;
+    }
+  });
+  $('liveCopyBtn').addEventListener('click', async () => {
+    const rows = getFilteredLiveRows();
+    if (!rows.length) { showToast('当前没有可复制的执行动作'); return; }
+    const text = rows.map(ev => {
+      const timeStr = (ev.updatedAt || ev.at || '').slice(11, 19);
+      const badge = statusBadgeForLive(ev).text;
+      const parts = [
+        `[${timeStr}]`,
+        `[${ev.agent || ev.source || 'Agent'}]`,
+        ev.profileName ? `[${ev.profileName}]` : '',
+        ev.verb || '',
+        ev.detail || '',
+        ev.outcome ? `· ${ev.outcome}` : '',
+        `(${badge})`,
+      ].filter(Boolean);
+      return parts.join(' ');
+    }).join('\n');
+    try {
+      await navigator.clipboard.writeText(text);
+      showToast(`已复制 ${rows.length} 条执行动作`);
+    } catch {
+      showToast('复制失败，请重试', true);
+    }
+  });
   $('liveClearBtn').addEventListener('click', async () => {
     state.liveEvents = [];
-    renderLiveDrawer();
+    renderLivePanel();
     await api.request('liveFeedClear').catch(() => {});
   });
   $('liveStreamList').addEventListener('click', async e => {
@@ -1396,14 +1496,14 @@
       const [initState, agents, feedRes] = await Promise.all([
         api.request('init'),
         api.request('agentConnections'),
-        api.request('liveFeedRecent', { limit: 120 }).catch(() => ({ entries: [] })),
+        api.request('liveFeedRecent', { limit: 300 }).catch(() => ({ entries: [] })),
       ]);
       state.data = initState;
       state.agents = Array.isArray(agents) ? agents : [];
       state.liveEvents = Array.isArray(feedRes?.entries) ? feedRes.entries : [];
       renderAll();
       renderAgents();
-      renderLiveDrawer();
+      renderLivePanel();
     } catch (error) {
       showToast(error?.message || '初始化失败', true);
     }

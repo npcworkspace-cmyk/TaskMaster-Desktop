@@ -76,8 +76,8 @@ const jobWaiters = new Map();
 const collectionProfiles = new Set();
 const agentActivity = new Map();
 const taskTouchedBitProfiles = new Map(); // `${sessionId}:${taskId || ''}` -> Set<rawBitId>
-const liveFeed = [];                      // bounded ring buffer (max 200) for real-time console drawer
-const MAX_LIVE_FEED = 200;
+const liveFeed = [];                      // bounded ring buffer (max 500) for real-time action tab
+const MAX_LIVE_FEED = 500;
 const demoStats = { crawlerMediaRequests: 0 };
 const failureDiagnostics = createFailureDiagnostics();
 const diagnosticInputTabs = new WeakSet();
@@ -3113,7 +3113,7 @@ async function handleShellRequest(action, args) {
       }
       return { theme: dark ? 'dark' : 'light' };
     }
-    case 'liveFeedRecent': return { entries: liveFeed.slice(-(args.limit || 120)) };
+    case 'liveFeedRecent': return { entries: liveFeed.slice(-(args.limit || 300)) };
     case 'liveFeedClear': {
       liveFeed.length = 0;
       return { cleared: true };

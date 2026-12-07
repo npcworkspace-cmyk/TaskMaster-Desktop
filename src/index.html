@@ -48,6 +48,17 @@
             <span id="navBitCount" class="nav-badge" hidden>0</span>
           </button>
 
+          <button class="nav-item" data-tab="live" type="button">
+            <span class="nav-item-main">
+              <svg class="nav-icon" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 10.5h3.2l2.1-5.5 3.4 10 2.3-4.5h4"/></svg>
+              <span>执行动作</span>
+            </span>
+            <span class="nav-live-indicators">
+              <span id="navLiveDot" class="nav-live-dot" hidden></span>
+              <span id="navLiveCount" class="nav-badge" hidden>0</span>
+            </span>
+          </button>
+
           <button class="nav-item" data-tab="tools" type="button">
             <span class="nav-item-main">
               <svg class="nav-icon" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.65"><path d="M11 3.5a2 2 0 1 1 2 2h2.5v4.5a2 2 0 1 1 0 4V17H4v-3.5a2 2 0 1 1 0-4V5.5h5a2 2 0 0 1 2-2Z"/></svg>
@@ -210,7 +221,59 @@
           </div>
         </section>
 
-        <!-- TAB 3: TOOLBOX (Proxies / Extensions / Passwords / Jobs & Macros) -->
+        <!-- TAB 3: LIVE ACTION CONSOLE (Full-Height Dedicated Tab) -->
+        <section id="tab-live" class="tab-panel live-page" hidden>
+          <div class="card live-summary-card">
+            <div class="live-summary-left">
+              <span id="livePulseDot" class="live-dot is-idle"></span>
+              <div class="live-summary-text">
+                <div id="liveHeadline" class="live-headline">实时播报就绪 · 等待 Agent 操作</div>
+                <div id="liveStatsSub" class="live-stats-sub">共 0 条动作 · 0 进行中 · 0 异常</div>
+              </div>
+            </div>
+            <div class="live-summary-right">
+              <span id="liveProgressPill" class="live-progress-pill" hidden></span>
+              <span id="liveErrorCount" class="live-err-badge" hidden>0 异常</span>
+            </div>
+          </div>
+
+          <div class="toolbar live-toolbar">
+            <div class="search-wrap">
+              <svg class="search-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6"><circle cx="7" cy="7" r="4.5"/><path d="M10.5 10.5L14 14"/></svg>
+              <input id="liveSearchInput" class="input search-input" type="search" placeholder="筛选动作、环境名、URL 或结果…">
+            </div>
+            <select id="liveProfileFilter" class="select select-compact">
+              <option value="">全部环境</option>
+            </select>
+            <div class="segmented" id="liveFilterGroup">
+              <button class="seg-btn active" data-lfilter="all" type="button">全部</button>
+              <button class="seg-btn" data-lfilter="running" type="button">进行中</button>
+              <button class="seg-btn" data-lfilter="issues" type="button">异常与卡点</button>
+            </div>
+            <div class="live-toolbar-right">
+              <label class="mini-check">
+                <input id="liveAutoScrollCheck" type="checkbox" checked> 自动跟随
+              </label>
+              <button id="liveCopyBtn" class="btn btn-secondary btn-sm" type="button">复制</button>
+              <button id="liveClearBtn" class="btn btn-ghost btn-sm" type="button">清空</button>
+            </div>
+          </div>
+
+          <div class="live-stream-card">
+            <div class="live-stream-head">
+              <span>时间</span>
+              <span>来源</span>
+              <span>目标环境</span>
+              <span>执行动作与结果</span>
+              <span style="text-align:right">状态</span>
+            </div>
+            <div id="liveStreamList" class="live-stream">
+              <div class="live-empty">Agent 开始操控浏览器后，这里会以全屏列表实时打印每一步动作、目标环境与执行结果</div>
+            </div>
+          </div>
+        </section>
+
+        <!-- TAB 4: TOOLBOX (Proxies / Extensions / Passwords / Jobs & Macros) -->
         <section id="tab-tools" class="tab-panel panel-narrow" hidden>
           <div class="subtab-bar">
             <div class="segmented" id="toolSubtabs">
@@ -425,39 +488,6 @@
           </div>
         </section>
       </main>
-
-      <!-- Bottom Collapsible Real-Time Action Broadcast Drawer -->
-      <section id="liveDrawer" class="live-drawer">
-        <div id="liveDrawerBar" class="live-bar" role="button" tabindex="0">
-          <div class="live-bar-left">
-            <span id="livePulseDot" class="live-dot is-idle"></span>
-            <span id="liveHeadline" class="live-headline">实时播报就绪 · 等待 Agent 操作</span>
-            <span id="liveProgressPill" class="live-progress-pill" hidden></span>
-          </div>
-          <div class="live-bar-right">
-            <span id="liveErrorCount" class="live-err-badge" hidden>0 异常</span>
-            <button id="liveToggleBtn" class="btn btn-ghost btn-xs" type="button">展开</button>
-          </div>
-        </div>
-
-        <div id="liveDrawerBody" class="live-body" hidden>
-          <div class="live-controls">
-            <div class="segmented segmented-xs" id="liveFilterGroup">
-              <button class="seg-btn active" data-lfilter="all" type="button">全部</button>
-              <button class="seg-btn" data-lfilter="issues" type="button">仅看异常与卡点</button>
-            </div>
-            <div class="live-controls-right">
-              <label class="mini-check">
-                <input id="liveAutoExpandCheck" type="checkbox" checked> 任务开始自动展开
-              </label>
-              <button id="liveClearBtn" class="btn btn-ghost btn-xs" type="button">清空</button>
-            </div>
-          </div>
-          <div id="liveStreamList" class="live-stream">
-            <div class="live-empty">Agent 开始操控浏览器后，这里会实时高亮打印每一步核心动作、目标环境与执行结果</div>
-          </div>
-        </div>
-      </section>
     </div>
   </div>
 
