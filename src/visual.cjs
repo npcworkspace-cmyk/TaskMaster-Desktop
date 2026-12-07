@@ -155,14 +155,8 @@ async function captureRegion({ engine, options = {} }) {
   const annotate = options.annotate === true && !fullPage;
 
   if (annotate) {
-    const cropSpec = JSON.stringify({
-      left: rect.x,
-      top: rect.y,
-      right: rect.x + rect.width,
-      bottom: rect.y + rect.height,
-    });
-    const injectExpr = `((crop) => {
-      document.getElementById('__tm_som_overlay__')?.remove();
+    const buildSomScanExpr = (cropObj, startMark, maxMarks, drawBadges) => `((crop, startMark, maxMarks, drawBadges) => {
+      if (drawBadges) document.getElementById('__tm_som_overlay__')?.remove();
       const semanticSel = 'button,a[href],input:not([type="hidden"]),select,textarea,[role="button"],[role="link"],[role="textbox"],[role="checkbox"],[role="switch"],[role="radio"],[role="tab"],[role="menuitem"],[role="option"],[role="combobox"],[role="listbox"]';
 
       function deepElementFromPoint(x, y) {
@@ -183,9 +177,64 @@ async function captureRegion({ engine, options = {} }) {
         return false;
       }
 
+      // Reuse observe's icon-button semantic naming logic (#v132-8).
+      function inferIconLabel(el) {
+        const clean = v => String(v || '').replace(/\\s+/gu, ' ').trim().slice(0, 60);
+        const labelledBy = clean(el.getAttribute('aria-labelledby'));
+        if (labelledBy) {
+          const root = el.getRootNode?.() || document;
+          const parts = labelledBy.split(/\\s+/u).map(id => (root.getElementById?.(id) || document.getElementById(id))?.textContent || '').filter(Boolean);
+          if (parts.length) return clean(parts.join(' '));
+        }
+        const attrLabel = clean(
+          el.getAttribute('title') ||
+          el.getAttribute('data-tooltip') ||
+          el.getAttribute('data-original-title') ||
+          el.getAttribute('data-title') ||
+          el.getAttribute('aria-description') ||
+          el.querySelector?.('[title]')?.getAttribute('title') ||
+          el.querySelector?.('svg title')?.textContent ||
+          el.querySelector?.('img[alt]')?.getAttribute('alt') ||
+          ''
+        );
+        if (attrLabel) return attrLabel;
+        const hints = [
+          el.getAttribute('data-testid'),
+          el.getAttribute('name'),
+          el.id,
+          typeof el.className === 'string' ? el.className : '',
+          el.querySelector?.('i,svg,span')?.getAttribute?.('class') || '',
+          el.getAttribute('href') || '',
+        ].filter(Boolean).join(' ').toLowerCase();
+        if (!hints) return '';
+        const rules = [
+          [/\\b(?:save|check|checkmark|tick|confirm|apply|ok|submit)\\b|fa-check|icon-check|icon-save/, 'Save'],
+          [/\\b(?:delete|trash|remove|bin|discard|destroy)\\b|fa-trash|icon-trash|icon-delete/, 'Delete'],
+          [/\\b(?:edit|pencil|pen|modify|rename)\\b|fa-edit|fa-pencil|icon-edit/, 'Edit'],
+          [/\\b(?:close|dismiss|cancel|times)\\b|fa-times|fa-close|icon-close/, 'Close'],
+          [/\\b(?:add|plus|create|new)\\b|fa-plus|icon-plus|icon-add/, 'Add'],
+          [/\\b(?:copy|clipboard|duplicate)\\b|fa-copy|icon-copy/, 'Copy'],
+          [/\\b(?:settings?|gear|cog|config)\\b|fa-cog|fa-gear/, 'Settings'],
+          [/\\b(?:more|ellipsis|kebab|dots|overflow|menu)\\b|fa-ellipsis/, 'More'],
+          [/\\b(?:download|export)\\b|fa-download/, 'Download'],
+          [/\\b(?:refresh|reload|sync)\\b|fa-refresh|fa-sync/, 'Refresh'],
+          [/\\b(?:search|magnify)\\b|fa-search/, 'Search'],
+        ];
+        for (const [re, label] of rules) {
+          if (re.test(hints)) return label;
+        }
+        const testId = clean(el.getAttribute('data-testid'));
+        if (testId && testId.length <= 40 && /[a-z]/i.test(testId)) {
+          return testId.replace(/[-_]+/g, ' ').trim();
+        }
+        return '';
+      }
+
       const vw = window.innerWidth, vh = window.innerHeight;
       const cLeft = Math.max(0, crop.left), cTop = Math.max(0, crop.top);
       const cRight = Math.min(vw, crop.right), cBottom = Math.min(vh, crop.bottom);
+      const TRIGGER_HINT_RE = /(?:trigger|dropdown|select|picker|toggle|tab|menu|option|btn|button|action|item|chip|pill|edit|save|delete|combo)/i;
+      const POINTER_TAGS = new Set(['DIV', 'SPAN', 'LI', 'LABEL', 'P', 'DT', 'DD', 'SUMMARY']);
 
       function collectNodes(root, inPortal = false, out = { portal: [], main: [] }, depth = 0) {
         if (!root || depth > 12 || (out.portal.length + out.main.length) > 1500) return out;
@@ -197,12 +246,38 @@ async function captureRegion({ engine, options = {} }) {
           const nextPortal = inPortal || elRole === 'dialog' || elRole === 'alertdialog' || elRole === 'menu' || elRole === 'listbox' || (el.tagName === 'DIALOG' && el.hasAttribute('open'));
           const isSemantic = el.matches && el.matches(semanticSel);
           let isHeuristic = false;
-          if (!isSemantic && el.hasAttribute && el.hasAttribute('tabindex')) {
-            const ti = Number.parseInt(el.getAttribute('tabindex'), 10);
-            if (Number.isInteger(ti) && ti >= 0 && !el.querySelector(semanticSel)) {
-              const st = getComputedStyle(el);
-              if (st.cursor === 'pointer' && (el.innerText || el.getAttribute('aria-label') || '').trim()) {
-                isHeuristic = true;
+          if (!isSemantic && el.querySelector && !el.querySelector(semanticSel)) {
+            const rCheck = el.getBoundingClientRect();
+            if (rCheck.width >= 4 && rCheck.height >= 4 && rCheck.right > cLeft && rCheck.left < cRight && rCheck.bottom > cTop && rCheck.top < cBottom) {
+              const txt = (el.innerText || el.getAttribute('aria-label') || '').replace(/\\s+/g, ' ').trim();
+              if (el.hasAttribute && el.hasAttribute('tabindex')) {
+                const ti = Number.parseInt(el.getAttribute('tabindex'), 10);
+                if (Number.isInteger(ti) && ti >= 0 && txt && getComputedStyle(el).cursor === 'pointer') {
+                  isHeuristic = true;
+                }
+              } else if (POINTER_TAGS.has(el.tagName) && txt.length >= 1 && txt.length <= 80 &&
+                         rCheck.width >= 16 && rCheck.width <= 480 && rCheck.height >= 16 && rCheck.height <= 96) {
+                // Capture unmarked pointer-cursor dropdown triggers / fake buttons (e.g. Namecheap div+ul/li, #v132-7).
+                const st = getComputedStyle(el);
+                if (st.cursor === 'pointer') {
+                  const hasDupChild = Array.from(el.children || []).some(ch => {
+                    const cr = ch.getBoundingClientRect();
+                    return cr.width >= 16 && getComputedStyle(ch).cursor === 'pointer' &&
+                      (ch.innerText || '').replace(/\\s+/g, ' ').trim() === txt;
+                  });
+                  if (!hasDupChild) {
+                    const idCls = (el.id || '') + ' ' + (typeof el.className === 'string' ? el.className : '');
+                    const parent = el.parentElement;
+                    const hasAdjacentList = Boolean(
+                      (el.nextElementSibling && /^(UL|OL)$/.test(el.nextElementSibling.tagName)) ||
+                      (parent && parent.querySelector(':scope > ul, :scope > ol, :scope > [class*="menu"], :scope > [class*="dropdown"]'))
+                    );
+                    if (el.tagName === 'LI' || el.hasAttribute('onclick') || typeof el.onclick === 'function' ||
+                        TRIGGER_HINT_RE.test(idCls) || hasAdjacentList) {
+                      isHeuristic = true;
+                    }
+                  }
+                }
               }
             }
           }
@@ -219,12 +294,15 @@ async function captureRegion({ engine, options = {} }) {
 
       const collected = collectNodes(document);
       const nodes = [...collected.portal, ...collected.main];
-      const host = document.createElement('div');
-      host.id = '__tm_som_overlay__';
-      host.style.cssText = 'position:fixed;inset:0;pointer-events:none;z-index:2147483647;overflow:hidden;';
+      let host = null;
+      if (drawBadges) {
+        host = document.createElement('div');
+        host.id = '__tm_som_overlay__';
+        host.style.cssText = 'position:fixed;inset:0;pointer-events:none;z-index:2147483647;overflow:hidden;';
+      }
       const marks = [];
       for (const el of nodes) {
-        if (marks.length >= 40) break;
+        if (marks.length >= maxMarks) break;
         const r = el.getBoundingClientRect();
         if (r.width < 4 || r.height < 4) continue;
         const ix1 = Math.max(r.left, cLeft);
@@ -245,27 +323,114 @@ async function captureRegion({ engine, options = {} }) {
           return hit && (hitBelongsTo(hit, el) || hitBelongsTo(el, hit));
         });
         if (!visibleHit) continue;
-        const mark = marks.length + 1;
-        const badge = document.createElement('div');
-        badge.textContent = String(mark);
-        badge.style.cssText = 'position:fixed;left:' + Math.max(0, Math.round(ix1)) + 'px;top:' + Math.max(0, Math.round(iy1)) +
-          'px;background:#dc2626;color:#fff;font:700 11px/1 monospace;padding:2px 4px;border-radius:3px;box-shadow:0 1px 2px rgba(0,0,0,.45);';
-        host.appendChild(badge);
-        const name = (el.getAttribute('aria-label') || el.innerText || el.getAttribute('placeholder') || el.getAttribute('name') || '').replace(/\\s+/g, ' ').trim().slice(0, 60);
-        const role = el.getAttribute('role') || (el.matches && el.matches(semanticSel) ? el.tagName.toLowerCase() : 'button');
+        const mark = startMark + marks.length;
+        if (host) {
+          const badge = document.createElement('div');
+          badge.textContent = String(mark);
+          badge.style.cssText = 'position:fixed;left:' + Math.max(0, Math.round(ix1)) + 'px;top:' + Math.max(0, Math.round(iy1)) +
+            'px;background:#dc2626;color:#fff;font:700 11px/1 monospace;padding:2px 4px;border-radius:3px;box-shadow:0 1px 2px rgba(0,0,0,.45);';
+          host.appendChild(badge);
+        }
+        const rawName = (el.getAttribute('aria-label') || el.innerText || el.getAttribute('placeholder') || el.getAttribute('name') || '').replace(/\\s+/g, ' ').trim().slice(0, 60);
+        const name = rawName || inferIconLabel(el);
+        const role = el.getAttribute('role') || (el.matches && el.matches(semanticSel) ? el.tagName.toLowerCase() : (el.tagName === 'LI' ? 'menuitem' : 'button'));
         marks.push({
           mark, role, name,
           rect: { x: Math.round(r.left), y: Math.round(r.top), width: Math.round(r.width), height: Math.round(r.height) },
           visibleRect: { x: ix1, y: iy1, width: ix2 - ix1, height: iy2 - iy1 },
         });
       }
-      document.documentElement.appendChild(host);
+      if (host) document.documentElement.appendChild(host);
       return marks;
-    })(${cropSpec})`;
+    })(${JSON.stringify(cropObj)}, ${startMark}, ${maxMarks}, ${drawBadges ? 'true' : 'false'})`;
+
     try {
-      const res = await send('Runtime.evaluate', { expression: injectExpr, returnByValue: true });
-      if (Array.isArray(res?.result?.value)) somMarks = res.result.value;
+      const mainCrop = { left: rect.x, top: rect.y, right: rect.x + rect.width, bottom: rect.y + rect.height };
+      const res = await send('Runtime.evaluate', { expression: buildSomScanExpr(mainCrop, 1, 40, true), returnByValue: true });
+      somMarks = Array.isArray(res?.result?.value) ? res.result.value : [];
       somInjected = true;
+
+      // Also scan visible penetrated child frames / OOPIFs and draw their badges in the top overlay (#v132-4).
+      const childFrames = Array.isArray(resolved.childFrames) ? resolved.childFrames : [];
+      const extraBadges = [];
+      for (const cf of childFrames) {
+        if (somMarks.length >= 40) break;
+        const visLeft = Math.max(rect.x, cf.clipLeft);
+        const visTop = Math.max(rect.y, cf.clipTop);
+        const visRight = Math.min(rect.x + rect.width, cf.clipRight);
+        const visBottom = Math.min(rect.y + rect.height, cf.clipBottom);
+        if (visRight - visLeft < 4 || visBottom - visTop < 4) continue;
+        const childCrop = {
+          left: Math.max(0, visLeft - cf.offsetX),
+          top: Math.max(0, visTop - cf.offsetY),
+          right: visRight - cf.offsetX,
+          bottom: visBottom - cf.offsetY,
+        };
+        const expr = buildSomScanExpr(childCrop, somMarks.length + 1, 40 - somMarks.length, false);
+        let childRes = null;
+        if (cf.sessionId) {
+          childRes = await engine.command('Runtime.evaluate', { expression: expr, returnByValue: true }, cf.sessionId).catch(() => null);
+        } else if (typeof engine.command === 'function') {
+          const ctx = await engine.command('Page.createIsolatedWorld', {
+            frameId: cf.frameId,
+            worldName: 'TaskMaster.som',
+            grantUniveralAccess: false,
+          }).catch(() => null);
+          if (ctx?.executionContextId) {
+            childRes = await engine.command('Runtime.evaluate', {
+              contextId: ctx.executionContextId,
+              expression: expr,
+              returnByValue: true,
+            }).catch(() => null);
+          }
+        }
+        const childMarks = Array.isArray(childRes?.result?.value) ? childRes.result.value : [];
+        for (const cm of childMarks) {
+          if (somMarks.length >= 40) break;
+          const absRect = {
+            x: Math.round(cm.rect.x + cf.offsetX),
+            y: Math.round(cm.rect.y + cf.offsetY),
+            width: cm.rect.width,
+            height: cm.rect.height,
+          };
+          const vLeft = Math.max(visLeft, cm.visibleRect.x + cf.offsetX);
+          const vTop = Math.max(visTop, cm.visibleRect.y + cf.offsetY);
+          const vRight = Math.min(visRight, cm.visibleRect.x + cm.visibleRect.width + cf.offsetX);
+          const vBottom = Math.min(visBottom, cm.visibleRect.y + cm.visibleRect.height + cf.offsetY);
+          if (vRight - vLeft < 2 || vBottom - vTop < 2) continue;
+          const markNum = somMarks.length + 1;
+          somMarks.push({
+            mark: markNum,
+            role: cm.role,
+            name: cm.name,
+            frameId: cf.frameId,
+            rect: absRect,
+            visibleRect: { x: vLeft, y: vTop, width: vRight - vLeft, height: vBottom - vTop },
+          });
+          extraBadges.push({ mark: markNum, x: Math.max(0, Math.round(vLeft)), y: Math.max(0, Math.round(vTop)) });
+        }
+      }
+      if (extraBadges.length) {
+        await send('Runtime.evaluate', {
+          expression: `((badges) => {
+            let host = document.getElementById('__tm_som_overlay__');
+            if (!host) {
+              host = document.createElement('div');
+              host.id = '__tm_som_overlay__';
+              host.style.cssText = 'position:fixed;inset:0;pointer-events:none;z-index:2147483647;overflow:hidden;';
+              document.documentElement.appendChild(host);
+            }
+            for (const b of badges) {
+              const d = document.createElement('div');
+              d.textContent = String(b.mark);
+              d.style.cssText = 'position:fixed;left:' + b.x + 'px;top:' + b.y +
+                'px;background:#dc2626;color:#fff;font:700 11px/1 monospace;padding:2px 4px;border-radius:3px;box-shadow:0 1px 2px rgba(0,0,0,.45);';
+              host.appendChild(d);
+            }
+          })(${JSON.stringify(extraBadges)})`,
+          returnByValue: true,
+        }).catch(() => {});
+      }
     } catch {}
   }
 

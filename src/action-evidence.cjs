@@ -101,22 +101,34 @@ function readLiveRow() {
     const matches = index ? ariaHeaders.filter(header => header.getAttribute('aria-colindex') === index) : [];
     return matches.length === 1 ? matches[0] : undefined;
   };
-  const fields = [], cells = [], namedFields = [], statusFields = [];
+  const fields = [], cells = [], allCells = [], namedFields = [], statusFields = [];
   for (const node of candidates) {
-    if (node.closest(rowSelector) !== row || !visible(node) || node.closest(controls) || node.querySelector(controls)) continue;
+    if (node.closest(rowSelector) !== row || !visible(node)) continue;
+    const isCell = node.matches(cellSelector);
+    const isStatus = node.matches(statusSelector);
+    const hasControl = Boolean(node.closest(controls) || node.querySelector(controls));
     const text = clean(node.innerText);
+    if (isCell && text) {
+      allCells.push({ node, text, hasControl });
+    }
+    if (hasControl) continue;
     if (text) fields.push(text);
-    if (text && node.matches(statusSelector)) statusFields.push(text);
-    if (node.matches(cellSelector)) {
+    if (text && isStatus) statusFields.push(text);
+    if (isCell) {
       if (text) cells.push({ node, text });
       const header = headerFor(node);
       const name = clean(header?.getAttribute('aria-label') || header?.textContent);
       if (name) namedFields.push({ name, value: text });
     }
   }
-  const label = cells.find(({ node }) => node.matches('th[scope="row"],[role="rowheader"]'))?.text ||
-    clean(row.getAttribute('aria-label')) || cells[0]?.text;
+  // Match observe's axRecord label口径: include cells whose 1st column is a <button>/<a> (e.g. Meta/Google Ads campaign name, #v132-1).
+  const rowHeaderCell = allCells.find(({ node }) => node.matches('th[scope="row"],[role="rowheader"]'));
+  const firstLabelCell = rowHeaderCell || allCells[0];
+  const label = rowHeaderCell?.text || clean(row.getAttribute('aria-label')) || firstLabelCell?.text;
   if (!label) return null;
+  if (firstLabelCell?.hasControl && !fields.some(f => f === firstLabelCell.text)) {
+    fields.unshift(firstLabelCell.text);
+  }
   const dialogs = row.ownerDocument.querySelectorAll('dialog[open],[role="dialog"],[role="alertdialog"],[aria-modal="true"]');
   const hasDialog = dialogs.length > 24 || Array.from(dialogs).some(visible);
   const idFields = namedFields.filter(field => /^(?:id|(?:活动|订单|商品|记录)\s*(?:ID|编号)|(?:campaign|order|product|record)\s+(?:id|number))$/iu.test(field.name));

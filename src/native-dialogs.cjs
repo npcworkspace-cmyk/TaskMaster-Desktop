@@ -83,8 +83,10 @@ class NativeDialogs {
         // During an active agent action (e.g. clicking a link on a dirty page), intercept beforeunload too so CDP never freezes 30s!
         const allowBeforeUnloadHere = params.type === 'beforeunload' && this.running > 0 && !(this.contents?._allowBeforeUnload > 0);
         const policy = this.activeDialogPolicy;
-        const shouldAutoAccept = Boolean(policy?.accept && dialogTypes.has(params.type));
-        const dialog = this.open(params.type, params.message, sessionId || undefined, allowBeforeUnloadHere, shouldAutoAccept);
+        const explicitPolicy = Boolean(policy && (policy.action === 'accept' || policy.action === 'dismiss') && dialogTypes.has(params.type));
+        const shouldAutoAccept = Boolean(explicitPolicy && policy.action === 'accept');
+        const shouldAutoDismissExplicit = Boolean(explicitPolicy && policy.action === 'dismiss');
+        const dialog = this.open(params.type, params.message, sessionId || undefined, allowBeforeUnloadHere, explicitPolicy);
         if (dialog && shouldAutoAccept) {
           const promptText = params.type === 'prompt' ? (policy.promptText || '') : '';
           policy.handled.push({
@@ -93,6 +95,12 @@ class NativeDialogs {
             ...(params.type === 'prompt' && promptText ? { promptText } : {}),
           });
           void this.accept(dialog, promptText).catch(() => {});
+        } else if (dialog && shouldAutoDismissExplicit) {
+          policy.handled.push({
+            ...dialog.info,
+            state: 'dismissed',
+          });
+          void this.dismiss(dialog).catch(() => {});
         } else if (dialog) {
           queueMicrotask(() => {
             if (this.current === dialog && this.shouldDismiss()) void this.dismiss(dialog).catch(() => {});
@@ -229,8 +237,13 @@ class NativeDialogs {
         elapsedMs: Math.round(performance.now() - started),
       };
     };
-    const policy = options?.dialogAction === 'accept'
-      ? { accept: true, promptText: typeof options.promptText === 'string' ? options.promptText.slice(0, 500) : '', handled: [] }
+    const policy = (options?.dialogAction === 'accept' || options?.dialogAction === 'dismiss')
+      ? {
+          action: options.dialogAction,
+          accept: options.dialogAction === 'accept',
+          promptText: options.dialogAction === 'accept' && typeof options.promptText === 'string' ? options.promptText.slice(0, 500) : '',
+          handled: [],
+        }
       : null;
     // Never auto-accept a pre-existing dialog that predates the requested action (#DB-P1-3).
     if (this.current) return receipt(this.current, false);
@@ -264,7 +277,19 @@ class NativeDialogs {
       const result = await Promise.race([work, notice.promise]);
       if (opened) return receipt(opened);
       if (policy?.handled.length && result && typeof result === 'object') {
-        return { ...result, dialogHandled: policy.handled.length === 1 ? policy.handled[0] : policy.handled };
+        const dialogHandled = policy.handled.length === 1 ? policy.handled[0] : policy.handled;
+        const autoVerified = !result.verified && result.ok === true && !options?.waitFor && !result.blocker;
+        return {
+          ...result,
+          ...(autoVerified ? {
+            verified: true,
+            feedback: policy.action === 'dismiss'
+              ? 'The native dialog was dismissed as requested.'
+              : 'The native dialog was accepted as requested.',
+            ...(result.outcome ? { outcome: { ...result.outcome, state: 'confirmed' } } : {}),
+          } : {}),
+          dialogHandled,
+        };
       }
       return result;
     } catch (error) {

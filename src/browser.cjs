@@ -108,7 +108,7 @@ const { canFocus, measureFocusedCandidates, focusSignature } = require('./focuse
 const { uploadFiles } = require('./file-upload.cjs');
 const { chooserCandidate, chooserControls, ownedUploadInput } = require('./file-chooser.cjs');
 const { alternatePointerTypes, keyInput, modifierMask, scrollChain, sendPointer, usesCoordinates, validGesture } = require('./realtime-input.cjs');
-const { activeNode, currentFocusActions, editorState, imageFile, selectedImage, validFocusInput } = require('./focus-input.cjs');
+const { activeNode, currentFocusActions, optionalFocusActions, editorState, imageFile, selectedImage, validFocusInput } = require('./focus-input.cjs');
 const { validViewportOptions, jpegDimensions } = require('./visual.cjs');
 
 // Wraps a captured JPEG into a spec-compliant single-page PDF 1.4 (/Filter /DCTDecode)
@@ -263,6 +263,8 @@ function layoutIndex(response, viewport, sessionId, wantedByFrame, choosersByFra
     const choosers = chooserControls(document, strings, choosersByFrame.get(frameId));
     const editorProxies = new Map();
     const tabIndexNodes = new Set();
+    const triggerHintNodes = new Set();
+    const TRIGGER_ATTR_RE = /(?:trigger|dropdown|select|picker|toggle|menu|option|btn|button|action|combo)/i;
     for (const [nodeIndex, backendId] of (document.nodes?.backendNodeId || []).entries()) {
       const fileChooser = choosers.has(backendId);
       const isWanted = Boolean(wanted?.has(backendId));
@@ -274,6 +276,7 @@ function layoutIndex(response, viewport, sessionId, wantedByFrame, choosersByFra
       let fileInput = false;
       let editorBackendId;
       let hasNonNegTabIndex = false;
+      let hasTriggerHint = tag === 'LI';
       const key = nodeLocationKey(sessionId, frameId, backendId);
       for (let index = 0; index + 1 < attributes.length; index += 2) {
         const attribute = strings[attributes[index]], value = strings[attributes[index + 1]];
@@ -285,6 +288,9 @@ function layoutIndex(response, viewport, sessionId, wantedByFrame, choosersByFra
           const ti = Number.parseInt(value, 10);
           if (Number.isInteger(ti) && ti >= 0) hasNonNegTabIndex = true;
         }
+        if (isPointerCand && (attribute === 'onclick' || ((attribute === 'class' || attribute === 'id' || attribute === 'data-action') && TRIGGER_ATTR_RE.test(value || '')))) {
+          hasTriggerHint = true;
+        }
         if (wanted?.get(backendId) && attribute === 'class' && /(?:^|\s)(?:native-edit-context|inputarea)(?:\s|$)/.test(value)) {
           const parent = monacoContainer(document.nodes, strings, nodeIndex);
           if (parent === undefined) continue;
@@ -294,12 +300,12 @@ function layoutIndex(response, viewport, sessionId, wantedByFrame, choosersByFra
         }
       }
       if (hasNonNegTabIndex) tabIndexNodes.add(backendId);
+      if (hasTriggerHint) triggerHintNodes.add(backendId);
       if (wanted?.get(backendId) || fileChooser || (tag === 'INPUT' && isWanted)) {
         result.set(key, { password, fileInput, fileChooser, nativeFileLabel: fileChooser && tag === 'LABEL', editorBackendId });
       }
     }
-    // Child-frame bounds are relative to their own document and may be outside the parent viewport.
-    if (document !== root) continue;
+    const isRootDoc = document === root;
     const editorVisibility = [];
     for (const [index, bounds] of (positions.bounds || []).entries()) {
       const nodeIndex = positions.nodeIndex[index];
@@ -309,23 +315,29 @@ function layoutIndex(response, viewport, sessionId, wantedByFrame, choosersByFra
       const isPointerCand = Boolean(pointerCandidates?.has(backendId));
       if ((!isWanted && !proxies && !isPointerCand) || !Array.isArray(bounds)) continue;
       const [x, y, width, height] = bounds;
-      const left = x - (viewport?.pageX ?? document.scrollOffsetX ?? 0);
-      const top = y - (viewport?.pageY ?? document.scrollOffsetY ?? 0);
+      const left = x - (isRootDoc ? (viewport?.pageX ?? document.scrollOffsetX ?? 0) : (document.scrollOffsetX ?? 0));
+      const top = y - (isRootDoc ? (viewport?.pageY ?? document.scrollOffsetY ?? 0) : (document.scrollOffsetY ?? 0));
       const key = nodeLocationKey(sessionId, frameId, backendId);
       const inView = width > 0 && height > 0 && left + width > 0 && top + height > 0
-        && left < (viewport?.clientWidth ?? Infinity) && top < (viewport?.clientHeight ?? Infinity);
+        && (!isRootDoc || (left < (viewport?.clientWidth ?? Infinity) && top < (viewport?.clientHeight ?? Infinity)));
+      const cssW = Math.round(width / scale);
+      const cssH = Math.round(height / scale);
       const rect = (width > 0 && height > 0) ? {
         x: Math.round(left / scale),
         y: Math.round(top / scale),
-        width: Math.round(width / scale),
-        height: Math.round(height / scale),
+        width: cssW,
+        height: cssH,
       } : undefined;
       const cursorIdx = positions.styles?.[index]?.[0];
       const cursorPointer = cursorIdx !== undefined && strings[cursorIdx] === 'pointer';
       let entry = isWanted ? { ...result.get(key), inView, ...(rect && { rect }) } : null;
       if (isPointerCand && cursorPointer && width >= 4 && height >= 4 && !result.get(key)?.fileChooser) {
         const candMeta = pointerCandidates.get(backendId);
-        if (tabIndexNodes.has(backendId) || candMeta?.focusable || candMeta?.inInteractiveContainer) {
+        const isUnmarkedTrigger = Boolean(
+          candMeta?.pointerLeaf && triggerHintNodes.has(backendId) &&
+          cssW >= 16 && cssW <= 480 && cssH >= 16 && cssH <= 96
+        );
+        if (tabIndexNodes.has(backendId) || candMeta?.focusable || candMeta?.inInteractiveContainer || isUnmarkedTrigger) {
           entry = {
             ...(entry || result.get(key)),
             inView,
@@ -358,7 +370,11 @@ function heuristicPointerCandidate(node, byId) {
     if (pRole === 'dialog' || pRole === 'alertdialog') { inInteractiveContainer = true; break; }
     parent = byId.get(parent.parentId);
   }
-  if (!focusable && !inInteractiveContainer) return null;
+  if (!focusable && !inInteractiveContainer) {
+    const label = compact(node.name?.value) || liveRegionText(node, byId);
+    if (!label || label.length > 80 || hasActionableDescendant(node, byId)) return null;
+    return { focusable: false, inMenu: false, inInteractiveContainer: false, pointerLeaf: true };
+  }
   return { focusable, inMenu, inInteractiveContainer };
 }
 
@@ -550,8 +566,21 @@ function axContext(node, byId, cardTitles) {
 
 function axRecord(row, byId, key, formKey) {
   const cells = (row.childIds || []).slice(0, 32).map(id => byId.get(id)).filter(Boolean);
-  const label = compact(cells.find(node => node.role?.value?.toLowerCase() === 'rowheader' && node.name?.value)?.name.value ||
-    row.name?.value || cells.find(node => ['cell', 'gridcell'].includes(node.role?.value?.toLowerCase()) && node.name?.value)?.name.value, 160);
+  const cellText = node => {
+    if (!node) return '';
+    const direct = compact(node.name?.value) || liveRegionText(node, byId);
+    if (direct) return direct;
+    const parts = [];
+    for (const childId of (node.childIds || []).slice(0, 8)) {
+      const child = byId.get(childId);
+      const t = compact(child?.name?.value);
+      if (t) parts.push(t);
+    }
+    return compact(parts.join(' '), 160);
+  };
+  const rowHeader = cells.find(node => node.role?.value?.toLowerCase() === 'rowheader' && cellText(node));
+  const firstNamedCell = cells.find(node => ['cell', 'gridcell'].includes(node.role?.value?.toLowerCase()) && cellText(node));
+  const label = compact(cellText(rowHeader) || row.name?.value || cellText(firstNamedCell), 160);
   const fields = new Set();
   for (const cell of cells) {
     const role = cell.role?.value?.toLowerCase();
@@ -1731,6 +1760,71 @@ class BrowserEngine {
     this.signals.changed();
   }
 
+  async computeFrameOffsets(frames, viewports) {
+    const offsets = new Map();
+    if (!Array.isArray(frames) || frames.length <= 1) return offsets;
+    const main = frames.find(f => !f.parentId && !f.sessionId) || frames[0];
+    let mainVp = viewports.get(undefined);
+    if (!mainVp) {
+      const mainLayout = await this.command('Page.getLayoutMetrics', {}, undefined).catch(() => null);
+      mainVp = viewportFor(mainLayout, undefined) || { clientWidth: 1280, clientHeight: 800 };
+    }
+    const rootBox = {
+      offsetX: 0,
+      offsetY: 0,
+      clipLeft: 0,
+      clipTop: 0,
+      clipRight: mainVp.clientWidth || 1280,
+      clipBottom: mainVp.clientHeight || 800,
+    };
+    offsets.set(main.id, rootBox);
+    const frameById = new Map(frames.map(f => [f.id, f]));
+    const resolving = new Set();
+
+    const resolveFrame = async frame => {
+      if (!frame) return rootBox;
+      if (offsets.has(frame.id)) return offsets.get(frame.id);
+      if (resolving.has(frame.id)) return null;
+      resolving.add(frame.id);
+      try {
+        const isOopifRoot = Boolean(frame.sessionId && frame.id === frame.rootFrameId);
+        const route = isOopifRoot ? this.frameSessions.sessions.get(frame.sessionId) : null;
+        const parentSessionId = isOopifRoot ? route?.parentSessionId : frame.sessionId;
+        const parentFrame = frame.parentId ? frameById.get(frame.parentId) : null;
+        const parentBox = parentFrame
+          ? await resolveFrame(parentFrame)
+          : (parentSessionId
+              ? await resolveFrame(frames.find(f => f.sessionId === parentSessionId && f.id === f.rootFrameId))
+              : rootBox);
+        if (!parentBox) return null;
+        const owner = await this.command('DOM.getFrameOwner', { frameId: frame.id }, parentSessionId).catch(() => null);
+        if (!owner?.backendNodeId) return null;
+        const boxRes = await this.command('DOM.getBoxModel', { backendNodeId: owner.backendNodeId }, parentSessionId).catch(() => null);
+        const content = boxRes?.model?.content;
+        if (!Array.isArray(content) || content.length < 8) return null;
+        const [x0, y0, x1, _y1, _x2, _y2, _x3, y3] = content;
+        if (![x0, y0, x1, y3].every(Number.isFinite) || x1 <= x0 || y3 <= y0) return null;
+        const offsetX = parentBox.offsetX + x0;
+        const offsetY = parentBox.offsetY + y0;
+        const box = {
+          offsetX,
+          offsetY,
+          clipLeft: Math.max(parentBox.clipLeft, offsetX),
+          clipTop: Math.max(parentBox.clipTop, offsetY),
+          clipRight: Math.min(parentBox.clipRight, parentBox.offsetX + x1),
+          clipBottom: Math.min(parentBox.clipBottom, parentBox.offsetY + y3),
+        };
+        offsets.set(frame.id, box);
+        return box;
+      } finally {
+        resolving.delete(frame.id);
+      }
+    };
+
+    await Promise.all(frames.filter(f => f !== main).map(f => resolveFrame(f).catch(() => null)));
+    return offsets;
+  }
+
   async capture(measure = false, semanticsOnly = false, frameId, includeExtensions = false) {
     const topology = await this.frameSessions.read({ includeExtensions });
     const selected = frameScope(topology.frames, frameId);
@@ -1812,6 +1906,10 @@ class BrowserEngine {
     }
     const visibleFrames = frameId ? [...new Set([...frames, ...check.frames.slice(0, 24)])] : frames;
     const framesById = new Map(visibleFrames.map(frame => [frame.id, frame]));
+    const needsOffsets = !semanticsOnly && frames.some(f => Boolean(f.parentId || f.sessionId));
+    const frameOffsets = needsOffsets
+      ? await this.computeFrameOffsets(visibleFrames, viewports).catch(() => new Map())
+      : new Map();
     const geometryMs = measure ? performance.now() - geometryStarted : undefined;
     const elements = [];
     const records = new Map();
@@ -1884,9 +1982,26 @@ class BrowserEngine {
         const description = ACTIONABLE.has(normalizedRole) && compact(node.description?.value, 100);
         if (description && description !== name && description !== labelContext) data.description = description;
         if (Object.keys(state).length) data.state = state;
-        if (position?.inView !== undefined) data.inView = position.inView;
+        let finalRect = position?.rect;
+        let finalInView = position?.inView;
+        if ((frame.parentId || frame.sessionId) && finalRect) {
+          const fOff = frameOffsets.get(frame.id);
+          if (fOff) {
+            finalRect = {
+              x: Math.round(finalRect.x + fOff.offsetX),
+              y: Math.round(finalRect.y + fOff.offsetY),
+              width: finalRect.width,
+              height: finalRect.height,
+            };
+            const clippedVis = fOff.clipRight > fOff.clipLeft && fOff.clipBottom > fOff.clipTop &&
+              finalRect.x + finalRect.width > fOff.clipLeft && finalRect.x < fOff.clipRight &&
+              finalRect.y + finalRect.height > fOff.clipTop && finalRect.y < fOff.clipBottom;
+            finalInView = Boolean(finalInView !== false && clippedVis);
+          }
+        }
+        if (finalInView !== undefined) data.inView = finalInView;
         if (frame.id !== main.id) data.frameId = frame.id;
-        elements.push({ data, rect: position?.rect, backendId, frameId: frame.id, loaderId: frame.loaderId, sessionId: frame.sessionId, rootFrameId: frame.rootFrameId,
+        elements.push({ data, rect: finalRect, backendId, frameId: frame.id, loaderId: frame.loaderId, sessionId: frame.sessionId, rootFrameId: frame.rootFrameId,
           document: frameDocument, ancestors: context.ancestors, accessibleName: node.name?.value || (isHeuristic ? name : undefined), namedAncestors: context.namedAncestors,
           checkboxCaption: context.caption, card: context.card, editorBackendId: position?.editorBackendId, record, formKey });
       }
@@ -1961,7 +2076,7 @@ class BrowserEngine {
       this.recentRevisions.set(revision, { key, url, frameId, dialogRefs, targetsByRef, roleNameCounts });
       while (this.recentRevisions.size > 10) this.recentRevisions.delete(this.recentRevisions.keys().next().value);
     }
-    return { key, frameId: main.id, revision, effect, url, title, elements, records, text, textByFrame, framesById, viewports, viewport: viewports.get(undefined),
+    return { key, frameId: main.id, revision, effect, url, title, elements, records, text, textByFrame, framesById, frameOffsets, viewports, viewport: viewports.get(undefined),
       source: 'chromium-standard',
       scopedFrameId: frameId,
       ...(topology.hiddenExtensionFrames ? { hiddenExtensionFrames: topology.hiddenExtensionFrames } : {}),
@@ -2607,7 +2722,23 @@ class BrowserEngine {
     }
     const viewportFields = ['pageX', 'pageY', 'clientWidth', 'clientHeight', 'scale', 'offsetX', 'offsetY', 'zoom'];
     const transform = { scale: viewport.scale, offsetX: viewport.offsetX, offsetY: viewport.offsetY, zoom: viewport.zoom };
+    const childFrames = [];
+    if (options.annotate === true && !options.fullPage && current.frameOffsets?.size > 1) {
+      for (const [fid, fOff] of current.frameOffsets.entries()) {
+        if (fid === current.frameId) continue;
+        const fMeta = current.framesById?.get(fid);
+        if (!fMeta || String(fMeta.url || '').startsWith('chrome-extension://')) continue;
+        if (fOff.clipRight <= fOff.clipLeft || fOff.clipBottom <= fOff.clipTop) continue;
+        childFrames.push({
+          frameId: fid,
+          sessionId: fMeta.sessionId,
+          ...fOff,
+        });
+      }
+      childFrames.sort((a, b) => (a.offsetY - b.offsetY) || (a.offsetX - b.offsetX));
+    }
     return { title: current.title, url: current.url, revision: current.revision, rect, viewport: { ...bounds, ...transform }, scroll,
+      ...(childFrames.length ? { childFrames } : {}),
       verify: async () => {
         await this.checkTargetDocument({ document: current.key });
         const metrics = await this.command('Page.getLayoutMetrics');
@@ -4090,42 +4221,64 @@ class BrowserEngine {
         if (editsFocus && !validFocusInput(options)) {
           throw contextError('invalid_target', 'Use the current focusId and either text or one local image path.');
         }
+        if (options.focusId !== undefined && optionalFocusActions.includes(type) && !validFocusInput(options)) {
+          throw contextError('invalid_target', 'Use a current focusId with content for pasteContent or key for press.');
+        }
         if (selectingFiles && (typeof ref !== 'string' || !ref || typeof revision !== 'string' || !revision ||
             match !== undefined || waitFor !== undefined)) {
           throw contextError('invalid_upload', 'Upload takes a current ref, its revision, and absolute local files.');
         }
         const selectedFiles = selectingFiles ? await uploadFiles(options.files) : undefined;
-        if (type === 'press' && (typeof key !== 'string' || !keyInput(key) || (key !== 'Escape' && !ref))) {
-          throw contextError('invalid_target', 'Use a supported key with the intended control ref. Escape can use the current focus.');
+        if (type === 'press' && (typeof key !== 'string' || !keyInput(key) || (key !== 'Escape' && !ref && !options.focusId))) {
+          throw contextError('invalid_target', 'Use a supported key with the intended control ref or focusId. Escape can use the current focus.');
         }
         if (type === 'selectOption' && (!option || Array.isArray(option) ||
             ((typeof option.value === 'string') === (typeof option.label === 'string')) ||
             String(option.value ?? option.label).length > 240)) {
           throw contextError('invalid_target', 'Supply exactly one native option value or label.');
         }
-        // Quick readSelection (never exposes password input selection)
+        // Quick readSelection (never exposes password input selection; honors frameId / OOPIFs, #v132-4)
         if (type === 'readSelection') {
-          const sel = await this.command('Runtime.evaluate', {
-            expression: `(() => {
-              const el = document.activeElement;
-              if (el && el.tagName === 'INPUT' && (el.type || '').toLowerCase() === 'password') {
-                return { text: '', protected: true };
-              }
-              if (el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA') && typeof el.selectionStart === 'number') {
-                const s = el.value.slice(el.selectionStart, el.selectionEnd);
-                if (s) return { text: s.slice(0, 20000), protected: false };
-              }
-              const s = (window.getSelection?.()?.toString() || '').slice(0, 20000);
-              return { text: s, protected: false };
-            })()`,
-            returnByValue: true,
-          });
-          const val = sel?.result?.value || { text: '', protected: false };
+          const readSelectionInDoc = function readSelectionInDoc() {
+            let el = document.activeElement;
+            for (let d = 0; el && el.shadowRoot && el.shadowRoot.activeElement && d < 12; d++) {
+              el = el.shadowRoot.activeElement;
+            }
+            if (el && el.tagName === 'INPUT' && (el.type || '').toLowerCase() === 'password') {
+              return { text: '', protected: true };
+            }
+            if (el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA') && typeof el.selectionStart === 'number') {
+              const s = el.value.slice(el.selectionStart, el.selectionEnd);
+              if (s) return { text: s.slice(0, 20000), protected: false };
+            }
+            const rootSel = el?.getRootNode?.()?.getSelection?.()?.toString?.() || '';
+            const winSel = window.getSelection?.()?.toString?.() || '';
+            const s = (rootSel || winSel).slice(0, 20000);
+            return { text: s, protected: false };
+          };
+          let val = { text: '', protected: false };
+          if (options.frameId) {
+            const topo = await this.frameSessions.read();
+            const targetFrame = topo.frames.find(f => f.id === options.frameId);
+            if (!targetFrame) throw contextError('frame_unavailable', 'The requested frame is no longer available.');
+            val = await this.pageEval(targetFrame.id, readSelectionInDoc, [], targetFrame.sessionId) || val;
+          } else {
+            const sel = await this.command('Runtime.evaluate', {
+              expression: `(${readSelectionInDoc.toString()})()`,
+              returnByValue: true,
+            });
+            val = sel?.result?.value || val;
+            if (!val.text && !val.protected && this.focusAnchor?.frameId && this.focusAnchor.frameId !== this.mainFrameId) {
+              const subVal = await this.pageEval(this.focusAnchor.frameId, readSelectionInDoc, [], this.focusAnchor.sessionId).catch(() => null);
+              if (subVal && (subVal.text || subVal.protected)) val = subVal;
+            }
+          }
           return finish({
             ok: true,
             verified: true,
             selectionText: val.text,
             ...(val.protected ? { protected: true } : {}),
+            ...(options.frameId ? { frameId: options.frameId } : {}),
             feedback: val.protected ? 'Selection inside a password input is redacted.' : 'Read current selection.',
           });
         }
@@ -4156,13 +4309,94 @@ class BrowserEngine {
           });
         }
 
-        // Quick pasteContent without touching OS clipboard (#7, #34, #H6, #DB4, #DB-P2-2)
+        // Quick pasteContent without touching OS clipboard (#7, #34, #H6, #DB4, #DB-P2-2, #v132-3 focusId support)
         if (type === 'pasteContent' && !ref) {
           const fmt = ['html', 'tsv'].includes(options.format) ? options.format : 'text';
           const rawContent = typeof options.content === 'string' ? options.content : (typeof text === 'string' ? text : '');
           if (!rawContent || rawContent.length > 100_000) throw contextError('invalid_text', 'pasteContent requires content up to 100,000 characters.');
           const plain = rawContent;
           const html = fmt === 'html' ? sanitizeHtmlFragment(rawContent) : fmt === 'tsv' ? tsvToHtmlTable(rawContent) : '';
+          if (options.focusId) {
+            const focusTarget = this.focusAnchor;
+            if (!focusTarget || focusTarget.focusId !== options.focusId) {
+              throw contextError('stale_focus', 'Read the current editing focus before pasting.');
+            }
+            const active = await this.activeEditor();
+            if (!active || active.document !== focusTarget.document || active.backendId !== focusTarget.backendId ||
+                active.sessionId !== focusTarget.sessionId) {
+              throw contextError('stale_focus', 'Editing focus moved before pasting.');
+            }
+            attempted = dispatched = true;
+            const pastedFocus = await this.withNode(focusTarget, async call => {
+              const first = await call(function syntheticPasteFocus(p, h, f) {
+                const NON_TEXT = new Set(['button', 'submit', 'reset', 'checkbox', 'radio', 'file', 'image', 'hidden', 'range', 'color']);
+                if (!this.isConnected || this.closest?.('[inert]') || this.matches?.(':disabled,[aria-disabled="true"]')) {
+                  return { ok: false, code: 'not_editable' };
+                }
+                const isInput = this.tagName === 'TEXTAREA' || (this.tagName === 'INPUT' && !NON_TEXT.has((this.type || 'text').toLowerCase()));
+                const editable = (isInput && !this.readOnly) || Boolean(this.isContentEditable) || Boolean(this.editContext);
+                if (!editable) return { ok: false, code: 'not_editable' };
+                const readVal = () => this.editContext ? String(this.editContext.text ?? '')
+                  : isInput ? String(this.value ?? '') : String(this.innerText ?? this.textContent ?? '');
+                const beforeText = readVal();
+                const dt = new DataTransfer();
+                dt.setData('text/plain', p);
+                if (h) dt.setData('text/html', h);
+                const ev = new ClipboardEvent('paste', { bubbles: true, composed: true, cancelable: true, clipboardData: dt });
+                const notCanceled = this.dispatchEvent(ev);
+                let afterText = readVal();
+                let handledByPage = !notCanceled && (afterText !== beforeText || beforeText === p);
+                let fallbackUsed = false;
+                if (notCanceled) {
+                  if (h && this.isContentEditable) fallbackUsed = document.execCommand('insertHTML', false, h);
+                  else if (isInput) {
+                    const s = this.selectionStart ?? this.value.length;
+                    const e = this.selectionEnd ?? this.value.length;
+                    this.setRangeText(p, s, e, 'end');
+                    this.dispatchEvent(new InputEvent('input', { bubbles: true, composed: true, inputType: 'insertFromPaste', data: p }));
+                    this.dispatchEvent(new Event('change', { bubbles: true, composed: true }));
+                    fallbackUsed = true;
+                  } else if (this.isContentEditable) fallbackUsed = document.execCommand('insertText', false, p);
+                  afterText = readVal();
+                  if (fallbackUsed && afterText === beforeText && beforeText !== p) fallbackUsed = false;
+                }
+                return { ok: true, editable: true, handledByPage, fallbackUsed, beforeText, afterText, format: f };
+              }, [plain, html, fmt]);
+              if (!first?.ok || !first.editable) return first;
+              if (!first.handledByPage && !first.fallbackUsed) {
+                await this.checkTargetDocument(focusTarget);
+                await this.command('Input.insertText', { text: plain }, focusTarget.sessionId);
+                const postText = await call(function readAfterCdpFocusPaste() {
+                  const NON_TEXT = new Set(['button', 'submit', 'reset', 'checkbox', 'radio', 'file', 'image', 'hidden', 'range', 'color']);
+                  if (this.editContext) return String(this.editContext.text ?? '');
+                  const isInp = this.tagName === 'TEXTAREA' || (this.tagName === 'INPUT' && !NON_TEXT.has((this.type || 'text').toLowerCase()));
+                  return isInp ? String(this.value ?? '') : String(this.innerText ?? this.textContent ?? '');
+                }).catch(() => '');
+                const cdpConfirmed = postText !== first.beforeText || (first.beforeText === plain && postText === plain);
+                return { ok: cdpConfirmed, editable: true, handledByPage: false, fallbackUsed: cdpConfirmed, cdpInsertText: cdpConfirmed, format: fmt };
+              }
+              return { ok: true, editable: true, handledByPage: first.handledByPage, fallbackUsed: first.fallbackUsed, format: fmt };
+            });
+            if (!pastedFocus?.editable) {
+              return finish({
+                ok: false,
+                verified: false,
+                code: 'not_editable',
+                error: 'pasteContent requires an editable focused input, textarea, or contenteditable target.',
+              });
+            }
+            const afterPaste = await this.readCurrent(false, false, options.frameId).catch(() => null);
+            const pasteVerified = Boolean(pastedFocus.handledByPage || pastedFocus.fallbackUsed);
+            const { editable: _ed, ...publicPaste } = pastedFocus;
+            return finish({
+              ok: pasteVerified,
+              verified: pasteVerified,
+              ...(!pasteVerified ? { code: 'paste_unconfirmed', error: 'The editor did not accept the pasted content.' } : {}),
+              paste: publicPaste,
+              ...(afterPaste ? { revision: afterPaste.revision, snapshot: this.snapshot(afterPaste, { scope: options.scope, limit: options.limit, frameId: options.frameId, geometry: options.geometry }) } : {}),
+              feedback: pasteVerified ? 'Dispatched isolated synthetic paste onto focused editor.' : 'Paste was dispatched, but the focused editor did not change.',
+            });
+          }
           attempted = dispatched = true;
           const readActiveEditableExpr = `(() => {
             const NON_TEXT = new Set(['button','submit','reset','checkbox','radio','file','image','hidden','range','color']);
@@ -4369,13 +4603,13 @@ class BrowserEngine {
             await this.checkTargetDocument(target);
             if (version !== this.signals.versionFor(target.frameId) || this.contents.getURL() !== page.url) return false;
           } else if (target?.record && condition.text) {
+            // Opportunistically attach row evidence when present, but NEVER restrict plain waitFor.text to row-only (#v132-2).
             textEvidence = rowTextEvidence(page, target, condition.text);
-            if (!textEvidence) return false;
           }
           const okSel = await this.selectorMatches(page, condition, refFrame);
           const okGone = !condition.selectorGone || await this.selectorGoneMatches(page, condition.selectorGone, condition.frameId, refFrame);
           return (!condition.frameId || Boolean(route)) && downloads.matched
-            && (!condition.text || target?.record || content.toLowerCase().includes(condition.text))
+            && (!condition.text || Boolean(textEvidence) || content.toLowerCase().includes(condition.text))
             && (!condition.textGone || !content.toLowerCase().includes(condition.textGone))
             && (!condition.url || (route?.url || page.url).includes(condition.url))
             && okSel && okGone;
@@ -4782,11 +5016,24 @@ class BrowserEngine {
         } else if (editsFocus) {
           verified = await this.editFocus(options, () => { attempted = dispatched = true; armDialogPolicy?.(); }, signal);
         } else if (type === 'press') {
+          let pressTarget = target;
+          if (!pressTarget && options.focusId) {
+            const focusTarget = this.focusAnchor;
+            if (!focusTarget || focusTarget.focusId !== options.focusId) {
+              throw contextError('stale_focus', 'Read the current editing focus before sending keys.');
+            }
+            const active = await this.activeEditor();
+            if (!active || active.document !== focusTarget.document || active.backendId !== focusTarget.backendId ||
+                active.sessionId !== focusTarget.sessionId) {
+              throw contextError('stale_focus', 'Editing focus moved before sending keys.');
+            }
+            pressTarget = focusTarget;
+          }
           const frame = before.framesById.get(options.frameId || before.frameId);
-          if (!target && !frame) throw contextError('frame_unavailable', 'The requested keyboard frame is no longer available.');
+          if (!pressTarget && !frame) throw contextError('frame_unavailable', 'The requested keyboard frame is no longer available.');
           attempted = true;
           armDialogPolicy?.();
-          verified = await this.press(target || { document: documentKey(frame), sessionId: frame.sessionId }, key, markPopupInput);
+          verified = await this.press(pressTarget || { document: documentKey(frame), sessionId: frame.sessionId }, key, markPopupInput);
         } else if (type === 'selectOption') {
           attempted = true;
           selection = await this.selectOption(target, option, () => { dispatched = true; armDialogPolicy?.(); });

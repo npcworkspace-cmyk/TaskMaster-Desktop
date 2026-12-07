@@ -7,13 +7,29 @@ const { validUploadPaths } = require('./file-upload.cjs');
 
 const MAX_IMAGE_INPUT = 4 * 1024 * 1024;
 const MAX_FOCUS_TEXT = 20000;
+const MAX_PASTE_CONTENT = 100_000;
 const currentFocusActions = ['type', 'pasteImage'];
+const optionalFocusActions = ['pasteContent', 'press'];
 
-function validFocusInput({ type, focusId, text, imagePath, ref, match, frameId }) {
-  return typeof focusId === 'string' && /^[a-f\d-]{36}$/i.test(focusId) &&
-    ref === undefined && match === undefined && frameId === undefined &&
-    (type === 'type' ? typeof text === 'string' && text.length > 0 && text.length <= MAX_FOCUS_TEXT && imagePath === undefined
-      : text === undefined && validUploadPaths([imagePath]));
+function validFocusInput({ type, focusId, text, content, format, key, imagePath, ref, match, frameId }) {
+  const validId = typeof focusId === 'string' && /^[a-f\d-]{36}$/i.test(focusId) &&
+    ref === undefined && match === undefined && frameId === undefined;
+  if (!validId) return false;
+  if (type === 'type') {
+    return typeof text === 'string' && text.length > 0 && text.length <= MAX_FOCUS_TEXT && imagePath === undefined;
+  }
+  if (type === 'pasteImage') {
+    return text === undefined && validUploadPaths([imagePath]);
+  }
+  if (type === 'pasteContent') {
+    const raw = typeof content === 'string' ? content : (typeof text === 'string' ? text : '');
+    return raw.length > 0 && raw.length <= MAX_PASTE_CONTENT && imagePath === undefined &&
+      (format === undefined || ['text', 'html', 'tsv'].includes(format));
+  }
+  if (type === 'press') {
+    return typeof key === 'string' && key.length > 0 && imagePath === undefined;
+  }
+  return false;
 }
 
 function activeNode() {
@@ -83,4 +99,4 @@ async function imageFile(filename) {
   } finally { await file?.close(); }
 }
 
-module.exports = { MAX_FOCUS_TEXT, MAX_IMAGE_INPUT, activeNode, currentFocusActions, editorState, imageFile, selectedImage, validFocusInput };
+module.exports = { MAX_FOCUS_TEXT, MAX_IMAGE_INPUT, activeNode, currentFocusActions, optionalFocusActions, editorState, imageFile, selectedImage, validFocusInput };

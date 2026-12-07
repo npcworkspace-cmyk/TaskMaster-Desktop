@@ -9,7 +9,7 @@ const { setTimeout: delay } = require('node:timers/promises');
 const { SNAPSHOT_ACTIONS, RECEIPT_ACTIONS, projectBrowserResponse } = require('./browser-response.cjs');
 const { MAX_UPLOAD_FILES, validUploadPaths } = require('./file-upload.cjs');
 const { coordinateTypes, usesCoordinates, validGesture } = require('./realtime-input.cjs');
-const { currentFocusActions, validFocusInput } = require('./focus-input.cjs');
+const { currentFocusActions, optionalFocusActions, validFocusInput } = require('./focus-input.cjs');
 const { MAX_FORM_STEPS, validFormBatch, validateFormBatchError } = require('./form-batch.cjs');
 const { MAX_READ: MAX_PAGE_ERRORS_READ } = require('./page-errors.cjs');
 const { MAX_IMAGE_SIDE, validViewportOptions } = require('./visual.cjs');
@@ -200,7 +200,7 @@ function validateServiceAction(action, args) {
   if (action === 'siteSkills') {
     const allowed = ['mode', 'id', 'domain', 'url', 'name', 'when', 'do', 'ruleId', 'versionId', 'windowId'];
     if (Object.keys(args).some(key => !allowed.includes(key)) ||
-        !['list', 'read', 'learn', 'forget', 'rollback'].includes(args.mode) ||
+        !['list', 'read', 'learn', 'forget', 'rollback', 'delete'].includes(args.mode) ||
         (args.id !== undefined && (!nonemptyText(args.id) || args.id.length > 80)) ||
         (args.domain !== undefined && (!nonemptyText(args.domain) || args.domain.length > 200)) ||
         (args.url !== undefined && (!nonemptyText(args.url) || args.url.length > 2048)) ||
@@ -210,7 +210,7 @@ function validateServiceAction(action, args) {
         (args.ruleId !== undefined && (!nonemptyText(args.ruleId) || args.ruleId.length > 64)) ||
         (args.versionId !== undefined && (!nonemptyText(args.versionId) || args.versionId.length > 32)) ||
         (args.windowId !== undefined && (!nonemptyText(args.windowId) || args.windowId.length > 128))) {
-      return 'siteSkills expects mode (list|read|learn|forget|rollback) with valid skill fields.';
+      return 'siteSkills expects mode (list|read|learn|forget|rollback|delete) with valid skill fields.';
     }
     if (args.mode === 'read' && !args.id && !args.domain && !args.url) {
       return 'siteSkills mode:read requires id, domain, or url.';
@@ -221,8 +221,8 @@ function validateServiceAction(action, args) {
     if (args.mode === 'forget' && (!args.id || (!args.ruleId && !args.when))) {
       return 'siteSkills mode:forget requires id and ruleId or when.';
     }
-    if (args.mode === 'rollback' && !args.id) {
-      return 'siteSkills mode:rollback requires id.';
+    if ((args.mode === 'rollback' || args.mode === 'delete') && !args.id) {
+      return `siteSkills mode:${args.mode} requires id.`;
     }
   }
   if (action === 'updateProfile') {
@@ -310,9 +310,12 @@ function validateServiceAction(action, args) {
       (!usesCoordinates(args) || !validGesture(args))) {
     return 'Use a current captureId with image-pixel point coordinates. Use to only for drag.';
   }
-  if (action === 'act' && (currentFocusActions.includes(args.type) || args.focusId !== undefined || args.imagePath !== undefined) &&
-      (!currentFocusActions.includes(args.type) || !validFocusInput(args))) {
-    return 'Use a current focusId with text for type or one absolute imagePath for pasteImage.';
+  if (action === 'act' && (currentFocusActions.includes(args.type) || args.focusId !== undefined || args.imagePath !== undefined)) {
+    const allowedFocusType = currentFocusActions.includes(args.type) ||
+      (args.focusId !== undefined && optionalFocusActions.includes(args.type) && args.imagePath === undefined);
+    if (!allowedFocusType || !validFocusInput(args)) {
+      return 'Use a current focusId with text for type, content for pasteContent, key for press, or one absolute imagePath for pasteImage.';
+    }
   }
   if (action === 'observe' && ((args.focus !== undefined && typeof args.focus !== 'boolean') ||
       (args.includeExtensions !== undefined && typeof args.includeExtensions !== 'boolean'))) {

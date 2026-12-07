@@ -105,6 +105,14 @@ function slugifyId(raw) {
   return clean || 'site-skill';
 }
 
+function isLocalOrLoopbackHost(raw) {
+  const host = String(raw || '').trim().toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
+  if (!host) return false;
+  if (host === 'localhost' || host.endsWith('.localhost') || host.endsWith('.local')) return true;
+  if (host === '::1' || host === '0.0.0.0' || /^127(?:\.\d{1,3}){3}$/.test(host)) return true;
+  return false;
+}
+
 function normalizeDomainPattern(raw) {
   const text = String(raw || '').trim().toLowerCase();
   if (!text) return '';
@@ -529,6 +537,24 @@ async function openSiteSkills({ builtinDir, userDir }) {
     return next;
   }
 
+  // Auto-prune stale empty or loopback/local ai_learned shells on startup (e.g. leftover 127-0-0-1, #v132-6).
+  if (userDir) {
+    let prunedOnLoad = false;
+    for (const [skillId, skill] of [...userSkills.entries()]) {
+      if (builtinSkills.has(skillId) || skill.source !== 'ai_learned') continue;
+      const ov = learnedOverlays.get(skillId);
+      const hasRules = Boolean(skill.rules?.length || skill.instructions || ov?.learnedRules?.length || ov?.pendingSuggestions?.length);
+      const isLocalOnly = Array.isArray(skill.domains) && skill.domains.length > 0 && skill.domains.every(isLocalOrLoopbackHost);
+      if (isLocalOnly || (!hasRules && !ov?.history?.length)) {
+        userSkills.delete(skillId);
+        disabledIds.delete(skillId);
+        learnedOverlays.delete(skillId);
+        prunedOnLoad = true;
+      }
+    }
+    if (prunedOnLoad) await persist().catch(() => {});
+  }
+
   function mergedAll() {
     const map = new Map();
     for (const [id, skill] of builtinSkills) {
@@ -667,7 +693,7 @@ async function openSiteSkills({ builtinDir, userDir }) {
     return { id: target.id, enabled: Boolean(enabled) };
   }
 
-  async function remove(id) {
+  async function remove(id, { visitedHosts = null } = {}) {
     const clean = slugifyId(id);
     if (!userSkills.has(clean)) {
       if (builtinSkills.has(clean)) {
@@ -675,19 +701,42 @@ async function openSiteSkills({ builtinDir, userDir }) {
       }
       throw Object.assign(new Error(`找不到可删除的 Site Skill：${id}`), { code: 'site_skill_not_found' });
     }
+    const existing = get(clean);
+    const isEmptyAiShell = existing && existing.source === 'ai_learned' && !existing.rules?.length && !existing.learnedRules?.length && !existing.pendingSuggestions?.length;
+    if (!isEmptyAiShell) {
+      assertVisitedDomainAuthorized(existing, '', visitedHosts);
+    }
     userSkills.delete(clean);
     disabledIds.delete(clean);
     if (!builtinSkills.has(clean)) learnedOverlays.delete(clean);
     await persist();
-    return { deleted: true, id: clean };
+    return { deleted: true, id: clean, name: existing?.name || clean };
   }
 
   async function learn({ id, domain, url, name, when, doText, sourceAgent = 'Agent', autoApply = true, visitedHosts = null } = {}) {
     const checked = guardLearnedLesson({ when, doText });
     let targetSkill = id ? get(id) : null;
+    const rawCandidate = String(domain || url || '').trim();
+    let candidateHost = rawCandidate;
+    if (/^https?:\/\//i.test(candidateHost)) {
+      try { candidateHost = new URL(candidateHost).hostname; } catch {}
+    }
+    candidateHost = candidateHost.replace(/\/.*$/, '').replace(/:\d+$/, '').trim();
+    if (isLocalOrLoopbackHost(candidateHost)) {
+      throw Object.assign(
+        new Error('安全护栏：禁止为 localhost / 127.0.0.1 / ::1 / *.local 等本地环回测试域名沉淀站点技能。'),
+        { code: 'site_skill_local_domain_blocked' }
+      );
+    }
     let rawHost = normalizeDomainPattern(domain || url || '');
     if (rawHost.startsWith('*.')) {
       throw Object.assign(new Error('AI 自学习不允许写入通配符域名，请指定具体访问的域名。'), { code: 'invalid_site_skill' });
+    }
+    if (rawHost && isLocalOrLoopbackHost(rawHost)) {
+      throw Object.assign(
+        new Error('安全护栏：禁止为 localhost / 127.0.0.1 / ::1 / *.local 等本地环回测试域名沉淀站点技能。'),
+        { code: 'site_skill_local_domain_blocked' }
+      );
     }
     if (!targetSkill && rawHost) {
       const matched = matchUrl(`https://${rawHost}/`);
@@ -836,6 +885,17 @@ async function openSiteSkills({ builtinDir, userDir }) {
     const targetSnap = ov.history[idx];
     ov.learnedRules = targetSnap.learnedRules.map(r => ({ ...r }));
     ov.history = ov.history.slice(0, idx);
+    // Auto-prune empty custom ai_learned shell when rolled back to 0 rules and 0 history (#v132-6).
+    let prunedEmptySkill = false;
+    const userRec = userSkills.get(targetSkill.id);
+    if (userRec && !builtinSkills.has(targetSkill.id) && userRec.source === 'ai_learned' &&
+        !userRec.rules?.length && !userRec.instructions &&
+        !ov.learnedRules.length && !ov.history.length && !ov.pendingSuggestions.length) {
+      userSkills.delete(targetSkill.id);
+      disabledIds.delete(targetSkill.id);
+      learnedOverlays.delete(targetSkill.id);
+      prunedEmptySkill = true;
+    }
     await persist();
     return {
       rolledBack: true,
@@ -845,6 +905,7 @@ async function openSiteSkills({ builtinDir, userDir }) {
       restoredFrom: targetSnap.savedAt,
       learnedCount: ov.learnedRules.length,
       historyCount: ov.history.length,
+      ...(prunedEmptySkill ? { prunedEmptySkill: true } : {}),
     };
   }
 

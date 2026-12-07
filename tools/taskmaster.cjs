@@ -196,8 +196,8 @@ const tools = [
     totpRef: { type: 'string', description: 'Optional explicit ref for 2FA/TOTP field on fill' },
     mode: { enum: ['fill', 'type'], description: 'Fill method: fast fill (default) or character-by-character type' },
   }, ['action']),
-  tool('browser_site_skill', 'siteSkills', 'Read or incrementally evolve domain Site Skills across all browser engines (Chrome & BitBrowser). Use mode:list/read to inspect rules; mode:learn to record a concise verified site lesson for a visited domain (auto-applies with 1-click rollback & security guardrails); mode:forget or mode:rollback to undo.', {
-    mode: { enum: ['list', 'read', 'learn', 'forget', 'rollback'], description: 'Operation to perform' },
+  tool('browser_site_skill', 'siteSkills', 'Read or incrementally evolve domain Site Skills across all browser engines (Chrome & BitBrowser). Use mode:list/read to inspect rules; mode:learn to record a concise verified site lesson for a visited public domain (auto-applies with 1-click rollback & security guardrails); mode:forget, mode:rollback, or mode:delete (custom skills only) to undo or clean up.', {
+    mode: { enum: ['list', 'read', 'learn', 'forget', 'rollback', 'delete'], description: 'Operation to perform' },
     id: { type: 'string', minLength: 1, maxLength: 80, description: 'Site Skill ID (e.g. reddit, meta-ads, google-ads)' },
     domain: { type: 'string', minLength: 1, maxLength: 200, description: 'Exact visited domain (e.g. adsmanager.facebook.com)' },
     url: { type: 'string', minLength: 1, maxLength: 2048, description: 'Visited page URL to match or bind skill' },
@@ -304,7 +304,7 @@ const tools = [
     to: { ...imagePoint, description: 'Required for drag. Destination point in the same JPEG.' },
     deltaX: { type: 'number', minimum: -4000, maximum: 4000, description: 'Horizontal wheelAt distance in CSS pixels.' },
     deltaY: { type: 'number', minimum: -4000, maximum: 4000, description: 'Vertical wheelAt distance in CSS pixels. Supply a nonzero axis.' },
-    focusId: { type: 'string', description: 'For type or pasteImage. Use the focusId returned after clickAt, dblclick or observe with focus:true.' },
+    focusId: { type: 'string', description: 'For type, pasteImage, pasteContent, or press. Use the focusId returned after clickAt, dblclick or observe with focus:true.' },
     imagePath: { type: 'string', maxLength: MAX_UPLOAD_PATH,
       description: 'For pasteImage. One absolute PNG, JPEG, GIF or WebP path, up to 4 MiB. Verify that the editor handled paste.' },
     ref: { ...actionProperties.ref, description: 'Exact element ref from a recent snapshot. Required for upload. Omit for setChecked.' },

@@ -2159,10 +2159,26 @@ async function dispatchBrowser(action, args, source, client) {
         action: 'siteSkillRollback',
         verb: '回滚站点技能',
         detail: rolled.skillName,
-        outcome: `已回滚至版本 ${rolled.restoredVersionId}（剩余 ${rolled.learnedCount} 条）`,
+        outcome: rolled.prunedEmptySkill
+          ? `已回滚至版本 ${rolled.restoredVersionId} 并自动清理空壳技能`
+          : `已回滚至版本 ${rolled.restoredVersionId}（剩余 ${rolled.learnedCount} 条）`,
         status: 'ok',
       });
       return rolled;
+    }
+    if (args.mode === 'delete') {
+      const deleted = await siteSkills.remove(args.id, { visitedHosts });
+      emit('state', publicState());
+      pushLiveEvent({
+        source: source === 'human' ? 'desktop' : 'agent',
+        agent: client?.name || 'Agent',
+        action: 'siteSkillDelete',
+        verb: '删除站点技能',
+        detail: deleted.name || deleted.id,
+        outcome: '已清理自定义技能',
+        status: 'ok',
+      });
+      return deleted;
     }
     throw Object.assign(Error(`未知的 siteSkills 模式：${args.mode}`), { code: 'invalid_arguments' });
   }
@@ -2170,11 +2186,34 @@ async function dispatchBrowser(action, args, source, client) {
     const op = args.action;
     const winEntry = args.id ? entryFor(args.id) : null;
     if (winEntry) checkEntry(winEntry);
-    const target = winEntry
-      ? findProfileMeta(winEntry.profileId)
-      : resolveAnyProfile(args.profile);
-    if (!target) throw Error(`找不到环境：${args.profile || '默认资料'}`);
-    if (external && !winEntry) checkAgentProfile(target.id, sessionId);
+    const isEphemeralWindow = Boolean(winEntry?.temporaryProfile);
+    let target = null;
+    if (isEphemeralWindow) {
+      if (args.profile) {
+        target = resolveAnyProfile(args.profile);
+      } else if (args.credentialId && op !== 'save') {
+        const ownerProfileId = await profileCredentials?.findProfileIdByCredentialId?.(args.credentialId);
+        if (ownerProfileId) target = findProfileMeta(ownerProfileId);
+      }
+      if (!target) {
+        if (args.profile) throw Error(`找不到环境：${args.profile}`);
+        throw Object.assign(
+          Error(op === 'save'
+            ? '隐身临时标签页（ephemeral）无持久化环境，无法直接保存凭据；请显式传入持久化 profile 参数（如默认资料或具体环境名/ID）。'
+            : '隐身临时标签页（ephemeral）无绑定持久化环境；请显式传入 profile 或 credentialId 以安全回填/读取凭据。'),
+          { code: 'ephemeral_profile_not_persistent' },
+        );
+      }
+      if (external) checkAgentProfile(target.id, sessionId);
+    } else {
+      target = winEntry
+        ? (args.profile ? resolveAnyProfile(args.profile) : findProfileMeta(winEntry.profileId))
+        : resolveAnyProfile(args.profile);
+      if (!target) throw Error(`找不到环境：${args.profile || '默认资料'}`);
+      if (external && (!winEntry || (args.profile && target.id !== winEntry.profileId))) {
+        checkAgentProfile(target.id, sessionId);
+      }
+    }
     const effectiveOrigin = args.origin || (winEntry?.url && /^https?:\/\//i.test(winEntry.url) ? winEntry.url : '');
 
     if (op === 'list') {
@@ -2332,10 +2371,11 @@ async function dispatchBrowser(action, args, source, client) {
         };
       }
 
-      // Universal Shadow-DOM + Origin-Bound Cross-Origin iframe (OOPIF) login field auto-fill (#B7, #H2, #DB-P1-1)
-      // (never leaks plaintext password in result, and never fills unauthorized third-party iframes!)
+      // Universal Shadow-DOM + Origin-Bound Cross-Origin iframe (OOPIF) login field auto-fill (#B7, #H2, #DB-P1-1, #v132-5)
+      // (never leaks plaintext password in result, prefers email on <input type="email">, and never fills unauthorized third-party iframes!)
       const fillPayload = {
-        username: loginName,
+        username: found.username || '',
+        email: found.email || '',
         password: found.password || '',
         totpCode: totp?.code || '',
       };
@@ -2352,7 +2392,8 @@ async function dispatchBrowser(action, args, source, client) {
       const detected = { ...(fillRes?.detectedFields || {}) };
       let filledInChildFrame = false;
 
-      const missingUsername = Boolean(fillPayload.username && !filledSet.has('username'));
+      let usedEmail = Boolean(fillRes?.usedEmail);
+      const missingUsername = Boolean((fillPayload.username || fillPayload.email) && !filledSet.has('username'));
       const missingPassword = Boolean(fillPayload.password && !filledSet.has('password'));
       const missingTotp = Boolean(fillPayload.totpCode && !filledSet.has('totp'));
       if (missingUsername || missingPassword || missingTotp) {
@@ -2374,10 +2415,11 @@ async function dispatchBrowser(action, args, source, client) {
         for (const frame of authorizedFrames) {
           const remainPayload = {
             username: filledSet.has('username') ? '' : fillPayload.username,
+            email: filledSet.has('username') ? '' : fillPayload.email,
             password: filledSet.has('password') ? '' : fillPayload.password,
             totpCode: filledSet.has('totp') ? '' : fillPayload.totpCode,
           };
-          if (!remainPayload.username && !remainPayload.password && !remainPayload.totpCode) break;
+          if (!remainPayload.username && !remainPayload.email && !remainPayload.password && !remainPayload.totpCode) break;
           try {
             const { executionContextId } = await winEntry.engine.command('Page.createIsolatedWorld', {
               frameId: frame.id,
@@ -2396,6 +2438,7 @@ async function dispatchBrowser(action, args, source, client) {
                 filledSet.add(k);
                 filledInChildFrame = true;
               }
+              if (subRes.usedEmail) usedEmail = true;
               if (subRes.detectedFields?.username) detected.username = true;
               if (subRes.detectedFields?.password) detected.password = true;
               if (subRes.detectedFields?.totp) detected.totp = true;
@@ -2405,7 +2448,7 @@ async function dispatchBrowser(action, args, source, client) {
       }
       const finalFilled = [...filledSet];
       const finalSkipped = [];
-      if (fillPayload.username && !filledSet.has('username')) finalSkipped.push('username');
+      if ((fillPayload.username || fillPayload.email) && !filledSet.has('username')) finalSkipped.push('username');
       if (fillPayload.password && !filledSet.has('password')) finalSkipped.push('password');
       if (fillPayload.totpCode && !filledSet.has('totp')) finalSkipped.push('totp');
 
@@ -2418,8 +2461,9 @@ async function dispatchBrowser(action, args, source, client) {
         skipped: finalSkipped,
         detectedFields: detected,
         ...(filledInChildFrame && { filledInChildFrame: true }),
+        ...(usedEmail && { usedEmail: true }),
         credentialId: found.credentialId,
-        username: loginName,
+        username: usedEmail && found.email ? found.email : loginName,
         hasTotpUsed: filledSet.has('totp'),
         protected: true,
         ...(afterSnap?.revision && { revision: afterSnap.revision }),

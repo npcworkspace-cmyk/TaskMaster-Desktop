@@ -323,19 +323,26 @@ async function loadProfileCredentials(filename, safeStorage) {
     });
   }
 
+  function findProfileIdByCredentialId(credentialId) {
+    if (!credentialId) return null;
+    const item = store.get().items.find(row => row.credentialId === credentialId);
+    return item?.profileId || null;
+  }
+
   return {
     list,
     get,
     save,
     remove,
     removeForProfile,
+    findProfileIdByCredentialId,
   };
 }
 
 // Serialized into Chromium isolated/main world to locate & fill login fields across document + open Shadow DOM.
 // Never echoes plaintext passwords back in its return payload.
 function fillLoginFieldsInDocument(payload) {
-  const { username, password, totpCode } = payload || {};
+  const { username, email, password, totpCode } = payload || {};
 
   function collectInputs(root, out = [], depth = 0) {
     if (!root || depth > 12) return out;
@@ -464,8 +471,20 @@ function fillLoginFieldsInDocument(payload) {
     return t === 'email' || /\b(user|login|email|account|identifier|phone|mobile|name)\b/i.test(h);
   }) || (passwordInput ? allInputs.find(el => el !== passwordInput && !otpSet.has(el) && ['text', 'email', 'tel', ''].includes((el.type || 'text').toLowerCase())) : null);
 
-  if (username) {
-    if (userInput && setInputValue(userInput, username)) filled.push('username');
+  const isEmailField = el => {
+    if (!el) return false;
+    const t = (el.type || '').toLowerCase();
+    const ac = String(el.autocomplete || el.getAttribute?.('autocomplete') || '').trim().toLowerCase();
+    if (t === 'email' || ac === 'email') return true;
+    const h = fieldHints(el);
+    const hasEmailHint = /\b(?:e-?mail)\b|邮箱|电子邮件/i.test(h);
+    const hasUsernameHint = /\b(?:user\s*name|login\s*id|handle|nick)\b|用户名|账号/i.test(h);
+    return hasEmailHint && !hasUsernameHint;
+  };
+  const preferredLogin = (userInput && isEmailField(userInput) && email) ? email : (username || email || '');
+  const usedEmail = Boolean(userInput && isEmailField(userInput) && email && preferredLogin === email);
+  if (preferredLogin) {
+    if (userInput && setInputValue(userInput, preferredLogin)) filled.push('username');
     else skipped.push('username');
   }
   if (password) {
@@ -488,6 +507,7 @@ function fillLoginFieldsInDocument(payload) {
     ok: filled.length > 0,
     filled,
     skipped,
+    ...(usedEmail ? { usedEmail: true } : {}),
     detectedFields: {
       username: Boolean(userInput),
       password: Boolean(passwordInput),

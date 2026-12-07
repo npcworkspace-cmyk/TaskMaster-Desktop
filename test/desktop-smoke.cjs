@@ -426,21 +426,36 @@ async function smoke({ host, dispatch, createWindow, shellRequest, demoBase, gat
           /site_skill_domain_not_visited|安全护栏/,
         );
 
-        // Self-evolving Site Skill learn -> read -> rollback on visited host via MCP gateway
-        const learned = await v120Client.send('siteSkills', {
-          mode: 'learn',
-          windowId: openedModal.id,
-          when: '跨源账单页回填',
-          do: '直接调用 credentials(fill) 自动穿透跨源支付子帧。',
+        // #v132-5A: Ephemeral tab credentials(save) without profile returns ephemeral_profile_not_persistent,
+        // while credentials(fill) with explicit credentialId safely fills into ephemeral tab (origin-bound)!
+        const epTab = await v120Client.send('open', { ephemeral: true, taskId: 'ep-cred-smoke', url: oopifHostUrl });
+        await new Promise(r => setTimeout(r, 250));
+        await assert.rejects(
+          () => v120Client.send('credentials', { action: 'save', id: epTab.id, username: 'ep@example.com', password: 'Ep1!' }),
+          /ephemeral_profile_not_persistent|隐身临时标签页/,
+        );
+        const epCred = await v120Client.send('credentials', {
+          action: 'save', profile: created.id, origin: childOrigin, username: 'ep_handle', email: 'ep-billing@example.com', password: 'OopifPass!9',
         });
-        assert.equal(learned.applied, true);
-        assert.equal(learned.autoApplied, true);
-        const readSkill = await v120Client.send('siteSkills', { mode: 'read', id: learned.skillId });
-        assert.match(readSkill.text, /跨源账单页回填/);
-        const rolled = await v120Client.send('siteSkills', { mode: 'rollback', id: learned.skillId });
-        assert.equal(rolled.rolledBack, true);
-        assert.equal(rolled.learnedCount, 0);
-        await shellRequest('siteSkillDelete', { id: learned.skillId });
+        const epFill = await v120Client.send('credentials', {
+          action: 'fill', id: epTab.id, credentialId: epCred.credential.credentialId,
+        });
+        assert.equal(epFill.ok, true, `#v132-5A: ephemeral tab credentials(fill) by credentialId must succeed: ${JSON.stringify(epFill)}`);
+        assert.equal(epFill.filledInChildFrame, true);
+        assert.equal(epFill.usedEmail, true, '#v132-5B: <input type="email"> in OOPIF must prefer credential.email');
+        await v120Client.send('credentials', { action: 'delete', profile: created.id, credentialId: epCred.credential.credentialId });
+        await v120Client.send('finishTask', { taskId: 'ep-cred-smoke' });
+
+        // #v132-6: Local loopback hosts (127.0.0.1 / localhost) must be rejected by siteSkills(learn)!
+        await assert.rejects(
+          () => v120Client.send('siteSkills', {
+            mode: 'learn',
+            windowId: openedModal.id,
+            when: '跨源账单页回填',
+            do: '直接调用 credentials(fill) 自动穿透跨源支付子帧。',
+          }),
+          /site_skill_local_domain_blocked|本地环回/,
+        );
       } finally {
         oopifHostServer.close();
         oopifServer.close();
