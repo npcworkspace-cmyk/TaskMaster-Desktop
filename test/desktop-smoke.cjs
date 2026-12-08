@@ -593,6 +593,8 @@ async function smoke({ host, dispatch, createWindow, shellRequest, demoBase, gat
           concurrency: 2,
           mode: 'article',
           readySelector: '#generated',
+          fastLoad: true,
+          resourcePolicy: 'turbo',
         });
         assert.equal(bitFan.succeeded, 2);
 
@@ -602,18 +604,51 @@ async function smoke({ host, dispatch, createWindow, shellRequest, demoBase, gat
         const aliveAfterClose = await bitBrowser.checkAlivePid(tempBitId);
         assert.equal(aliveAfterClose, false, 'BitBrowser window MUST be closed after closing its last tab');
 
-        // v1.1.0: Multi-profile browser_fanout sweep on real BitBrowser + guaranteed auto-close
-        const multiFan = await mcpClient.send('fanout', {
-          profiles: [fullBitProfileId],
-          url: demoBase + 'sample/rendered?row=1',
+        // v1.4.0: Real BitBrowser authenticated turbo structured crawl (respects manual 批量采集 gate!) + CSV export + auto-close
+        const openedCrawl = await mcpClient.send('open', { profile: fullBitProfileId, url: demoBase, taskId: bitTaskId + '-crawl', timeoutMs: 15000 });
+        await shellRequest('profileMode', { id: fullBitProfileId, mode: 'collection' });
+        const bitCrawl = await mcpClient.send('crawl', {
+          id: openedCrawl.id,
+          project: {
+            purpose: 'v1.4.0 BitBrowser 登录态极速采集',
+            seeds: [demoBase + 'sample/rendered?row=1'],
+            scope: [demoBase],
+            render: 'browser',
+            authenticated: true,
+            resourcePolicy: 'turbo',
+            extractMode: 'article',
+            readySelector: '#generated',
+            maxPages: 1,
+          },
+        });
+        const bitCrawlDone = await mcpClient.send('waitJob', { jobId: bitCrawl.id, timeoutMs: 20000 });
+        assert.equal(bitCrawlDone.job.status, 'completed', `BitBrowser authenticated crawl failed: ${JSON.stringify(bitCrawlDone)}`);
+        const bitCsvExport = await mcpClient.send('crawlRows', { jobId: bitCrawl.id, exportFormat: 'csv' });
+        assert.equal(bitCsvExport.ok, true);
+        assert.ok(bitCsvExport.rowCount >= 1 && bitCsvExport.bytes > 10);
+        await shellRequest('profileMode', { id: fullBitProfileId, mode: 'realtime' });
+        await mcpClient.send('finishTask', { taskId: bitTaskId + '-crawl' });
+
+        // v1.4.0: Background resumable multi-profile browser_fanout on real BitBrowser (targets + turbo + auto-close!)
+        const bgBitFan = await mcpClient.send('fanout', {
+          targets: [{ profile: fullBitProfileId, url: demoBase + 'sample/rendered?row=1' }],
+          background: true,
+          purpose: 'v1.4.0 比特后台断点巡检',
           concurrency: 1,
           mode: 'article',
           readySelector: '#generated',
+          fastLoad: true,
+          resourcePolicy: 'turbo',
           timeoutMs: 15000,
         });
-        assert.equal(multiFan.succeeded, 1);
+        assert.ok(bgBitFan.id);
+        const bgBitDone = await mcpClient.send('waitJob', { jobId: bgBitFan.id, timeoutMs: 25000 });
+        assert.equal(bgBitDone.job.status, 'completed', `BitBrowser background fanout failed: ${JSON.stringify(bgBitDone)}`);
+        assert.equal(bgBitDone.job.progress.succeeded, 1);
+        const bgRows = await mcpClient.send('crawlRows', { jobId: bgBitFan.id, limit: 5 });
+        assert.equal(bgRows.rows.length, 1);
         const aliveAfterMultiFan = await bitBrowser.checkAlivePid(tempBitId);
-        assert.equal(aliveAfterMultiFan, false, 'BitBrowser window MUST be auto-closed after multi-profile fanout');
+        assert.equal(aliveAfterMultiFan, false, 'BitBrowser window MUST be auto-closed after background multi-profile fanout');
 
         await mcpClient.send('finishTask', { taskId: bitTaskId });
 
@@ -627,7 +662,8 @@ async function smoke({ host, dispatch, createWindow, shellRequest, demoBase, gat
           mcpInteractiveTools: interactiveTools.length,
           bitSomMarks: bitSom.marks.length,
           bitFanoutSucceeded: bitFan.succeeded,
-          multiProfileFanoutSucceeded: multiFan.succeeded,
+          bitAuthCrawlCsvRows: bitCsvExport.rowCount,
+          bitBgFanoutSucceeded: bgBitDone.job.progress.succeeded,
           closeAutoClosedBit: closedRes.bitBrowserClosed,
           aliveAfterClose,
           aliveAfterMultiFan,

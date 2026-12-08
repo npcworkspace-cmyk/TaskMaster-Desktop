@@ -152,7 +152,7 @@ test('v1.3.0 Self-Evolving Site Skills: 6 built-in pro skills, auto-apply, dedup
     assert.equal(reloaded.get('meta-ads').learnedRules.length, 1);
     assert.ok(reloaded.matchUrl('https://dashboard.stripe.com/webhooks'));
   } finally {
-    await fsp.rm(tmpDir, { recursive: true, force: true });
+    await fsp.rm(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 120 }).catch(() => {});
   }
 });
 
@@ -488,7 +488,7 @@ test('v1.3.0 Real Chrome 158 E2E hardcore suite: #H1 confirm/prompt accept, #H2 
   } finally {
     await chrome.shutdownAll().catch(() => {});
     server.close();
-    await fsp.rm(tmpDir, { recursive: true, force: true });
+    await fsp.rm(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 120 }).catch(() => {});
   }
 });
 
@@ -597,7 +597,7 @@ test('v1.3.1 Double-Blind Security & State Hardening: #DB1 Unicode/JWT guardrail
     const reloaded = await openSiteSkills({ builtinDir, userDir: tmpDir });
     assert.equal(reloaded.get(impWithLearned.id).learnedRules.length, 0, '#DB-P2-6: empty overlay must persist across reload');
   } finally {
-    await fsp.rm(tmpDir, { recursive: true, force: true });
+    await fsp.rm(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 120 }).catch(() => {});
   }
 });
 
@@ -795,7 +795,7 @@ test('v1.3.1 Real Chrome 158 Double-Blind Regression Suite: #DB3 dual-sticky+smo
   } finally {
     await chrome.shutdownAll().catch(() => {});
     server.close();
-    await fsp.rm(tmpDir, { recursive: true, force: true });
+    await fsp.rm(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 120 }).catch(() => {});
   }
 });
 
@@ -860,6 +860,6 @@ test('v1.3.1 #DB-P2-7: client never replays siteSkills mutations after a mid-fli
     }
   } finally {
     server.close();
-    await fsp.rm(tmpDir, { recursive: true, force: true });
+    await fsp.rm(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 120 }).catch(() => {});
   }
 });

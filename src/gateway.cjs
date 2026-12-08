@@ -124,18 +124,50 @@ function validateServiceAction(action, args) {
     return 'A full-page capture is exclusive with ref, rect and annotate. Heights over 1280 pixels require fullPage.';
   }
   if (action === 'fanout') {
-    const multi = Array.isArray(args.profiles);
-    const single = nonemptyText(args.id) && Array.isArray(args.urls);
-    if (multi && single) return 'fanout accepts either (id + urls) or (profiles + url), not both.';
-    if (multi) {
-      if (!args.profiles.length || args.profiles.length > 50 ||
+    const isBg = args.background === true;
+    const hasProfiles = Array.isArray(args.profiles);
+    const hasTargets = Array.isArray(args.targets);
+    const hasGroup = nonemptyText(args.group);
+    const hasUrls = Array.isArray(args.urls);
+    const modeCount = [hasProfiles, hasTargets, hasGroup, hasUrls].filter(Boolean).length;
+    if (modeCount !== 1) {
+      return 'fanout requires exactly one of: (id + urls), (profiles + url), (group + url), or (targets:[{profile,url}]).';
+    }
+    const maxProf = isBg ? 500 : 100;
+    const maxUrl = isBg ? 2000 : 50;
+    if (hasProfiles) {
+      if (!args.profiles.length || args.profiles.length > maxProf ||
           args.profiles.some(p => !nonemptyText(p) || p.length > PROFILE_VALUE_LIMIT) ||
           !nonemptyText(args.url) || args.url.length > 4096) {
-        return 'Multi-profile fanout requires 1–50 profile names/IDs and one HTTP(S) url.';
+        return `Multi-profile fanout requires 1–${maxProf} profile names/IDs and one HTTP(S) url.`;
       }
-    } else if (!nonemptyText(args.id) || args.id.length > 128 ||
-        !Array.isArray(args.urls) || !args.urls.length || args.urls.length > 25) {
-      return 'fanout requires either (id + 1–25 urls) or (1–50 profiles + url).';
+    } else if (hasTargets) {
+      if (!args.targets.length || args.targets.length > maxProf ||
+          args.targets.some(t => !t || typeof t !== 'object' || !nonemptyText(t.profile) || t.profile.length > PROFILE_VALUE_LIMIT || !nonemptyText(t.url) || t.url.length > 4096)) {
+        return `targets fanout requires 1–${maxProf} { profile, url } pairs.`;
+      }
+    } else if (hasGroup) {
+      if (args.group.length > 100 || !nonemptyText(args.url) || args.url.length > 4096 ||
+          (args.provider !== undefined && !['all', 'chrome', 'bitbrowser'].includes(args.provider))) {
+        return 'Group fanout requires group (<=100 chars), one HTTP(S) url, and optional provider (all|chrome|bitbrowser).';
+      }
+    } else if (!nonemptyText(args.id) || args.id.length > 128 || !args.urls.length || args.urls.length > maxUrl) {
+      return `URL fanout requires a window id and 1–${maxUrl} urls.`;
+    }
+    if (args.background !== undefined && typeof args.background !== 'boolean') return 'fanout background must be boolean.';
+    if (args.saveToFile !== undefined && typeof args.saveToFile !== 'boolean') return 'fanout saveToFile must be boolean.';
+    if (args.fastLoad !== undefined && typeof args.fastLoad !== 'boolean') return 'fanout fastLoad must be boolean.';
+    if (args.resourcePolicy !== undefined && !['turbo', 'media', 'none'].includes(args.resourcePolicy)) {
+      return 'fanout resourcePolicy must be turbo, media, or none.';
+    }
+    if (args.retries !== undefined && (!Number.isSafeInteger(args.retries) || args.retries < 0 || args.retries > 3)) {
+      return 'fanout retries must be an integer from 0 to 3.';
+    }
+    if (args.scrollSteps !== undefined && (!Number.isSafeInteger(args.scrollSteps) || args.scrollSteps < 0 || args.scrollSteps > 20)) {
+      return 'fanout scrollSteps must be an integer from 0 to 20.';
+    }
+    if (args.scrollDelayMs !== undefined && (!Number.isSafeInteger(args.scrollDelayMs) || args.scrollDelayMs < 100 || args.scrollDelayMs > 2000)) {
+      return 'fanout scrollDelayMs must be an integer from 100 to 2000.';
     }
     if (args.timeoutMs !== undefined && (!Number.isSafeInteger(args.timeoutMs) || args.timeoutMs < 1000 || args.timeoutMs > 60_000)) {
       return 'fanout timeoutMs must be an integer from 1000 to 60000.';

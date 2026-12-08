@@ -1,78 +1,77 @@
 'use strict';
 
 const { setTimeout: wait } = require('node:timers/promises');
-const { cleanUrl, withinScope, SECRET } = require('./crawl-url.cjs');
+const { cleanUrl, withinScope } = require('./crawl-url.cjs');
+const {
+  applyResourcePolicy,
+  releaseResourcePolicy,
+  fastWaitReady,
+  runAutoScroll,
+  extractStructuredPage,
+} = require('./crawl-speed.cjs');
+const { NetworkJsonTap } = require('./network-json.cjs');
 const { MAX_VERIFICATION_WATCH_MS, observeVerification, startVerificationWatch } = require('./verification-watch.cjs');
-
-const FAST_MEDIA_BLOCK_PATTERNS = [
-  '*.mp4', '*.webm', '*.mov', '*.avi', '*.m3u8', '*.mp3', '*.ogg', '*.wav', '*.flac', '*.aac',
-];
-
-function readPage({ ready, textLimit, scope }) {
-  function content() {
-    const links = new Set();
-    const base = document.baseURI;
-    for (const group of [document.querySelectorAll('link[rel~="next"][href]'), document.links]) {
-      for (const link of group) {
-        if (links.size >= 240) break;
-        const href = cleanUrl(link.getAttribute('href'), base);
-        if (href && withinScope(href, scope)) links.add(href);
-      }
-    }
-    return {
-      title: document.title.slice(0, 300),
-      text: (document.body?.innerText || '').replace(/\s+/g, ' ').trim().slice(0, textLimit),
-      links: [...links],
-    };
-  }
-  if (!ready || document.querySelector(ready)) return content();
-  return new Promise(resolve => {
-    const observer = new MutationObserver(() => {
-      if (document.querySelector(ready)) {
-        observer.disconnect();
-        resolve(content());
-      }
-    });
-    observer.observe(document, { subtree: true, childList: true, attributes: true });
-  });
-}
-
-function pageExpression(args) {
-  return `(() => {
-    const SECRET = ${SECRET};
-    const cleanUrl = ${cleanUrl};
-    const withinScope = ${withinScope};
-    return (${readPage})(${JSON.stringify(args)});
-  })()`;
-}
 
 function browserCrawlError(code, message, extra = {}) {
   return Object.assign(new Error(message), { code, ...extra });
 }
 
-// Isolated real-Chrome incognito browser crawler implementing the CrawlBrowserPool contract.
-// Never shares cookies or logins with any user Profile.
+// Unified high-speed Chromium crawl pool supporting:
+// 1. Isolated incognito Chrome contexts (default public crawl, warm tab pooling, turbo blocking)
+// 2. Authenticated owning Profile browser sessions (BOTH Native Chrome & BitBrowser — inherits real cookies,
+//    proxy, fingerprint, and visible verification handoff while strictly closing all worker tabs on finish)
 class ChromeCrawlBrowserPool {
-  constructor({ chromeProvider, limit = 6, verificationWaitMs = MAX_VERIFICATION_WATCH_MS, headless = true, presentVerification = null } = {}) {
+  constructor({
+    chromeProvider,
+    profileConnProvider = null,
+    limit = 6,
+    verificationWaitMs = MAX_VERIFICATION_WATCH_MS,
+    headless = true,
+    presentVerification = null,
+  } = {}) {
     this.chromeProvider = chromeProvider;
+    this.profileConnProvider = typeof profileConnProvider === 'function' ? profileConnProvider : null;
     this.limit = limit;
     this.verificationWaitMs = verificationWaitMs;
     this.headless = headless;
     this.presentVerification = typeof presentVerification === 'function' ? presentVerification : null;
-    this.jobContexts = new Map(); // jobId -> { host, browserContextId, activeCount, controllers }
-    this.jobContextsPending = new Map(); // jobId -> Promise
-    this.pendingConfirmations = new Map(); // jobId -> { verify, resolve }
+    this.jobContexts = new Map(); // jobId -> { mode, host, conn, browserContextId, idleTabs, allTabs, controllers, leaseKey, profileId, provider }
+    this.jobContextsPending = new Map();
+    this.pendingConfirmations = new Map();
     this.closed = false;
   }
 
-  async ensureJobContext(jobId) {
+  async ensureJobContext(jobId, { authenticated = false, profileId } = {}) {
     const existing = this.jobContexts.get(jobId);
     if (existing) return existing;
     if (this.jobContextsPending.has(jobId)) return this.jobContextsPending.get(jobId);
 
-    const leaseKey = `crawl:${jobId}`;
-    this.chromeProvider.acquireEphemeralHostLease?.(leaseKey);
     const pending = (async () => {
+      if (authenticated) {
+        if (!this.profileConnProvider || !profileId) {
+          throw browserCrawlError('authenticated_crawl_unavailable', '登录态浏览器采集需要绑定已打开的本机 Chrome 或比特浏览器环境。');
+        }
+        const resolved = await this.profileConnProvider({ profileId });
+        if (!resolved?.conn || !resolved.conn.isOpen()) {
+          throw browserCrawlError('profile_connection_unavailable', '目标环境浏览器连接未就绪，请先打开该环境后再启动登录态采集。');
+        }
+        if (this.closed) throw new Error('浏览器采集服务正在关闭。');
+        const ctx = {
+          mode: 'authenticated',
+          conn: resolved.conn,
+          provider: resolved.provider || 'chrome',
+          profileId,
+          browserContextId: undefined,
+          idleTabs: [],
+          allTabs: new Set(),
+          controllers: new Set(),
+        };
+        this.jobContexts.set(jobId, ctx);
+        return ctx;
+      }
+
+      const leaseKey = `crawl:${jobId}`;
+      this.chromeProvider.acquireEphemeralHostLease?.(leaseKey);
       try {
         const host = await this.chromeProvider.ensureEphemeralHost({ headless: this.headless });
         const { browserContextId } = await host.conn.send('Target.createBrowserContext', { disposeOnDetach: true });
@@ -80,7 +79,17 @@ class ChromeCrawlBrowserPool {
           await host.conn.send('Target.disposeBrowserContext', { browserContextId }).catch(() => {});
           throw new Error('浏览器采集服务正在关闭。');
         }
-        const ctx = { host, browserContextId, activeCount: 0, controllers: new Set(), leaseKey };
+        const ctx = {
+          mode: 'incognito',
+          host,
+          conn: host.conn,
+          provider: 'chrome',
+          browserContextId,
+          idleTabs: [],
+          allTabs: new Set(),
+          controllers: new Set(),
+          leaseKey,
+        };
         this.jobContexts.set(jobId, ctx);
         return ctx;
       } catch (error) {
@@ -92,6 +101,35 @@ class ChromeCrawlBrowserPool {
     });
     this.jobContextsPending.set(jobId, pending);
     return pending;
+  }
+
+  async acquireWorkerTab(ctx) {
+    while (ctx.idleTabs.length) {
+      const reused = ctx.idleTabs.pop();
+      if (reused && !reused.isDestroyed?.()) return reused;
+      ctx.allTabs.delete(reused);
+    }
+    const page = await ctx.conn.createPage({
+      url: 'about:blank',
+      ...(ctx.browserContextId ? { browserContextId: ctx.browserContextId } : {}),
+      background: true,
+    });
+    ctx.allTabs.add(page);
+    return page;
+  }
+
+  async releaseWorkerTab(ctx, page, { reusable = true } = {}) {
+    if (!page) return;
+    if (reusable && !this.closed && this.jobContexts.has(ctx._jobId) && !page.isDestroyed?.() && ctx.idleTabs.length < this.limit) {
+      await page.stopLoading?.().catch(() => {});
+      ctx.idleTabs.push(page);
+      return;
+    }
+    ctx.allTabs.delete(page);
+    await releaseResourcePolicy(page).catch(() => {});
+    if (ctx.conn?.isOpen?.()) {
+      await ctx.conn.send('Target.closeTarget', { targetId: page.targetId }).catch(() => {});
+    }
   }
 
   async confirmVerification(jobId) {
@@ -110,7 +148,35 @@ class ChromeCrawlBrowserPool {
     return this.fetch(details);
   }
 
-  async fetch({ jobId, url, scope, inScope, readySelector = '', requestTimeoutMs, timeout = 25_000, maxBytes = 1024 * 1024, signal, strategy = 'fast', onResponse, onVerification }) {
+  async fetch({
+    jobId,
+    url,
+    scope,
+    inScope,
+    profileId,
+    authenticated = false,
+    resourcePolicy,
+    extractMode = 'raw',
+    selector,
+    fields,
+    maxChars,
+    scrollSteps = 0,
+    scrollDelayMs = 250,
+    linkSelector = '',
+    urlPattern = '',
+    feedPrefix = '',
+    feedAllowSubdomains = false,
+    feedPick,
+    feedGraphqlOperation = '',
+    readySelector = '',
+    requestTimeoutMs,
+    timeout = 25_000,
+    maxBytes = 1024 * 1024,
+    signal,
+    strategy = 'fast',
+    onResponse,
+    onVerification,
+  }) {
     const effectiveTimeout = requestTimeoutMs || timeout;
     if (this.closed) throw new Error('浏览器采集服务正在关闭。');
     if (!['fast', 'cautious'].includes(strategy)) throw new Error('Unknown browser crawl strategy.');
@@ -126,20 +192,24 @@ class ChromeCrawlBrowserPool {
       throw new Error('Crawler browser navigation left the requested scope.');
     }
 
-    const ctx = await this.ensureJobContext(jobId);
+    const ctx = await this.ensureJobContext(jobId, { authenticated, profileId });
+    ctx._jobId = jobId;
     const localAbort = new AbortController();
     ctx.controllers.add(localAbort);
     const combinedSignal = signal ? AbortSignal.any([signal, localAbort.signal]) : localAbort.signal;
-    const page = await ctx.host.conn.createPage({
-      url: 'about:blank',
-      browserContextId: ctx.browserContextId,
-      background: true,
-    });
+    const page = await this.acquireWorkerTab(ctx);
 
     let status = 200;
     let mediaBlocked = false;
     let outOfScopeError = null;
     let fetchEnabled = false;
+    let reusable = true;
+    let feedTap = null;
+
+    const effectivePolicy = strategy === 'cautious'
+      ? 'none'
+      : (['turbo', 'media', 'none'].includes(resourcePolicy) ? resourcePolicy : 'turbo');
+
     const onCdpMsg = (_ev, method, params = {}, sid) => {
       if (sid) return;
       if (method === 'Fetch.requestPaused' && params.requestId) {
@@ -168,9 +238,24 @@ class ChromeCrawlBrowserPool {
 
     try {
       await page.acquireNetworkDomain({ maxTotalBufferSize: 131072, maxResourceBufferSize: 32768 });
-      if (strategy === 'fast') {
-        await page.sendCommand('Network.setBlockedURLs', { urls: FAST_MEDIA_BLOCK_PATTERNS }).catch(() => {});
+      await applyResourcePolicy(page, effectivePolicy);
+
+      if (feedPrefix) {
+        const miniEngine = {
+          contents: page,
+          command: (m, p) => page.sendCommand(m, p),
+        };
+        feedTap = new NetworkJsonTap({ engine: miniEngine });
+        await feedTap.request({
+          mode: 'start',
+          prefix: feedPrefix,
+          ...(feedAllowSubdomains && { allowSubdomains: true }),
+          ...(Array.isArray(feedPick) && feedPick.length && { pick: feedPick }),
+          ...(feedGraphqlOperation && { graphqlOperation: feedGraphqlOperation }),
+          maxBodyBytes: 262144,
+        }).catch(() => { feedTap = null; });
       }
+
       page.debugger.on('message', onCdpMsg);
       await page.sendCommand('Fetch.enable', {
         patterns: [{ resourceType: 'Document', requestStage: 'Request' }],
@@ -178,14 +263,17 @@ class ChromeCrawlBrowserPool {
       fetchEnabled = true;
 
       const loadTimeout = Math.min(effectiveTimeout, 30_000);
+      // Use domcontentloaded in turbo/fast mode so slow images/trackers never stall extraction!
+      const waitUntil = effectivePolicy !== 'none' ? 'domcontentloaded' : 'load';
       try {
         await Promise.race([
-          page.loadURL(url, { timeoutMs: loadTimeout }),
+          page.loadURL(url, { timeoutMs: loadTimeout, waitUntil }),
           new Promise((_, reject) => {
             combinedSignal.addEventListener('abort', () => reject(combinedSignal.reason), { once: true });
           }),
         ]);
       } catch (err) {
+        reusable = false;
         if (outOfScopeError) throw outOfScopeError;
         throw err;
       }
@@ -202,16 +290,16 @@ class ChromeCrawlBrowserPool {
       const watch = readySelector ? { challengeSelector: ':not(*)', readySelector } : undefined;
       const sample = await observeVerification(entry, origin, watch).catch(() => null);
       if (sample?.challenge) {
-        const interactiveAvailable = ctx.host.launchMode !== 'headless' || Boolean(this.presentVerification);
+        const interactiveAvailable = ctx.mode === 'authenticated' || ctx.host?.launchMode !== 'headless' || Boolean(this.presentVerification);
         if (!interactiveAvailable || !onVerification) {
           throw browserCrawlError(
             'verification_unavailable',
-            '无头浏览器采集遇到人工验证，无法在后台窗口交互完成；请改用可见 Profile 或前台标签完成验证。',
+            '无头浏览器采集遇到人工验证，无法在后台窗口交互完成；请改用 authenticated:true（本机 Chrome / 比特浏览器登录态采集）以便拉到前台完成验证。',
             { url: visited },
           );
         }
         await page.bringToFront().catch(() => {});
-        await this.presentVerification?.({ jobId, page, url: visited });
+        await this.presentVerification?.({ jobId, page, url: visited, profileId: ctx.profileId });
         const settled = Promise.withResolvers();
         let observer;
         const confirmEntry = {
@@ -246,13 +334,39 @@ class ChromeCrawlBrowserPool {
         }
       }
 
-      const expression = pageExpression({
-        ready: readySelector || '',
-        scope: Array.isArray(scope) ? scope : [],
-        textLimit: Math.max(1, Math.floor(maxBytes / 4)),
-      });
+      if (status >= 400) {
+        await page.stopLoading?.().catch(() => {});
+        return { url: visited, status, title: '', text: '', links: [] };
+      }
 
-      const extractPromise = page.executeJavaScriptInIsolatedWorld(1001, [{ code: expression }]);
+      if (readySelector) {
+        const readyOk = await fastWaitReady(page, readySelector, {
+          timeoutMs: Math.max(500, effectiveTimeout),
+          signal: combinedSignal,
+        });
+        if (!readyOk) {
+          throw browserCrawlError(
+            'readiness_timeout',
+            '网页在时限内未出现指定的数据就绪元素。',
+            { mediaBlocked },
+          );
+        }
+      }
+
+      if (scrollSteps > 0) {
+        await runAutoScroll(page, { steps: scrollSteps, delayMs: scrollDelayMs, signal: combinedSignal });
+      }
+
+      const extractPromise = extractStructuredPage(page, {
+        extractMode,
+        selector,
+        fields,
+        maxChars,
+        textLimit: Math.max(1, Math.floor(maxBytes / 4)),
+        scope: Array.isArray(scope) ? scope : [],
+        linkSelector,
+        urlPattern,
+      });
       const deadlinePromise = wait(Math.max(500, effectiveTimeout), undefined, { signal: combinedSignal, ref: false }).then(() => {
         throw browserCrawlError(
           readySelector ? 'readiness_timeout' : 'crawl_timeout',
@@ -261,14 +375,35 @@ class ChromeCrawlBrowserPool {
         );
       });
       const data = await Promise.race([extractPromise, deadlinePromise]);
-      return { url: page.getURL(), status: status || 200, ...data };
+
+      let feedRows;
+      if (feedTap) {
+        const read = await feedTap.request({ mode: 'read', limit: 20, maxBytes: 131072 }).catch(() => null);
+        if (Array.isArray(read?.rows) && read.rows.length) {
+          feedRows = read.rows.map(r => r.data);
+        }
+      }
+
+      // Immediately cancel any lingering non-essential network requests before handing the tab back.
+      await page.stopLoading?.().catch(() => {});
+
+      return {
+        url: page.getURL(),
+        status: status || 200,
+        ...data,
+        ...(feedRows ? { feed: feedRows } : {}),
+      };
+    } catch (err) {
+      reusable = false;
+      throw err;
     } finally {
       localAbort.abort();
       ctx.controllers.delete(localAbort);
+      if (feedTap) await feedTap.close().catch(() => {});
       page.debugger.off('message', onCdpMsg);
       if (fetchEnabled) await page.sendCommand('Fetch.disable').catch(() => {});
       await page.releaseNetworkDomain().catch(() => {});
-      await ctx.host.conn.send('Target.closeTarget', { targetId: page.targetId }).catch(() => {});
+      await this.releaseWorkerTab(ctx, page, { reusable });
     }
   }
 
@@ -280,11 +415,21 @@ class ChromeCrawlBrowserPool {
     const err = new Error('浏览器采集任务已结束。');
     for (const c of ctx.controllers) c.abort(err);
     ctx.controllers.clear();
-    if (ctx.host?.conn.isOpen()) {
-      void ctx.host.conn.send('Target.disposeBrowserContext', { browserContextId: ctx.browserContextId }).catch(() => {});
+    for (const page of ctx.allTabs) {
+      void releaseResourcePolicy(page).catch(() => {});
+      if (ctx.conn?.isOpen?.()) {
+        void ctx.conn.send('Target.closeTarget', { targetId: page.targetId }).catch(() => {});
+      }
     }
-    if (ctx.leaseKey) {
-      void this.chromeProvider.releaseEphemeralHostLease?.(ctx.leaseKey);
+    ctx.allTabs.clear();
+    ctx.idleTabs.length = 0;
+    if (ctx.mode === 'incognito') {
+      if (ctx.host?.conn.isOpen()) {
+        void ctx.host.conn.send('Target.disposeBrowserContext', { browserContextId: ctx.browserContextId }).catch(() => {});
+      }
+      if (ctx.leaseKey) {
+        void this.chromeProvider.releaseEphemeralHostLease?.(ctx.leaseKey);
+      }
     }
   }
 

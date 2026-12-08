@@ -579,18 +579,71 @@
     const jobs = state.data?.jobs || [];
     const wrap = $('jobsList');
     if (!jobs.length) {
-      wrap.innerHTML = '<div class="muted-text" style="margin:0">暂无后台采集任务。</div>';
+      wrap.innerHTML = '<div class="muted-text" style="margin:0">暂无批量采集任务。</div>';
       return;
     }
-    wrap.innerHTML = jobs.slice(0, 30).map(j => `
-      <div class="list-row">
-        <div>
-          <strong>${escapeHtml(j.purpose || j.kind || '后台任务')}</strong>
-          <span class="table-group-sub" style="margin-left:8px">${escapeHtml(j.status)} · ${j.progress?.done ?? 0}/${j.progress?.total ?? 0}</span>
+    const statusMap = {
+      queued: ['排队中', 'is-run'],
+      running: ['采集中', 'is-run'],
+      stopping: ['暂停中', 'is-warn'],
+      stopped: ['已暂停', 'is-warn'],
+      interrupted: ['中断可续', 'is-warn'],
+      completed: ['已完成', 'is-ok'],
+      failed: ['失败', 'is-err'],
+      cancelled: ['已取消', 'is-muted'],
+    };
+    const kindLabel = j => {
+      if (j.kind === 'crawl') return j.project?.authenticated ? '登录态采集' : '批量抓取';
+      if (j.kind === 'fanout_profiles') return '多环境巡检';
+      if (j.kind === 'fanout') return '并行提取';
+      return 'MJS 驱动';
+    };
+    wrap.innerHTML = jobs.slice(0, 30).map(j => {
+      const p = j.progress || {};
+      const done = Number.isFinite(p.done) ? p.done : (Number.isFinite(j.emittedRows) ? j.emittedRows : 0);
+      const total = Number.isFinite(p.total) ? p.total : 0;
+      const pct = total > 0 ? Math.min(100, Math.round((done / total) * 100)) : (j.status === 'completed' ? 100 : 0);
+      const [stText, stCls] = j.verification?.state === 'waiting'
+        ? ['等待人工验证', 'is-warn']
+        : (statusMap[j.status] || [j.status || '未知', 'is-muted']);
+      const isActive = ['queued', 'running', 'stopping'].includes(j.status);
+      const providerTag = j.provider === 'bitbrowser'
+        ? '<span class="job-chip is-bit">比特</span>'
+        : (j.provider === 'chrome' ? '<span class="job-chip">Chrome</span>' : '');
+      const metrics = [
+        total > 0 ? `${done}/${total}` : (Number.isFinite(j.emittedRows) ? `已产出 ${j.emittedRows} 条` : `已完成 ${done}`),
+        Number.isFinite(p.succeeded) ? `成功 ${p.succeeded}` : '',
+        (p.failed || 0) > 0 ? `失败 ${p.failed}` : '',
+        Number.isFinite(p.rowsPerSecond) && p.rowsPerSecond > 0 ? `${p.rowsPerSecond}/秒` : '',
+        j.profileName ? j.profileName : '',
+      ].filter(Boolean).join(' · ');
+      const stepNote = p.step || p.activeLabel || p.activeUrl || (j.error ? `错误：${j.error}` : '');
+      return `
+        <div class="job-card">
+          <div class="job-card-head">
+            <div class="job-card-title">
+              <strong>${escapeHtml(j.purpose || kindLabel(j))}</strong>
+              <span class="job-chip">${escapeHtml(kindLabel(j))}</span>
+              ${providerTag}
+              <span class="job-status ${stCls}">${escapeHtml(stText)}</span>
+            </div>
+            <div class="job-card-actions">
+              ${isActive ? `<button class="btn btn-xs btn-danger" data-job-stop="${escapeHtml(j.id)}" type="button">暂停</button>` : ''}
+              ${!isActive && j.canResume ? `<button class="btn btn-xs btn-primary" data-job-resume="${escapeHtml(j.id)}" type="button">断点续采</button>` : ''}
+              ${!isActive && j.canRetryFailed ? `<button class="btn btn-xs btn-secondary" data-job-retry="${escapeHtml(j.id)}" type="button">重试失败 (${p.failed})</button>` : ''}
+              ${j.canExport ? `<button class="btn btn-xs btn-secondary" data-job-export="${escapeHtml(j.id)}" data-fmt="csv" type="button">导出 CSV</button>` : ''}
+              ${j.canExport ? `<button class="btn btn-xs btn-ghost" data-job-export="${escapeHtml(j.id)}" data-fmt="jsonl" type="button">JSONL</button>` : ''}
+              ${j.canExport ? `<button class="btn btn-xs btn-ghost" data-job-open="${escapeHtml(j.id)}" type="button">目录</button>` : ''}
+            </div>
+          </div>
+          ${total > 0 || isActive ? `<div class="job-bar"><div class="job-bar-fill ${stCls}" style="width:${pct}%"></div></div>` : ''}
+          <div class="job-card-meta">
+            <span>${escapeHtml(metrics)}</span>
+            ${stepNote ? `<span class="job-step-note">${escapeHtml(String(stepNote).slice(0, 110))}</span>` : ''}
+          </div>
         </div>
-        ${['queued', 'running'].includes(j.status) ? `<button class="btn btn-xs btn-danger" data-job-stop="${escapeHtml(j.id)}" type="button">停止</button>` : ''}
-      </div>
-    `).join('');
+      `;
+    }).join('');
   }
 
   async function renderMacros() {
@@ -1365,7 +1418,19 @@
   });
   $('jobsList').addEventListener('click', async e => {
     const stopBtn = e.target.closest('[data-job-stop]');
-    if (stopBtn) { await req('stopJob', { jobId: stopBtn.dataset.jobStop }); showToast('已请求停止任务'); }
+    if (stopBtn) { await req('stopJob', { jobId: stopBtn.dataset.jobStop }); showToast('已暂停任务并保存断点'); return; }
+    const resumeBtn = e.target.closest('[data-job-resume]');
+    if (resumeBtn) { await req('resumeJob', { jobId: resumeBtn.dataset.jobResume }); showToast('已从断点继续采集'); return; }
+    const retryBtn = e.target.closest('[data-job-retry]');
+    if (retryBtn) { await req('retryFailedJob', { jobId: retryBtn.dataset.jobRetry }); showToast('已启动仅失败项重试'); return; }
+    const exportBtn = e.target.closest('[data-job-export]');
+    if (exportBtn) {
+      const r = await req('exportJob', { jobId: exportBtn.dataset.jobExport, format: exportBtn.dataset.fmt || 'csv' });
+      if (r && !r.canceled) showToast(`已导出 ${r.rowCount} 行至 ${(r.format || 'csv').toUpperCase()}`);
+      return;
+    }
+    const openBtn = e.target.closest('[data-job-open]');
+    if (openBtn) { await req('openJobFolder', { jobId: openBtn.dataset.jobOpen }); }
   });
   $('macrosList').addEventListener('click', async e => {
     const delBtn = e.target.closest('[data-macro-del]');

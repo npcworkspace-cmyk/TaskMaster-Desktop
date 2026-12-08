@@ -4,12 +4,17 @@ const fs = require('node:fs');
 const files = require('node:fs/promises');
 const path = require('node:path');
 const { createHash, randomUUID } = require('node:crypto');
+const { setTimeout: delay } = require('node:timers/promises');
 const { parse } = require('acorn');
 const { createJobWorker } = require('./job-worker.cjs');
+const { applyResourcePolicy, releaseResourcePolicy, fastWaitReady, runAutoScroll } = require('./crawl-speed.cjs');
+const { exportJobResults } = require('./export-results.cjs');
 const { removeManagedFile } = require('./managed-cleanup.cjs');
 
 const MAX_SCRIPT_BYTES = 256 * 1024;
 const MAX_VALUE_BYTES = 512 * 1024;
+const MAX_STREAM_ROWS_BYTES = 128 * 1024 * 1024;
+const ROW_PAGE_BYTES = 64 * 1024;
 const DEFAULT_JOB_DURATION = 2 * 60 * 60 * 1000;
 const MAX_JOB_DURATION = 24 * 60 * 60 * 1000;
 const PROJECT_FIELDS = ['purpose', 'range', 'stop', 'output', 'recovery'];
@@ -91,6 +96,9 @@ function validateScript(source) {
   const exports = module.body.filter(statement => statement.type === 'ExportNamedDeclaration');
   if (module.body.some(statement => statement.type === 'ImportDeclaration' || statement.source)) {
     throw Error('MJS 后台脚本不能导入模块。请查看 taskmaster://docs/job-contract。');
+  }
+  if (/\brequire\s*\(/.test(source)) {
+    throw Error('MJS 后台脚本运行在隔离沙箱中，不能调用 require()；请直接使用 run(api) 提供的标准驱动接口（查看 taskmaster://docs/job-contract）。');
   }
   if (!exports.some(({ declaration, specifiers }) => declaration?.id?.name === 'run' ||
     declaration?.declarations?.some(item => item.id.name === 'run') ||
@@ -523,11 +531,60 @@ class JobManager {
     void run.chain.catch((error) => this.finish(run, 'failed', error.message));
   }
 
+  rowsFile(id) { return path.join(this.directory(id), 'rows.ndjson'); }
+
+  async rows({ jobId, after = 0, limit = 20, maxTextChars } = {}) {
+    const record = this.records.get(jobId);
+    if (!record) throw Error('找不到此后台任务。');
+    const file = record.rowsFile || (fs.existsSync(this.rowsFile(jobId)) ? this.rowsFile(jobId) : null);
+    if (!file || !fs.existsSync(file)) throw Error('此任务没有流式采集行（请使用 browser_job_result 读取 JSON 返回值）。');
+    const start = Math.max(0, Number.isSafeInteger(after) ? after : 0);
+    const maxRows = Math.max(1, Math.min(100, Number.isSafeInteger(limit) ? limit : 20));
+    const raw = await files.readFile(file, 'utf8');
+    const lines = raw.split(/\r?\n/).filter(s => s.trim());
+    const out = [];
+    let bytes = 0;
+    let more = false;
+    for (let i = start; i < lines.length; i++) {
+      let row;
+      try { row = JSON.parse(lines[i]); } catch { continue; }
+      if (Number.isSafeInteger(maxTextChars) && row && typeof row === 'object') {
+        row = { ...row };
+        if (typeof row.text === 'string' && row.text.length > maxTextChars) {
+          row.text = row.text.slice(0, maxTextChars);
+          row.truncated = true;
+        }
+      }
+      const size = Buffer.byteLength(JSON.stringify(row));
+      if (out.length >= maxRows || (out.length && bytes + size > ROW_PAGE_BYTES)) {
+        more = true;
+        break;
+      }
+      out.push(row);
+      bytes += size;
+    }
+    return {
+      rows: out,
+      next: start + out.length,
+      done: !ACTIVE_STATES.has(record.status) && !more && (start + out.length >= lines.length),
+    };
+  }
+
+  async exportResults({ jobId, format = 'csv', outputPath } = {}) {
+    const record = this.records.get(jobId);
+    if (!record) throw Error('找不到此后台任务。');
+    const inputFile = (record.rowsFile && fs.existsSync(record.rowsFile))
+      ? record.rowsFile
+      : (record.resultFile && fs.existsSync(record.resultFile) ? record.resultFile : null);
+    if (!inputFile) throw Error('此任务尚无已落盘的采集结果可导出。');
+    return exportJobResults({ inputFile, format, outputPath, jobMeta: record });
+  }
+
   async execute(run, message) {
     const { record, engine } = run;
     const value = JSON.parse(message.input);
     let window;
-    if (['observe', 'act', 'extract', 'wait', 'feed'].includes(message.method)) {
+    if (['observe', 'act', 'extract', 'wait', 'feed', 'goto', 'scroll', 'setResourceBlocking'].includes(message.method)) {
       window = this.getWindow(record.windowId);
       if (!window || (window.engine ?? window) !== engine ||
           (window.profileId || record.windowId) !== (record.profileId || record.windowId)) {
@@ -539,6 +596,107 @@ class JobManager {
       run.controller.signal.throwIfAborted();
     }
     switch (message.method) {
+      case 'setResourceBlocking': {
+        const policy = ['turbo', 'media', 'none'].includes(value) ? value : 'turbo';
+        const page = window?.page || window?.view?.webContents;
+        if (page && typeof page.sendCommand === 'function') {
+          await applyResourcePolicy(page, policy);
+          run.resourceBlockingPage = page;
+        }
+        return { ok: true, policy };
+      }
+      case 'goto': {
+        const rawUrl = typeof value?.url === 'string' ? value.url.trim() : '';
+        let parsed;
+        try { parsed = new URL(rawUrl); } catch { throw new Error(`无效网址：${rawUrl}`); }
+        if (!['http:', 'https:'].includes(parsed.protocol)) throw new Error('goto 仅支持 HTTP/HTTPS 网址。');
+        const timeoutMs = Number.isInteger(value?.timeoutMs) ? Math.max(2000, Math.min(60_000, value.timeoutMs)) : 20_000;
+        const waitUntil = value?.waitUntil === 'load' ? 'load' : 'domcontentloaded';
+        const started = Date.now();
+        const page = window?.page || window?.view?.webContents;
+        let ready = true;
+        if (page && typeof page.loadURL === 'function') {
+          await page.loadURL(parsed.href, { timeoutMs, waitUntil });
+          if (value?.readySelector) {
+            ready = await fastWaitReady(page, value.readySelector, { timeoutMs, signal: run.controller.signal });
+          }
+          return {
+            ok: ready,
+            ready,
+            url: page.getURL?.() || parsed.href,
+            title: page.getTitle?.() || '',
+            elapsedMs: Date.now() - started,
+          };
+        }
+        const navRes = await engine.act({ type: 'navigate', url: parsed.href, timeoutMs });
+        if (value?.readySelector && typeof engine.wait === 'function') {
+          const w = await engine.wait({ condition: { selector: value.readySelector, state: 'visible' }, timeoutMs }, { signal: run.controller.signal });
+          ready = Boolean(w?.verified);
+        }
+        return { ok: navRes?.ok !== false && ready, ready, url: parsed.href, elapsedMs: Date.now() - started };
+      }
+      case 'scroll': {
+        const steps = Number.isInteger(value?.steps) ? Math.max(1, Math.min(20, value.steps)) : 1;
+        const delayMs = Number.isInteger(value?.delayMs) ? Math.max(80, Math.min(2000, value.delayMs)) : 250;
+        const page = window?.page || window?.view?.webContents;
+        if (page && typeof page.executeJavaScriptInIsolatedWorld === 'function') {
+          return runAutoScroll(page, { steps, delayMs, signal: run.controller.signal });
+        }
+        for (let i = 0; i < steps; i++) {
+          await engine.act({ type: 'scroll', direction: 'down', amount: 800 });
+        }
+        return { scrolled: steps };
+      }
+      case 'sleep': {
+        const ms = Number.isFinite(Number(value)) ? Math.max(10, Math.min(30_000, Math.round(Number(value)))) : 200;
+        await delay(ms, undefined, { signal: run.controller.signal });
+        return { sleptMs: ms };
+      }
+      case 'emit':
+      case 'emitBatch': {
+        const rows = message.method === 'emitBatch' ? value : [value];
+        if (!Array.isArray(rows) || !rows.length || rows.length > 500) {
+          throw new Error('emitBatch 需要 1 到 500 条有效数据记录。');
+        }
+        const lines = [];
+        for (const r of rows) {
+          if (r === undefined || r === null) continue;
+          const s = JSON.stringify(r);
+          if (Buffer.byteLength(s) > 128 * 1024) throw new Error('单条 emit 记录超过 128 KB 上限。');
+          lines.push(s + '\n');
+        }
+        if (!lines.length) return { emitted: 0, total: record.emittedRows || 0 };
+        const payload = lines.join('');
+        const target = this.rowsFile(record.id);
+        if (run.emittedBytes === undefined) {
+          run.emittedBytes = fs.existsSync(target) ? fs.statSync(target).size : 0;
+        }
+        const currentBytes = run.emittedBytes;
+        const addBytes = Buffer.byteLength(payload, 'utf8');
+        if (currentBytes + addBytes > MAX_STREAM_ROWS_BYTES) {
+          throw new Error('流式采集结果文件已达到 128 MB 上限。');
+        }
+        await files.appendFile(target, payload, { mode: 0o600 });
+        run.emittedBytes = currentBytes + addBytes;
+        record.rowsFile = target;
+        record.emittedRows = (record.emittedRows || 0) + lines.length;
+        if (record.progress && typeof record.progress === 'object') {
+          record.progress = { ...record.progress, emittedRows: record.emittedRows };
+        }
+        await this.save(record);
+        this.emit(record);
+        return { emitted: lines.length, total: record.emittedRows };
+      }
+      case 'step': {
+        const label = typeof value?.label === 'string' ? value.label.trim().slice(0, 120) : '';
+        const detail = typeof value?.detail === 'string' ? value.detail.trim().slice(0, 200) : '';
+        if (!label) throw new Error('step 需要非空的步骤说明。');
+        record.currentStep = { label, ...(detail && { detail }), at: new Date().toISOString() };
+        record.progress = { ...(record.progress && typeof record.progress === 'object' ? record.progress : {}), step: label };
+        await this.save(record);
+        this.emit(record);
+        return { ok: true };
+      }
       case 'observe':
         return engine.observe(value ?? {});
       case 'act': {
@@ -619,6 +777,10 @@ class JobManager {
         await run.worker?.terminate();
         await run.chain.catch(() => {});
         await run.feed?.close().catch(() => {});
+        if (run.resourceBlockingPage) {
+          await releaseResourcePolicy(run.resourceBlockingPage).catch(() => {});
+          run.resourceBlockingPage = undefined;
+        }
         if (status !== 'completed' && this.cancellations.has(record.id)) {
           status = 'cancelled';
           fault = null;

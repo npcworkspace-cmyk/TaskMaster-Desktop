@@ -331,6 +331,8 @@ class CdpPageAdapter extends EventEmitter {
       } else {
         this.emit('did-frame-finish-load', {}, false);
       }
+    } else if (method === 'Page.domContentEventFired') {
+      this.emit('dom-ready');
     } else if (method === 'Page.loadEventFired') {
       this._loadingMainFrame = false;
       this.emit('did-finish-load');
@@ -375,13 +377,14 @@ class CdpPageAdapter extends EventEmitter {
     } catch {}
   }
 
-  async loadURL(url, { timeoutMs = 30_000 } = {}) {
+  async loadURL(url, { timeoutMs = 30_000, waitUntil = 'load' } = {}) {
     if (this._destroyed) throw Object.assign(new Error('The tab is closed.'), { code: 'target_closed' });
     const releaseUnload = this._beginAllowBeforeUnload();
     this._loadingMainFrame = true;
     try {
       await this.dismissOpenDialog({ acceptBeforeUnload: true, timeoutMs: Math.min(1000, timeoutMs) });
       let cleanupLoaded = () => {};
+      const fastDom = waitUntil === 'domcontentloaded';
       const loaded = new Promise((resolve, reject) => {
         const timer = setTimeout(() => {
           cleanupLoaded();
@@ -394,10 +397,12 @@ class CdpPageAdapter extends EventEmitter {
           clearTimeout(timer);
           this.off('did-stop-loading', onStop);
           this.off('did-finish-load', onStop);
+          if (fastDom) this.off('dom-ready', onStop);
           this.off('destroyed', onGone);
         };
         this.once('did-stop-loading', onStop);
         this.once('did-finish-load', onStop);
+        if (fastDom) this.once('dom-ready', onStop);
         this.once('destroyed', onGone);
       });
       try {
@@ -412,11 +417,21 @@ class CdpPageAdapter extends EventEmitter {
         cleanupLoaded();
         throw err;
       }
-      await this.refreshFrameAndHistory();
-      await this.refreshTitle();
+      if (!fastDom) {
+        await this.refreshFrameAndHistory();
+        await this.refreshTitle();
+      } else {
+        await this.refreshTitle().catch(() => {});
+      }
     } finally {
       releaseUnload();
     }
+  }
+
+  async stopLoading() {
+    if (this._destroyed) return;
+    this._loadingMainFrame = false;
+    await this.sendCommand('Page.stopLoading').catch(() => {});
   }
 
   reload() {

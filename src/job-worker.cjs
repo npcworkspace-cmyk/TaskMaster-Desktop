@@ -58,11 +58,18 @@ const bridge = `
 
   function begin(run, recoveredJson) {
     const api = Object.freeze({
+      setResourceBlocking: (policy) => request('setResourceBlocking', policy),
+      goto: (url, options) => request('goto', { url, ...(options && typeof options === 'object' ? options : {}) }),
+      scroll: (options) => request('scroll', options && typeof options === 'object' ? options : {}),
+      sleep: (ms) => request('sleep', ms),
       observe: (options) => request('observe', options),
       act: (action) => request('act', action),
       extract: (options) => request('extract', options),
       wait: (options) => request('wait', options),
       feed: (options) => request('feed', options),
+      emit: (row) => request('emit', row),
+      emitBatch: (rows) => request('emitBatch', rows),
+      step: (label, detail) => request('step', { label, detail }),
       checkpoint: (value) => request('checkpoint', value),
       progress: (value) => request('progress', value),
       recovered: parse(recoveredJson),

@@ -2,11 +2,17 @@
 
 const fs = require('node:fs');
 const files = require('node:fs/promises');
+const http = require('node:http');
+const https = require('node:https');
+const net = require('node:net');
+const tls = require('node:tls');
 const path = require('node:path');
 const { randomUUID } = require('node:crypto');
 const { setTimeout: delay } = require('node:timers/promises');
 const { Parser } = require('htmlparser2');
 const { cleanUrl, withinScope, SECRET } = require('./crawl-url.cjs');
+const { extractionOptions } = require('./dom-read.cjs');
+const { exportJobResults } = require('./export-results.cjs');
 const { removeManagedFile } = require('./managed-cleanup.cjs');
 
 const ACTIVE = new Set(['running', 'stopping']);
@@ -60,7 +66,58 @@ function normalizeProject(project, browserAvailable) {
   if (project.followLinks !== undefined && typeof project.followLinks !== 'boolean') throw new Error('followLinks 必须为布尔值。');
   const render = project.render ?? 'http';
   if (render !== 'http' && render !== 'browser') throw new Error('请选择 http 或 browser 采集。');
-  if (render === 'browser' && !browserAvailable) throw new Error('此环境未配置无登录态的 Chromium 采集。');
+  if (render === 'browser' && !browserAvailable) throw new Error('此环境未配置 Chromium 采集。');
+  const authenticated = project.authenticated === true;
+  if (authenticated && render !== 'browser') throw new Error('登录态采集（authenticated:true）需配合 render:"browser" 使用。');
+  const useProfileProxy = project.useProfileProxy === true;
+  const resourcePolicy = project.resourcePolicy;
+  if (resourcePolicy !== undefined && !['turbo', 'media', 'none'].includes(resourcePolicy)) {
+    throw new Error('resourcePolicy 必须为 turbo、media 或 none。');
+  }
+  const extractMode = project.extractMode ?? 'raw';
+  if (!['raw', 'article', 'table', 'rows'].includes(extractMode)) {
+    throw new Error('extractMode 必须为 raw、article、table 或 rows。');
+  }
+  if (extractMode !== 'raw' && render !== 'browser') {
+    throw new Error('结构化抽取模式（article / table / rows）需配合 render:"browser" 使用。');
+  }
+  let selector, fields;
+  if (extractMode === 'rows') {
+    const validated = extractionOptions({ selector: project.selector, fields: project.fields });
+    selector = validated.selector;
+    fields = project.fields;
+  } else if (project.selector !== undefined) {
+    if (typeof project.selector !== 'string' || !project.selector.trim() || project.selector.length > 320) {
+      throw new Error('selector 需要是 1 到 320 个字符的 CSS 选择器。');
+    }
+    selector = project.selector.trim();
+  }
+  const maxChars = project.maxChars !== undefined ? integer(project.maxChars, 24000, 200, 65536, '单页正文上限') : undefined;
+  const scrollSteps = project.scrollSteps !== undefined ? integer(project.scrollSteps, 0, 0, 20, '滚动步数') : 0;
+  const scrollDelayMs = project.scrollDelayMs !== undefined ? integer(project.scrollDelayMs, 250, 100, 2000, '滚动间隔') : 250;
+  let linkSelector;
+  if (project.linkSelector !== undefined) {
+    if (typeof project.linkSelector !== 'string' || !project.linkSelector.trim() || project.linkSelector.length > 300) {
+      throw new Error('linkSelector 需要是 1 到 300 个字符的 CSS 选择器。');
+    }
+    linkSelector = project.linkSelector.trim();
+  }
+  let urlPattern;
+  if (project.urlPattern !== undefined) {
+    if (typeof project.urlPattern !== 'string' || !project.urlPattern.trim() || project.urlPattern.length > 200) {
+      throw new Error('urlPattern 需要是 1 到 200 个字符的正则表达式。');
+    }
+    try { new RegExp(project.urlPattern.trim()); } catch { throw new Error('urlPattern 不是有效的正则表达式。'); }
+    urlPattern = project.urlPattern.trim();
+  }
+  const feedPrefix = typeof project.feedPrefix === 'string' && project.feedPrefix.trim()
+    ? project.feedPrefix.trim().slice(0, 200) : undefined;
+  const feedAllowSubdomains = project.feedAllowSubdomains === true;
+  const feedPick = Array.isArray(project.feedPick)
+    ? project.feedPick.filter(x => typeof x === 'string' && x.trim()).slice(0, 24) : undefined;
+  const feedGraphqlOperation = typeof project.feedGraphqlOperation === 'string' && project.feedGraphqlOperation.trim()
+    ? project.feedGraphqlOperation.trim().slice(0, 120) : undefined;
+
   const strategy = project.strategy ?? 'auto';
   if (!['auto', 'fast', 'cautious'].includes(strategy)) throw Error('采集策略必须为 auto、fast 或 cautious。');
   const purpose = typeof project.purpose === 'string' ? project.purpose.trim().slice(0, 160) : '';
@@ -69,10 +126,22 @@ function normalizeProject(project, browserAvailable) {
       || !readySelector.trim() || readySelector.length > 300)) {
     throw new Error('Chromium 等待选择器需要是 1 到 300 个字符的 CSS 选择器。');
   }
-  const concurrency = integer(project.concurrency, 8, 1, 16, '并发数');
-  const perOrigin = integer(project.perOrigin, 4, 1, MAX_ORIGIN_REQUESTS, '每站并发数');
+  const rawConcurrency = integer(project.concurrency, authenticated ? 3 : 8, 1, 16, '并发数');
+  const concurrency = authenticated ? Math.min(4, rawConcurrency) : rawConcurrency;
+  const perOrigin = integer(project.perOrigin, authenticated ? Math.min(4, concurrency) : 4, 1, MAX_ORIGIN_REQUESTS, '每站并发数');
   return {
     seeds, scope, followLinks: project.followLinks === true, render, strategy, readySelector, purpose,
+    ...(authenticated && { authenticated: true }),
+    ...(useProfileProxy && { useProfileProxy: true }),
+    ...(resourcePolicy && { resourcePolicy }),
+    ...(extractMode !== 'raw' && { extractMode }),
+    ...(selector && { selector }),
+    ...(fields && { fields }),
+    ...(maxChars !== undefined && { maxChars }),
+    ...(scrollSteps > 0 && { scrollSteps, scrollDelayMs }),
+    ...(linkSelector && { linkSelector }),
+    ...(urlPattern && { urlPattern }),
+    ...(feedPrefix && { feedPrefix, ...(feedAllowSubdomains && { feedAllowSubdomains: true }), ...(feedPick?.length && { feedPick }), ...(feedGraphqlOperation && { feedGraphqlOperation }) }),
     maxPages: integer(project.maxPages, 250, 1, 5000, '最大页面数'),
     concurrency, perOrigin,
     maxBytes: integer(project.maxBytes, 1024 * 1024, 1024, 8 * 1024 * 1024, '单页字节上限'),
@@ -265,8 +334,13 @@ function crawlSummary(record) {
     ...(profileId && { profileId }),
     progress: { ...progress },
     ...(verification && { verification }),
-    project: { render: project.render, strategy: project.strategy || 'auto', seedCount: project.seeds.length,
-      maxPages: project.maxPages, concurrency: project.concurrency } };
+    project: {
+      render: project.render, strategy: project.strategy || 'auto', seedCount: project.seeds.length,
+      maxPages: project.maxPages, concurrency: project.concurrency,
+      ...(project.authenticated && { authenticated: true }),
+      ...(project.extractMode && project.extractMode !== 'raw' && { extractMode: project.extractMode }),
+      ...(project.resourcePolicy && { resourcePolicy: project.resourcePolicy }),
+    } };
 }
 
 function journalWriter(handle, startBytes, maximumBytes) {
@@ -323,11 +397,13 @@ function journalWriter(handle, startBytes, maximumBytes) {
 }
 
 class CrawlManager {
-  constructor({ root, getWindow, onChange = () => {}, browserPage, maxRequestsPerDay = 10000 }) {
+  constructor({ root, getWindow, onChange = () => {}, browserPage, resolveHttpProxy = null, onJobEnd = null, maxRequestsPerDay = 10000 }) {
     this.root = path.resolve(root);
     this.getWindow = getWindow;
     this.onChange = onChange;
     this.browserPage = browserPage;
+    this.resolveHttpProxy = typeof resolveHttpProxy === 'function' ? resolveHttpProxy : null;
+    this.onJobEnd = typeof onJobEnd === 'function' ? onJobEnd : null;
     this.maxRequestsPerDay = integer(maxRequestsPerDay, 10000, 1, 100000, '每日请求上限');
     this.records = new Map();
     this.resultOffsets = new Map();
@@ -420,7 +496,8 @@ class CrawlManager {
     }
   }
 
-  async resume({ id, jobId } = {}, { priorApproval } = {}) {
+  async resume({ id, jobId, retryFailed = false } = {}, { priorApproval } = {}) {
+    if (retryFailed === true) return this.retryFailed({ id, jobId }, { priorApproval });
     this.assertGate(id, priorApproval);
     const record = this.records.get(jobId);
     if (!record || record.windowId !== id || this.cancellations.has(jobId) || !RESUMABLE.has(record.status)) {
@@ -435,6 +512,56 @@ class CrawlManager {
       this.pending.delete(id);
       waiting.resolve();
     }
+  }
+
+  async retryFailed({ id, jobId } = {}, { priorApproval } = {}) {
+    const record = this.records.get(jobId);
+    const targetWindowId = id || record?.windowId;
+    this.assertGate(targetWindowId, priorApproval);
+    if (!record || (id && record.windowId !== id) || this.cancellations.has(jobId) || ACTIVE.has(record.status)) {
+      throw new Error('找不到可重试失败项的采集任务。');
+    }
+    if (!record.resultFile || !fs.existsSync(record.resultFile)) {
+      throw new Error('该采集任务的结果文件已清理，无法重试失败项。');
+    }
+    const waiting = Promise.withResolvers();
+    this.pending.set(targetWindowId, waiting.promise);
+    try {
+      const keptLines = [];
+      const failedUrls = [];
+      const failedSeen = new Set();
+      for await (const item of readLines(record.resultFile)) {
+        if (item.row?.error) {
+          if (item.row.requestedUrl && !failedSeen.has(item.row.requestedUrl)) {
+            failedSeen.add(item.row.requestedUrl);
+            failedUrls.push(item.row.requestedUrl);
+          }
+        } else {
+          keptLines.push(JSON.stringify(item.row) + '\n');
+        }
+      }
+      if (!failedUrls.length) {
+        throw new Error('该采集任务没有失败的页面需要重试。');
+      }
+      const tmp = record.resultFile + '.retry.tmp';
+      await files.writeFile(tmp, keptLines.join(''), { mode: 0o600 });
+      await files.rename(tmp, record.resultFile);
+      this.resultOffsets.delete(jobId);
+      record.retryUrls = failedUrls;
+      record.status = 'stopped';
+      record.hasCheckpoint = true;
+      await this.accept(record, { priorApproval: true });
+      return structuredClone(record);
+    } finally {
+      this.pending.delete(targetWindowId);
+      waiting.resolve();
+    }
+  }
+
+  async exportResults({ jobId, format = 'csv', outputPath } = {}) {
+    const record = this.records.get(jobId);
+    if (!record || !record.resultFile) throw new Error('找不到该采集任务的结果文件。');
+    return exportJobResults({ inputFile: record.resultFile, format, outputPath, jobMeta: record });
   }
 
   async accept(record, { priorApproval } = {}) {
@@ -679,8 +806,8 @@ class CrawlManager {
       attempts += 1;
       try {
         const response = project.render === 'browser'
-          ? await this.captureBrowser(url, project, signal, record.id, { strategy, onVerification })
-          : await this.captureHttp(url, project, signal);
+          ? await this.captureBrowser(url, project, signal, record.id, { strategy, onVerification, profileId: record.profileId })
+          : await this.captureHttp(url, project, signal, record.profileId);
         if (!RETRYABLE.has(response.status) || retries >= project.retries) {
           const { retryDelay, ...result } = response;
           return { ...result, requestedUrl: url, attempts, elapsedMs: Date.now() - timing, strategy,
@@ -710,15 +837,129 @@ class CrawlManager {
     }
   }
 
-  async captureHttp(start, project, signal) {
+  async fetchViaHttpProxy(targetUrl, proxyUrl, { timeoutMs, signal }) {
+    const target = new URL(targetUrl);
+    const proxy = new URL(proxyUrl);
+    const proxyAuth = proxy.username || proxy.password
+      ? 'Basic ' + Buffer.from(`${decodeURIComponent(proxy.username)}:${decodeURIComponent(proxy.password)}`).toString('base64')
+      : undefined;
+    const headers = {
+      accept: 'application/json,text/html,application/xhtml+xml,text/plain',
+      'user-agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36',
+    };
+    const isHttps = target.protocol === 'https:';
+    const proxyPort = Number(proxy.port) || (proxy.protocol === 'https:' ? 443 : 80);
+
+    const wrapIncoming = (res) => {
+      const hdrMap = new Map(Object.entries(res.headers || {}).map(([k, v]) => [k.toLowerCase(), Array.isArray(v) ? v.join(', ') : String(v ?? '')]));
+      const stream = new ReadableStream({
+        start(controller) {
+          res.on('data', chunk => controller.enqueue(chunk));
+          res.on('end', () => controller.close());
+          res.on('error', err => controller.error(err));
+        },
+        cancel() {
+          res.destroy();
+        },
+      });
+      return {
+        status: res.statusCode || 0,
+        ok: res.statusCode >= 200 && res.statusCode < 300,
+        headers: { get: k => hdrMap.get(String(k).toLowerCase()) ?? null },
+        body: stream,
+      };
+    };
+
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      const done = (fn, val) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        signal?.removeEventListener('abort', onAbort);
+        fn(val);
+      };
+      let activeReq = null;
+      let activeSock = null;
+      const onAbort = () => {
+        activeReq?.destroy();
+        activeSock?.destroy();
+        done(reject, signal.reason || new Error('Aborted'));
+      };
+      if (signal?.aborted) return done(reject, signal.reason || new Error('Aborted'));
+      signal?.addEventListener('abort', onAbort, { once: true });
+      const timer = setTimeout(() => {
+        activeReq?.destroy();
+        activeSock?.destroy();
+        done(reject, new Error('代理 HTTP 请求超时。'));
+      }, timeoutMs);
+      timer.unref?.();
+
+      if (!isHttps) {
+        const reqHeaders = { ...headers, host: target.host, ...(proxyAuth && { 'proxy-authorization': proxyAuth }) };
+        activeReq = http.request({
+          host: proxy.hostname,
+          port: proxyPort,
+          method: 'GET',
+          path: target.href,
+          headers: reqHeaders,
+        }, res => done(resolve, wrapIncoming(res)));
+        activeReq.on('error', err => done(reject, err));
+        activeReq.end();
+        return;
+      }
+
+      const targetPort = Number(target.port) || 443;
+      const connectReq = http.request({
+        host: proxy.hostname,
+        port: proxyPort,
+        method: 'CONNECT',
+        path: `${target.hostname}:${targetPort}`,
+        headers: {
+          host: `${target.hostname}:${targetPort}`,
+          ...(proxyAuth && { 'proxy-authorization': proxyAuth }),
+        },
+      });
+      activeReq = connectReq;
+      connectReq.on('connect', (res, socket) => {
+        activeSock = socket;
+        if (res.statusCode !== 200) {
+          socket.destroy();
+          return done(reject, new Error(`代理隧道建立失败（HTTP ${res.statusCode}）`));
+        }
+        const tlsSocket = tls.connect({ socket, servername: target.hostname });
+        activeSock = tlsSocket;
+        const innerReq = https.request({
+          host: target.hostname,
+          port: targetPort,
+          method: 'GET',
+          path: `${target.pathname}${target.search}`,
+          headers: { ...headers, host: target.host },
+          createConnection: () => tlsSocket,
+        }, innerRes => done(resolve, wrapIncoming(innerRes)));
+        activeReq = innerReq;
+        innerReq.on('error', err => done(reject, err));
+        innerReq.end();
+      });
+      connectReq.on('error', err => done(reject, err));
+      connectReq.end();
+    });
+  }
+
+  async captureHttp(start, project, signal, profileId) {
     let url = start;
+    const proxyUrl = project.useProfileProxy && this.resolveHttpProxy && profileId
+      ? await this.resolveHttpProxy(profileId).catch(() => null)
+      : null;
     for (let hop = 0; hop <= 5; hop += 1) {
       const result = await this.withOrigin(url, signal, async (origin) => {
         const timeout = AbortSignal.any([signal, AbortSignal.timeout(project.requestTimeoutMs)]);
-        const response = await fetch(url, {
-          redirect: 'manual', credentials: 'omit', signal: timeout,
-          headers: { accept: 'application/json,text/html,application/xhtml+xml,text/plain' },
-        });
+        const response = proxyUrl
+          ? await this.fetchViaHttpProxy(url, proxyUrl, { timeoutMs: project.requestTimeoutMs, signal })
+          : await fetch(url, {
+              redirect: 'manual', credentials: 'omit', signal: timeout,
+              headers: { accept: 'application/json,text/html,application/xhtml+xml,text/plain' },
+            });
         const status = response.status;
         const wait = originBackoff(status, response.headers.get('retry-after'));
         if (wait !== null && (RETRYABLE.has(status) || REDIRECT.has(status))) {
@@ -744,7 +985,7 @@ class CrawlManager {
     }
   }
 
-  async captureBrowser(url, project, signal, jobId, { strategy, onVerification }) {
+  async captureBrowser(url, project, signal, jobId, { strategy, onVerification, profileId }) {
     return this.withOrigin(url, signal, async (origin) => {
       const inScope = (candidate) => {
         const normalized = cleanUrl(candidate);
@@ -753,6 +994,21 @@ class CrawlManager {
       let retryDelay = null;
       const response = await this.browserPage({
         url, signal, availableAt: () => origin.cooldown, maxBytes: project.maxBytes, inScope, scope: project.scope, jobId,
+        profileId,
+        authenticated: project.authenticated === true,
+        resourcePolicy: project.resourcePolicy,
+        extractMode: project.extractMode || 'raw',
+        selector: project.selector,
+        fields: project.fields,
+        maxChars: project.maxChars,
+        scrollSteps: project.scrollSteps || 0,
+        scrollDelayMs: project.scrollDelayMs || 250,
+        linkSelector: project.linkSelector || '',
+        urlPattern: project.urlPattern || '',
+        feedPrefix: project.feedPrefix || '',
+        feedAllowSubdomains: project.feedAllowSubdomains === true,
+        feedPick: project.feedPick,
+        feedGraphqlOperation: project.feedGraphqlOperation || '',
         requestTimeoutMs: project.requestTimeoutMs, readySelector: project.readySelector, strategy, onVerification,
         onResponse: ({ status, retryAfter: header }) => {
           if (!RETRYABLE.has(status) && !REDIRECT.has(status)) return;
@@ -767,12 +1023,25 @@ class CrawlManager {
       if (!final || !inScope(final)) return { url, status: null, links: [], error: '页面导航超出采集范围。' };
       const status = response.status ?? 200;
       if (status < 200 || status >= 300) return { url: final, status, links: [], error: 'HTTP ' + status, retryDelay };
-      const text = String(response.text || '').slice(0, MAX_TEXT);
       const links = linkList(Array.isArray(response.links) ? response.links.slice(0, MAX_LINKS * 2) : [], final, project.scope);
-      return {
-        url: final, status, mediaType: 'text/html', title: String(response.title || '').slice(0, 1024),
-        text: Buffer.from(text, 'utf8').subarray(0, project.maxBytes).toString('utf8'), links,
+      const out = {
+        url: final,
+        status,
+        mediaType: 'text/html',
+        title: String(response.title || '').slice(0, 1024),
+        links,
       };
+      if (response.text !== undefined) {
+        const text = String(response.text || '').slice(0, MAX_TEXT);
+        out.text = Buffer.from(text, 'utf8').subarray(0, project.maxBytes).toString('utf8');
+      }
+      if (response.markdown !== undefined) out.markdown = response.markdown;
+      if (response.truncated !== undefined) out.truncated = response.truncated;
+      if (Array.isArray(response.rows)) out.rows = response.rows;
+      if (Array.isArray(response.tables)) out.tables = response.tables;
+      if (response.count !== undefined) out.count = response.count;
+      if (Array.isArray(response.feed)) out.feed = response.feed;
+      return out;
     });
   }
 
@@ -796,9 +1065,15 @@ class CrawlManager {
     let baseline = 0;
     let handle;
     let terminal;
-    const enqueue = (urls) => {
+    let activeUrl = '';
+    let urlRegex = null;
+    if (project.urlPattern) {
+      try { urlRegex = new RegExp(project.urlPattern); } catch {}
+    }
+    const enqueue = (urls, { isSeed = false } = {}) => {
       for (const url of urls) {
         if (known.size >= project.maxPages * 4 + 256) break;
+        if (!isSeed && urlRegex && !urlRegex.test(url)) continue;
         if (!known.has(url) && withinScope(url, project.scope)) {
           known.add(url);
           frontier.push({ url, origin: new URL(url).origin });
@@ -809,7 +1084,8 @@ class CrawlManager {
       const done = finished.size;
       const seconds = Math.max(0.001, (Date.now() - run.start) / 1000);
       record.progress = { done, total: project.maxPages, succeeded, failed,
-        rowsPerSecond: Number(((done - baseline) / seconds).toFixed(2)) };
+        rowsPerSecond: Number(((done - baseline) / seconds).toFixed(2)),
+        ...(activeUrl && record.status === 'running' ? { activeUrl } : {}) };
       if (notify && Date.now() - run.lastEmit >= 125) {
         run.lastEmit = Date.now();
         record.updatedAt = new Date(run.lastEmit).toISOString();
@@ -821,7 +1097,11 @@ class CrawlManager {
     }, 1000);
     heartbeat.unref();
     try {
-      enqueue(project.seeds);
+      if (Array.isArray(record.retryUrls) && record.retryUrls.length) {
+        enqueue(record.retryUrls, { isSeed: true });
+      } else {
+        enqueue(project.seeds, { isSeed: true });
+      }
       for await (const item of readLines(record.resultFile)) {
         bytes = item.offset;
         const { row } = item;
@@ -832,7 +1112,7 @@ class CrawlManager {
         }
         if (row.error) failed += 1;
         else succeeded += 1;
-        if (project.followLinks) enqueue(row.links || []);
+        if (project.followLinks && !record.retryUrls?.length) enqueue(row.links || []);
       }
       frontier = frontier.filter(({ url }) => !finished.has(url));
       baseline = finished.size;
@@ -848,6 +1128,7 @@ class CrawlManager {
             (cautious || cautiousOrigins.has(origin) ? 1 : project.perOrigin));
           if (index < 0) break;
           const [{ url, origin }] = frontier.splice(index, 1);
+          activeUrl = url;
           activeOrigins.set(origin, (activeOrigins.get(origin) || 0) + 1);
           const task = this.fetchPage(url, run).then(async (row) => {
             if (signal.aborted) return;
@@ -855,7 +1136,7 @@ class CrawlManager {
             finished.add(url);
             if (row.error) failed += 1;
             else succeeded += 1;
-            if (project.followLinks) enqueue(row.links || []);
+            if (project.followLinks && !record.retryUrls?.length) enqueue(row.links || []);
             update();
           }).catch((error) => controller.abort(error)).finally(() => {
             active.delete(url);
@@ -868,6 +1149,7 @@ class CrawlManager {
       }
       await Promise.allSettled(active.values());
       signal.throwIfAborted();
+      delete record.retryUrls;
       terminal = { status: 'completed', error: null };
     } catch (error) {
       const reason = signal.aborted ? signal.reason : error;
@@ -878,6 +1160,7 @@ class CrawlManager {
     } finally {
       clearTimeout(timeout);
       clearInterval(heartbeat);
+      activeUrl = '';
       try {
         await handle?.close();
         update(false);
@@ -892,6 +1175,7 @@ class CrawlManager {
       } finally {
         this.runs.delete(record.id);
         Object.assign(record, terminal);
+        try { this.onJobEnd?.(record.id); } catch {}
         this.emit(record);
       }
     }

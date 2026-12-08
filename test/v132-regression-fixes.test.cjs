@@ -117,7 +117,7 @@ test('v1.3.2 #3, #6: gateway & MCP schema allow pasteContent/press focusId and s
     assert.equal(store.get(learned2.skillId), null);
     await assert.rejects(() => store.remove('github'), err => err.code === 'builtin_site_skill');
   } finally {
-    await fsp.rm(tmpDir, { recursive: true, force: true });
+    await fsp.rm(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 120 }).catch(() => {});
   }
 });
 
@@ -397,6 +397,6 @@ test('v1.3.2 Real Chrome 158 Full 9-Item Acceptance Suite: #1 table col-1 button
     await chrome.shutdownAll().catch(() => {});
     mainServer.close();
     childServer.close();
-    await fsp.rm(tmpDir, { recursive: true, force: true });
+    await fsp.rm(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 120 }).catch(() => {});
   }
 });

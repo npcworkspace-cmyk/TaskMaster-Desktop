@@ -1167,6 +1167,76 @@ html[data-theme="dark"] .card-verify-overlay {
 
 .table-wrap { max-height: 280px; overflow-y: auto; margin-top: 12px; }
 .ext-list, .jobs-list, .logs-list { display: flex; flex-direction: column; gap: 8px; margin-top: 10px; }
+.job-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 14px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--surface);
+}
+.job-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.job-card-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+.job-card-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.job-chip, .job-status {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 2px 7px;
+  border-radius: 99px;
+  background: var(--surface-muted);
+  color: var(--text-muted);
+}
+.job-chip.is-bit { background: rgba(124, 58, 237, 0.10); color: #7c3aed; }
+.job-status.is-run { background: var(--accent-soft); color: var(--accent); }
+.job-status.is-ok { background: rgba(22, 163, 74, 0.12); color: #15803d; }
+.job-status.is-warn { background: rgba(217, 119, 6, 0.12); color: #b45309; }
+.job-status.is-err { background: rgba(220, 38, 38, 0.12); color: #b91c1c; }
+.job-bar {
+  height: 5px;
+  border-radius: 99px;
+  background: var(--surface-muted);
+  overflow: hidden;
+}
+.job-bar-fill {
+  height: 100%;
+  border-radius: 99px;
+  background: var(--accent);
+  transition: width 0.25s ease;
+}
+.job-bar-fill.is-ok { background: #16a34a; }
+.job-bar-fill.is-warn { background: #d97706; }
+.job-bar-fill.is-err { background: #dc2626; }
+.job-card-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+.job-step-note {
+  color: var(--text-secondary, var(--text-muted));
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
 .list-row {
   display: flex;
   align-items: center;

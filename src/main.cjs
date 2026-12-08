@@ -15,7 +15,8 @@ const { BrowserEngine } = require('./browser.cjs');
 const { JobManager } = require('./jobs.cjs');
 const { CrawlManager, crawlSummary } = require('./crawl.cjs');
 const { ChromeCrawlBrowserPool } = require('./crawl-chrome.cjs');
-const { runAuthenticatedFanout, runMultiProfileFanout } = require('./fanout.cjs');
+const { runAuthenticatedFanout, runMultiProfileFanout, FanoutJobManager, MAX_BG_URLS, MAX_BG_PROFILES } = require('./fanout.cjs');
+const { applyResourcePolicy } = require('./crawl-speed.cjs');
 const { captureRegion } = require('./visual.cjs');
 const { NetworkJsonTap } = require('./network-json.cjs');
 const { PageErrorTap } = require('./page-errors.cjs');
@@ -85,7 +86,7 @@ const wiredConnections = new WeakSet();
 const agentProfileLeases = createAgentProfileLeases();
 const navigationAdmission = createNavigationAdmission();
 
-let host, jobs, crawls, crawlBrowser, gateway, demo, demoBase, tray, floatingHud;
+let host, jobs, crawls, fanoutJobs, crawlBrowser, gateway, demo, demoBase, tray, floatingHud;
 let profiles, profileProxies, profileCredentials, siteSkills, library, extensionCatalog, chromeStore, activityLog;
 let chromeProvider, bitBrowser, macroRecorder;
 let bitProfiles = [];
@@ -1555,20 +1556,21 @@ function cleanFiles(includeResults) {
     failureDiagnostics.clear();
     const scripted = await jobs.cleanup(includeResults);
     const crawled = await crawls.cleanup(includeResults);
+    const fanned = fanoutJobs ? await fanoutJobs.cleanup(includeResults) : { temporary: 0, outputs: 0 };
     const legacy = await removeManagedFile(dataPath(''), 'settings.json');
-    emit('jobs', allJobs());
+    emit('jobs', allJobs().map(ledgerJob));
     return {
       screenshots: 0, caches: 0, skipped: 0,
       scripts: scripted.scripts,
-      temporary: scripted.temporary + crawled.temporary + Number(legacy),
-      outputs: scripted.outputs + crawled.outputs,
+      temporary: scripted.temporary + crawled.temporary + fanned.temporary + Number(legacy),
+      outputs: scripted.outputs + crawled.outputs + fanned.outputs,
     };
   })().finally(() => { cleaning = undefined; });
   return cleaning;
 }
 
 function allJobs(id) {
-  return [...(jobs?.list(id) || []), ...(crawls?.summaries(id) || [])]
+  return [...(jobs?.list(id) || []), ...(crawls?.summaries(id) || []), ...(fanoutJobs?.summaries(id) || [])]
     .sort((left, right) => String(right.createdAt).localeCompare(String(left.createdAt)))
     .map(jobDiagnostic);
 }
@@ -1583,12 +1585,21 @@ function ledgerJob(job) {
   const profileId = jobProfileId(job);
   const profileName = profileId && findProfileMeta(profileId)?.name;
   const recoverable = ['stopped', 'interrupted', 'failed'].includes(job.status);
+  const isFanout = isFanoutJob(job.id);
+  const isCrawlJob = isCrawl(job.id);
+  const canResumeFanout = Boolean(isFanout && recoverable && job.hasCheckpoint);
+  const canCancelFanout = Boolean(isFanout && (recoverable || ['queued', 'running', 'stopping'].includes(job.status)));
+  const canRetryFailed = Boolean((isCrawlJob || isFanout) && !['queued', 'running', 'stopping'].includes(job.status) && (job.progress?.failed || 0) > 0);
+  const canExport = Boolean(job.resultFile || job.rowsFile);
   return {
     ...job,
     ...(profileId && { profileId }),
     ...(profileName && { profileName }),
-    canResume: Boolean(profileName && recoverable && job.hasCheckpoint),
-    canCancel: Boolean(profileName && (recoverable || ['queued', 'running', 'stopping'].includes(job.status))),
+    ...(profileId && { provider: isBitProfileId(profileId) ? 'bitbrowser' : 'chrome' }),
+    canResume: canResumeFanout || Boolean(profileName && recoverable && job.hasCheckpoint),
+    canCancel: canCancelFanout || Boolean(profileName && (recoverable || ['queued', 'running', 'stopping'].includes(job.status))),
+    ...(canRetryFailed && { canRetryFailed: true }),
+    ...(canExport && { canExport: true }),
   };
 }
 
@@ -1613,11 +1624,13 @@ function waitJob({ jobId, timeoutMs = 25000 }) {
   });
 }
 
-function backgroundOwns(id) { return jobs?.owns(id) || crawls?.owns(id); }
+function backgroundOwns(id) { return jobs?.owns(id) || crawls?.owns(id) || fanoutJobs?.owns(id); }
 function isCrawl(jobId) { return crawls?.has(jobId); }
+function isFanoutJob(jobId) { return Boolean(fanoutJobs?.has(jobId)); }
 
 function updateSuspendBlocker() {
-  const working = !quitting && [...windows.values()].some(entry => backgroundOwns(entry.id));
+  const anyFanoutActive = Boolean(fanoutJobs && [...fanoutJobs.runs.values()].length > 0);
+  const working = !quitting && (anyFanoutActive || [...windows.values()].some(entry => backgroundOwns(entry.id)));
   if (working && suspendBlocker === undefined) suspendBlocker = powerSaveBlocker.start('prevent-app-suspension');
   if (!working && suspendBlocker !== undefined) {
     powerSaveBlocker.stop(suspendBlocker);
@@ -1628,23 +1641,64 @@ function updateSuspendBlocker() {
 function backgroundChanged(job) {
   const activeJob = ['queued', 'running', 'stopping'].includes(job.status);
   const entry = windows.get(job.windowId);
+  const crawl = isCrawl(job.id);
+  const fanout = isFanoutJob(job.id);
   if (job.status === 'failed' && !quitting) {
-    const crawl = isCrawl(job.id);
     let capture;
-    if (!crawl && job.diagnostics === true && entry) {
+    if (!crawl && !fanout && job.diagnostics === true && entry) {
       try { capture = captureFailureImage(entry, 'click', { privateInput: () => diagnosticInputTabs.has(entry) }); }
       catch {}
     }
-    failureDiagnostics.failure('job:' + job.id, { jobId: job.id, capture, kind: crawl ? 'crawl' : 'job' });
+    failureDiagnostics.failure('job:' + job.id, { jobId: job.id, capture, kind: crawl ? 'crawl' : fanout ? 'fanout' : 'job' });
   }
   if (!activeJob || job.verification?.state === 'expired') {
     const waiters = jobWaiters.get(job.id);
-    if (waiters) for (const finish of waiters) finish(!activeJob, jobDiagnostic(isCrawl(job.id) ? crawlSummary(job) : job));
+    if (waiters) for (const finish of waiters) finish(!activeJob, jobDiagnostic(crawl ? crawlSummary(job) : job));
   }
-  emit('jobs', allJobs());
-  const progress = job.progress;
+  emit('jobs', allJobs().map(ledgerJob));
+  const progress = job.progress || {};
+  // Stream crystal-clear real-time progress into the dedicated「执行动作」tab (in-place per jobId).
+  const pId = jobProfileId(job);
+  const pMeta = pId ? findProfileMeta(pId) : null;
+  const verbLabel = crawl
+    ? (job.project?.authenticated ? '登录态采集' : '批量抓取')
+    : fanout
+      ? (job.kind === 'fanout_profiles' ? '多环境巡检' : '并行提取')
+      : '脚本采集';
+  const countText = Number.isFinite(progress.done)
+    ? `${progress.done}${Number.isFinite(progress.total) && progress.total > 0 ? '/' + progress.total : ''}`
+    : (Number.isFinite(job.emittedRows) ? `已产出 ${job.emittedRows} 条` : '');
+  const rateText = Number.isFinite(progress.rowsPerSecond) && progress.rowsPerSecond > 0 ? ` · ${progress.rowsPerSecond}/s` : '';
+  const stepDetail = progress.step || progress.activeLabel || (progress.activeUrl ? shortUrlLabel(progress.activeUrl) : '') || job.purpose || '';
+  const liveStatus = job.verification?.state === 'waiting' ? 'warn'
+    : activeJob ? 'running'
+      : job.status === 'completed' ? ((progress.failed || 0) > 0 ? 'warn' : 'ok')
+        : (job.status === 'stopped' || job.status === 'cancelled') ? 'warn' : 'error';
+  const liveOutcome = job.verification?.state === 'waiting'
+    ? '等待人工通过验证码'
+    : job.error
+      ? String(job.error).slice(0, 80)
+      : (Number.isFinite(progress.succeeded)
+          ? `成功 ${progress.succeeded} · 失败 ${progress.failed || 0}${rateText}`
+          : (Number.isFinite(job.emittedRows) ? `流式写入 ${job.emittedRows} 条` : job.status));
+  pushLiveEvent({
+    opId: 'job-' + job.id,
+    source: 'job',
+    agent: verbLabel,
+    action: crawl ? 'crawl' : fanout ? 'fanout' : 'submitJob',
+    verb: `${verbLabel}${countText ? ' ' + countText : ''}`,
+    detail: stepDetail,
+    outcome: liveOutcome,
+    profileId: pId || '',
+    profileName: pMeta?.name || '',
+    windowId: job.windowId || '',
+    status: liveStatus,
+    ...(Number.isFinite(progress.done) && Number.isFinite(progress.total) && progress.total > 0
+      ? { progress: { done: progress.done, total: progress.total, succeeded: progress.succeeded || 0, failed: progress.failed || 0 } }
+      : {}),
+  });
   activityLog?.record({
-    source: 'job', action: isCrawl(job.id) ? 'job.crawl' : 'job.script',
+    source: 'job', action: crawl ? 'job.crawl' : fanout ? 'job.fanout' : 'job.script',
     phase: activeJob ? 'event' : 'finished', status: job.status, ...logWindow(entry), windowId: job.windowId,
     detail: ['job=' + job.id, Number.isFinite(progress?.done) ? 'done=' + progress.done : '',
       Number.isFinite(progress?.total) ? 'total=' + progress.total : ''].filter(Boolean).join(' · '),
@@ -1653,13 +1707,22 @@ function backgroundChanged(job) {
     entry.activeJobId = activeJob ? job.id : undefined;
     report(entry);
   }
-  if (isCrawl(job.id) && !activeJob) crawlBrowser?.closeJob(job.id);
+  if (crawl && !activeJob) crawlBrowser?.closeJob(job.id);
   if (!quitting && job.status === 'completed') {
     const completedTask = [...windows.values()].filter(tab => tab.openedForJob === job.id ||
       (entry?.offscreen && tab.familyId === entry.familyId) ||
       (entry?.taskScope?.taskId && sameTask(entry.taskScope, tab.taskScope)));
     if (completedTask.length && !completedTask.some(tab => backgroundOwns(tab.id))) {
-      void closeSelectedTabs(completedTask, tab => !profileChanges.has(tab.profileId), true).catch(error => emit('error', error.message));
+      const bitProfileIds = [...new Set(completedTask.map(t => t.profileId).filter(isBitProfileId))];
+      void closeSelectedTabs(completedTask, tab => !profileChanges.has(tab.profileId), true)
+        .then(async () => {
+          for (const pid of bitProfileIds) {
+            if (![...windows.values()].some(e => e.profileId === pid)) {
+              await bitBrowser?.handleTaskFinished(rawBitId(pid), { hasRemainingWork: false }).catch(() => {});
+            }
+          }
+        })
+        .catch(error => emit('error', error.message));
     }
   }
   updateSuspendBlocker();
@@ -1719,11 +1782,236 @@ function publicProfiles(sessionId) {
   return { defaultId, profiles: [...localMapped, ...bitMapped] };
 }
 
+async function runFanoutWithProfileLease(target, fn, { external = false, sessionId = '', fanOpId = '', scopeFor } = {}) {
+  if (profileChanges.has(target.id)) {
+    throw Object.assign(Error('此 Profile 正在打开或关闭。'), { code: 'profile_busy' });
+  }
+  if (external && sessionId && typeof scopeFor === 'function') {
+    checkAgentConnection(sessionId);
+    const fanTaskKey = `fanout:${fanOpId}:${target.id}`;
+    try {
+      return await agentProfileLeases.run(target.id, scopeFor(fanTaskKey), fn);
+    } finally {
+      for (const lease of agentProfileLeases.prepareFinish(sessionId, fanTaskKey, false)) {
+        lease.release(() => false);
+      }
+    }
+  }
+  return fn();
+}
+
+async function openProfileFanoutTab(target, url, { timeoutMs = 15_000, waitUntil = 'domcontentloaded', resourcePolicy = 'turbo', feedConfig = null } = {}) {
+  const attachFeedAndLoad = async (page, engine) => {
+    if (resourcePolicy && resourcePolicy !== 'none') {
+      await applyResourcePolicy(page, resourcePolicy).catch(() => {});
+    }
+    let feedTap = null;
+    if (feedConfig?.prefix) {
+      feedTap = new NetworkJsonTap({ engine });
+      await feedTap.request({
+        mode: 'start',
+        prefix: feedConfig.prefix,
+        ...(feedConfig.allowSubdomains && { allowSubdomains: true }),
+        ...(Array.isArray(feedConfig.pick) && feedConfig.pick.length && { pick: feedConfig.pick }),
+        ...(feedConfig.graphqlOperation && { graphqlOperation: feedConfig.graphqlOperation }),
+        maxBodyBytes: 262144,
+      }).catch(() => { feedTap = null; });
+    }
+    await page.loadURL(url, { timeoutMs, waitUntil });
+    return feedTap;
+  };
+
+  if (isBitProfileId(target.id)) {
+    const rawId = rawBitId(target.id);
+    const connEntry = await bitBrowser.ensureProfileConnected(rawId);
+    setBitProfileRunning(rawId, true);
+    let page = null;
+    try {
+      page = await connEntry.conn.createPage({ url: 'about:blank', background: true });
+      const engine = new BrowserEngine({ view: { webContents: page }, id: 'mpf-' + randomUUID().slice(0, 8) });
+      const feedTap = await attachFeedAndLoad(page, engine);
+      return {
+        profileId: target.id,
+        profileName: target.name,
+        provider: 'bitbrowser',
+        rawBitId: rawId,
+        conn: connEntry.conn,
+        page,
+        engine,
+        feedTap,
+      };
+    } catch (error) {
+      if (page) {
+        await connEntry.conn.send('Target.closeTarget', { targetId: page.targetId }).catch(() => {});
+      }
+      const remaining = [...windows.values()].filter(e => e.profileId === target.id);
+      if (!remaining.length) {
+        await bitBrowser.handleTaskFinished(rawId, { hasRemainingWork: false }).catch(() => {});
+      }
+      throw error;
+    }
+  }
+  const existingInst = chromeProvider.getInstance(target.id);
+  if (existingInst?.proxyRestartRequired) {
+    throw Object.assign(Error('该 Profile 的代理模式已切换，请先重启 Profile 使新路由生效。'), { code: 'profile_proxy_restart_required' });
+  }
+  const { proxyUpstream, requireProxy } = await resolveProxyOptionsForLocalProfile(target.id);
+  const extensionDirs = library?.extensionDirsForProfile(target.id) || [];
+  const wasRunning = Boolean(existingInst);
+  const opened = await chromeProvider.openTab(target.id, {
+    url: 'about:blank',
+    background: true,
+    launchMode: isSmoke ? 'headless' : (target.launchMode || 'behind'),
+    proxyUpstream,
+    requireProxy,
+    extensionDirs,
+    enableExtensionDebugging: true,
+    lang: target.lang || '',
+    timezone: target.timezone || '',
+    muted: true,
+  });
+  try {
+    const engine = new BrowserEngine({ view: { webContents: opened.page }, id: 'mpf-' + randomUUID().slice(0, 8) });
+    const feedTap = await attachFeedAndLoad(opened.page, engine);
+    return {
+      profileId: target.id,
+      profileName: target.name,
+      provider: 'chrome',
+      wasRunning,
+      conn: opened.instance.conn,
+      page: opened.page,
+      engine,
+      feedTap,
+    };
+  } catch (error) {
+    await opened.instance.conn.send('Target.closeTarget', { targetId: opened.page.targetId }).catch(() => {});
+    if (!wasRunning && ![...windows.values()].some(e => e.profileId === target.id)) {
+      await chromeProvider.closeProfile(target.id).catch(() => {});
+    }
+    throw error;
+  }
+}
+
+async function closeProfileFanoutTab(handle) {
+  await handle.conn?.send('Target.closeTarget', { targetId: handle.page.targetId }).catch(() => {});
+  const remaining = [...windows.values()].filter(e => e.profileId === handle.profileId);
+  if (handle.provider === 'bitbrowser') {
+    if (!remaining.length) {
+      await bitBrowser.handleTaskFinished(handle.rawBitId, { hasRemainingWork: false }).catch(() => {});
+    }
+  } else if (!handle.wasRunning && !remaining.length) {
+    await chromeProvider.closeProfile(handle.profileId).catch(() => {});
+  }
+}
+
+async function capSyncFanoutResponse(rawRes, { saveToFile = false, windowId = '', profileId = '', kind = 'fanout', purpose = '并行提取' } = {}) {
+  const SAFE_INLINE_BYTES = 460 * 1024;
+  const fullBytes = Buffer.byteLength(JSON.stringify(rawRes));
+  if (!saveToFile && fullBytes <= SAFE_INLINE_BYTES) return rawRes;
+  const saved = fanoutJobs
+    ? await fanoutJobs.saveSyncSnapshot({ windowId, profileId, purpose, kind, rows: rawRes.results || [], summary: rawRes })
+    : null;
+  if (fullBytes <= SAFE_INLINE_BYTES) {
+    return { ...rawRes, ...(saved ? { jobId: saved.id, resultFile: saved.resultFile } : {}) };
+  }
+  const bounded = [];
+  let used = 0;
+  for (const row of rawRes.results || []) {
+    const b = Buffer.byteLength(JSON.stringify(row));
+    if (bounded.length && used + b > SAFE_INLINE_BYTES - 8192) break;
+    bounded.push(row);
+    used += b;
+  }
+  return {
+    ...rawRes,
+    results: bounded,
+    truncatedInline: true,
+    inlineCount: bounded.length,
+    ...(saved ? { jobId: saved.id, resultFile: saved.resultFile } : {}),
+    hint: '结果体积较大，完整结果已自动落盘；可用 browser_crawl_rows 分页读取或传 exportFormat:"csv" 一键导出。',
+  };
+}
+
+async function executeFanoutBackgroundJob({ record, spec, signal, onRow }) {
+  if (record.kind === 'fanout_profiles') {
+    const resolvedTargets = (spec.targets || []).map(item => {
+      const ref = typeof item.profile === 'object' ? item.profile.id : item.profile;
+      const found = resolveAnyProfile(ref);
+      return { target: found || { id: String(ref), name: String(ref) }, url: item.url };
+    });
+    return runMultiProfileFanout({
+      targets: resolvedTargets,
+      concurrency: spec.concurrency,
+      mode: spec.mode || 'article',
+      selector: spec.selector,
+      fields: spec.fields,
+      readySelector: spec.readySelector,
+      scrollSteps: spec.scrollSteps || 0,
+      scrollDelayMs: spec.scrollDelayMs || 250,
+      feedPrefix: spec.feedPrefix || '',
+      feedAllowSubdomains: spec.feedAllowSubdomains === true,
+      feedPick: spec.feedPick,
+      feedGraphqlOperation: spec.feedGraphqlOperation || '',
+      fastLoad: spec.fastLoad !== false,
+      resourcePolicy: spec.resourcePolicy || 'turbo',
+      retries: spec.retries ?? 1,
+      timeoutMs: spec.timeoutMs,
+      maxChars: spec.maxChars,
+      maxProfiles: MAX_BG_PROFILES,
+      signal,
+      runWithProfile: (target, fn) => runFanoutWithProfileLease(target, fn),
+      openProfileTab: openProfileFanoutTab,
+      closeProfileTab: closeProfileFanoutTab,
+      onRow,
+    });
+  }
+  const profileId = record.profileId;
+  let conn;
+  if (isBitProfileId(profileId)) {
+    const bitEntry = await bitBrowser.ensureProfileConnected(rawBitId(profileId));
+    setBitProfileRunning(rawBitId(profileId), true);
+    conn = bitEntry.conn;
+  } else {
+    const inst = chromeProvider.getInstance(profileId);
+    if (!inst?.conn?.isOpen()) throw new Error('目标环境浏览器已关闭，请先打开该环境后再续跑。');
+    conn = inst.conn;
+  }
+  return runAuthenticatedFanout({
+    urls: spec.urls,
+    concurrency: spec.concurrency,
+    mode: spec.mode || 'article',
+    selector: spec.selector,
+    fields: spec.fields,
+    readySelector: spec.readySelector,
+    scrollSteps: spec.scrollSteps || 0,
+    scrollDelayMs: spec.scrollDelayMs || 250,
+    feedPrefix: spec.feedPrefix || '',
+    feedAllowSubdomains: spec.feedAllowSubdomains === true,
+    feedPick: spec.feedPick,
+    feedGraphqlOperation: spec.feedGraphqlOperation || '',
+    fastLoad: spec.fastLoad !== false,
+    resourcePolicy: spec.resourcePolicy || 'turbo',
+    retries: spec.retries ?? 1,
+    timeoutMs: spec.timeoutMs,
+    maxChars: spec.maxChars,
+    maxUrls: MAX_BG_URLS,
+    signal,
+    onRow,
+    async acquireWorkerTab() {
+      const page = await conn.createPage({ url: 'about:blank', background: true });
+      return { page, engine: new BrowserEngine({ view: { webContents: page }, id: 'fanout-bg-' + randomUUID().slice(0, 8) }) };
+    },
+    async releaseWorkerTab({ page }) {
+      await conn.send('Target.closeTarget', { targetId: page.targetId }).catch(() => {});
+    },
+  });
+}
+
 function publicState() {
   const { profiles: items, defaultId } = publicProfiles();
   return {
     windows: [...windows.values()].filter(entry => !entry.temporaryProfile).map(publicWindow),
-    jobs: allJobs(),
+    jobs: allJobs().map(ledgerJob),
     demoUrl: demoBase,
     chromium: chromeDetection.selected?.version || process.versions.chrome,
     chrome: {
@@ -2598,46 +2886,104 @@ async function dispatchBrowser(action, args, source, client) {
     emit('state', publicState());
     return { ...closed, ...(bitBrowserClosed && { bitBrowserClosed }), ...(forcedRecovery && { forcedRecovery }) };
   }
-  if (action === 'fanout' && Array.isArray(args.profiles)) {
+  const isMultiProfileFanout = action === 'fanout' && (
+    Array.isArray(args.profiles) ||
+    Array.isArray(args.targets) ||
+    (typeof args.group === 'string' && args.group.trim().length > 0)
+  );
+  if (isMultiProfileFanout) {
     const seenIds = new Set();
-    const resolvedTargets = [];
-    for (const ref of args.profiles) {
+    const resolveTargetProfile = ref => {
       const found = resolveAnyProfile(ref);
       if (!found) throw Error(`找不到环境：${ref}`);
-      if (seenIds.has(found.id)) continue;
-      seenIds.add(found.id);
       if (external) checkAgentProfile(found.id, sessionId);
-      resolvedTargets.push(found);
+      return found;
+    };
+
+    let resolvedProfiles = null;
+    let resolvedTargets = null;
+    if (Array.isArray(args.targets) && args.targets.length) {
+      resolvedTargets = args.targets.map(item => {
+        const found = resolveTargetProfile(item.profile);
+        return { target: found, profile: found.id, url: item.url };
+      });
+    } else if (Array.isArray(args.profiles) && args.profiles.length) {
+      resolvedProfiles = [];
+      for (const ref of args.profiles) {
+        const found = resolveTargetProfile(ref);
+        if (seenIds.has(found.id)) continue;
+        seenIds.add(found.id);
+        resolvedProfiles.push(found);
+      }
+    } else if (typeof args.group === 'string' && args.group.trim()) {
+      const q = args.group.trim().toLowerCase();
+      const providerFilter = args.provider && args.provider !== 'all' ? args.provider : null;
+      const allP = publicProfiles(sessionId).profiles.filter(p => !providerFilter || p.provider === providerFilter);
+      const exact = allP.filter(p => (p.group || '').toLowerCase() === q);
+      const matched = exact.length ? exact : allP.filter(p => (p.group || '').toLowerCase().includes(q));
+      if (!matched.length) throw Error(`找不到分组「${args.group.trim()}」下的任何环境。`);
+      resolvedProfiles = [];
+      for (const p of matched) {
+        const found = resolveAnyProfile(p.id);
+        if (!found || seenIds.has(found.id)) continue;
+        seenIds.add(found.id);
+        if (external) checkAgentProfile(found.id, sessionId);
+        resolvedProfiles.push(found);
+      }
     }
+
+    if (args.background === true) {
+      const specTargets = resolvedTargets
+        ? resolvedTargets.map(t => ({ profile: t.profile, url: t.url }))
+        : resolvedProfiles.map(p => ({ profile: p.id, url: args.url }));
+      return fanoutJobs.submit({
+        windowId: args.id || '',
+        profileId: specTargets.length === 1 ? specTargets[0].profile : '',
+        kind: 'fanout_profiles',
+        purpose: args.purpose || (args.group ? `分组巡检：${args.group} (${specTargets.length} 环境)` : `多环境巡检 (${specTargets.length} 环境)`),
+        spec: {
+          targets: specTargets,
+          concurrency: args.concurrency,
+          mode: args.mode || 'article',
+          selector: args.selector,
+          fields: args.fields,
+          readySelector: args.readySelector,
+          scrollSteps: args.scrollSteps || 0,
+          scrollDelayMs: args.scrollDelayMs || 250,
+          feedPrefix: args.feedPrefix || '',
+          feedAllowSubdomains: args.feedAllowSubdomains === true,
+          feedPick: args.feedPick,
+          feedGraphqlOperation: args.feedGraphqlOperation || '',
+          fastLoad: args.fastLoad !== false,
+          resourcePolicy: args.resourcePolicy || 'turbo',
+          retries: args.retries ?? 1,
+          timeoutMs: args.timeoutMs,
+          maxChars: args.maxChars,
+        },
+      });
+    }
+
     const fanOpId = randomUUID();
     const fanAgent = client?.name || 'Agent';
-    return runMultiProfileFanout({
-      profiles: resolvedTargets,
-      url: args.url,
+    const rawRes = await runMultiProfileFanout({
+      ...(resolvedTargets ? { targets: resolvedTargets } : { profiles: resolvedProfiles, url: args.url }),
       concurrency: args.concurrency,
       mode: args.mode,
       selector: args.selector,
       fields: args.fields,
       readySelector: args.readySelector,
+      scrollSteps: args.scrollSteps || 0,
+      scrollDelayMs: args.scrollDelayMs || 250,
+      feedPrefix: args.feedPrefix || '',
+      feedAllowSubdomains: args.feedAllowSubdomains === true,
+      feedPick: args.feedPick,
+      feedGraphqlOperation: args.feedGraphqlOperation || '',
+      fastLoad: args.fastLoad !== false,
+      resourcePolicy: args.resourcePolicy || 'turbo',
+      retries: args.retries ?? 0,
       timeoutMs: args.timeoutMs,
       maxChars: args.maxChars,
-      async runWithProfile(target, fn) {
-        if (profileChanges.has(target.id)) {
-          throw Object.assign(Error('此 Profile 正在打开或关闭。'), { code: 'profile_busy' });
-        }
-        if (external && sessionId) {
-          checkAgentConnection(sessionId);
-          const fanTaskKey = `fanout:${fanOpId}:${target.id}`;
-          try {
-            return await agentProfileLeases.run(target.id, scopeFor(fanTaskKey), fn);
-          } finally {
-            for (const lease of agentProfileLeases.prepareFinish(sessionId, fanTaskKey, false)) {
-              lease.release(() => false);
-            }
-          }
-        }
-        return fn();
-      },
+      runWithProfile: (target, fn) => runFanoutWithProfileLease(target, fn, { external, sessionId, fanOpId, scopeFor }),
       onProgress(progress) {
         pushLiveEvent({
           opId: fanOpId,
@@ -2658,84 +3004,13 @@ async function dispatchBrowser(action, args, source, client) {
           progress: { done: progress.done, total: progress.total, succeeded: progress.succeeded, failed: progress.failed },
         });
       },
-      async openProfileTab(target, url, { timeoutMs }) {
-        if (isBitProfileId(target.id)) {
-          const rawId = rawBitId(target.id);
-          const connEntry = await bitBrowser.ensureProfileConnected(rawId);
-          setBitProfileRunning(rawId, true);
-          let page = null;
-          try {
-            page = await connEntry.conn.createPage({ url: 'about:blank', background: true });
-            await loadWithinDeadline(page, url, timeoutMs);
-            return {
-              profileId: target.id,
-              profileName: target.name,
-              provider: 'bitbrowser',
-              rawBitId: rawId,
-              conn: connEntry.conn,
-              page,
-              engine: new BrowserEngine({ view: { webContents: page }, id: 'mpf-' + randomUUID().slice(0, 8) }),
-            };
-          } catch (error) {
-            if (page) {
-              await connEntry.conn.send('Target.closeTarget', { targetId: page.targetId }).catch(() => {});
-            }
-            const remaining = [...windows.values()].filter(e => e.profileId === target.id);
-            if (!remaining.length) {
-              await bitBrowser.handleTaskFinished(rawId, { hasRemainingWork: false }).catch(() => {});
-            }
-            throw error;
-          }
-        }
-        const existingInst = chromeProvider.getInstance(target.id);
-        if (existingInst?.proxyRestartRequired) {
-          throw Object.assign(Error('该 Profile 的代理模式已切换，请先重启 Profile 使新路由生效。'), { code: 'profile_proxy_restart_required' });
-        }
-        const { proxyUpstream, requireProxy } = await resolveProxyOptionsForLocalProfile(target.id);
-        const extensionDirs = library?.extensionDirsForProfile(target.id) || [];
-        const wasRunning = Boolean(existingInst);
-        const opened = await chromeProvider.openTab(target.id, {
-          url: 'about:blank',
-          background: true,
-          launchMode: isSmoke ? 'headless' : (target.launchMode || 'behind'),
-          proxyUpstream,
-          requireProxy,
-          extensionDirs,
-          enableExtensionDebugging: true,
-          lang: target.lang || '',
-          timezone: target.timezone || '',
-          muted: true,
-        });
-        try {
-          await loadWithinDeadline(opened.page, url, timeoutMs);
-          return {
-            profileId: target.id,
-            profileName: target.name,
-            provider: 'chrome',
-            wasRunning,
-            conn: opened.instance.conn,
-            page: opened.page,
-            engine: new BrowserEngine({ view: { webContents: opened.page }, id: 'mpf-' + randomUUID().slice(0, 8) }),
-          };
-        } catch (error) {
-          await opened.instance.conn.send('Target.closeTarget', { targetId: opened.page.targetId }).catch(() => {});
-          if (!wasRunning && ![...windows.values()].some(e => e.profileId === target.id)) {
-            await chromeProvider.closeProfile(target.id).catch(() => {});
-          }
-          throw error;
-        }
-      },
-      async closeProfileTab(handle) {
-        await handle.conn?.send('Target.closeTarget', { targetId: handle.page.targetId }).catch(() => {});
-        const remaining = [...windows.values()].filter(e => e.profileId === handle.profileId);
-        if (handle.provider === 'bitbrowser') {
-          if (!remaining.length) {
-            await bitBrowser.handleTaskFinished(handle.rawBitId, { hasRemainingWork: false }).catch(() => {});
-          }
-        } else if (!handle.wasRunning && !remaining.length) {
-          await chromeProvider.closeProfile(handle.profileId).catch(() => {});
-        }
-      },
+      openProfileTab: openProfileFanoutTab,
+      closeProfileTab: closeProfileFanoutTab,
+    });
+    return capSyncFanoutResponse(rawRes, {
+      saveToFile: args.saveToFile === true,
+      kind: 'fanout_profiles',
+      purpose: args.purpose || (args.group ? `分组巡检：${args.group}` : `多环境巡检 (${rawRes.total} 环境)`),
     });
   }
   if (action === 'diagnostic') return failureDiagnostics.read(args.id, args.image === true);
@@ -2755,20 +3030,32 @@ async function dispatchBrowser(action, args, source, client) {
   if (action === 'waitJob' || action === 'jobResult' || action === 'crawlRows') {
     checkJob(args.jobId);
     if (action === 'waitJob') return waitJob(args);
-    return action === 'jobResult' ? jobs.result(args) : crawls.rows(args);
+    if (action === 'jobResult') return jobs.result(args);
+    if (args.exportFormat) {
+      if (isCrawl(args.jobId)) return crawls.exportResults({ jobId: args.jobId, format: args.exportFormat, outputPath: args.exportPath });
+      if (isFanoutJob(args.jobId)) return fanoutJobs.exportResults({ jobId: args.jobId, format: args.exportFormat, outputPath: args.exportPath });
+      return jobs.exportResults({ jobId: args.jobId, format: args.exportFormat, outputPath: args.exportPath });
+    }
+    if (isFanoutJob(args.jobId)) return fanoutJobs.rows(args);
+    if (isCrawl(args.jobId)) return crawls.rows(args);
+    return jobs.rows(args);
   }
   if (action === 'stopJob') {
     checkJob(args.jobId);
-    return isCrawl(args.jobId) ? crawls.stop(args.jobId).then(crawlSummary) : jobs.stop(args.jobId);
+    if (isCrawl(args.jobId)) return crawls.stop(args.jobId).then(crawlSummary);
+    if (isFanoutJob(args.jobId)) return fanoutJobs.stop(args.jobId);
+    return jobs.stop(args.jobId);
   }
   if (action === 'cancelJob') {
     if (args.userConfirmed !== true) throw Error('请先确认用户要取消这一项任务。');
     const job = checkJob(args.jobId);
     if (!job) throw Error('找不到要取消的任务。');
     const profileId = jobProfileId(job);
-    const cancel = () => job.kind === 'crawl'
+    const cancel = () => isCrawl(job.id)
       ? crawls.cancel(job.id).then(crawlSummary).then(ledgerJob)
-      : jobs.cancel(job.id).then(ledgerJob);
+      : isFanoutJob(job.id)
+        ? fanoutJobs.cancel(job.id).then(ledgerJob)
+        : jobs.cancel(job.id).then(ledgerJob);
     if (!external || !sessionId || !profileId) return cancel();
     checkAgentConnection(sessionId);
     const scope = windows.get(job.windowId)?.taskScope;
@@ -2776,7 +3063,11 @@ async function dispatchBrowser(action, args, source, client) {
   }
   if (action === 'resumeJob') {
     const job = allJobs().find(item => item.id === args.jobId);
-    if (!job || (args.id && args.id !== job.windowId)) throw Error('找不到该窗口可恢复的任务。');
+    if (!job || (args.id && job.windowId && args.id !== job.windowId)) throw Error('找不到该窗口可恢复的任务。');
+    if (isFanoutJob(job.id)) {
+      if (job.status === 'running') return job;
+      return fanoutJobs.resume({ jobId: job.id, retryFailed: args.retryFailed === true });
+    }
     const id = job.windowId;
     const previous = windows.get(id) || closedTabs.get(id);
     const profileId = job.profileId || previous?.profileId;
@@ -2785,7 +3076,8 @@ async function dispatchBrowser(action, args, source, client) {
     }
     if (external) checkAgentProfile(profileId, sessionId);
     if (job.status === 'running') return job;
-    if (!job.hasCheckpoint || !['stopped', 'interrupted', 'failed'].includes(job.status)) {
+    const canRetryCrawl = isCrawl(job.id) && args.retryFailed === true && !['running', 'stopping'].includes(job.status);
+    if (!canRetryCrawl && (!job.hasCheckpoint || !['stopped', 'interrupted', 'failed'].includes(job.status))) {
       throw Error('这项任务没有可用的续跑断点。');
     }
     const resume = async () => {
@@ -2945,17 +3237,57 @@ async function dispatchWindowAction(action, args, source, client, sessionId, ent
   if (action === 'fanout') {
     checkLogin();
     if (entry.temporaryProfile) throw Object.assign(Error('请在持久 Profile 中运行登录态多标签并行提取。'), { code: 'persistent_profile_required' });
+    if (args.background === true) {
+      if (!entry.collectionEnabled) {
+        const advisory = await dispatch('requestCollection', { id: entry.id, reason: args.purpose || 'Agent 请求运行后台批量并行提取。请先切换至「批量采集」模式。' });
+        throw Error(advisory.instruction);
+      }
+      return fanoutJobs.submit({
+        windowId: entry.id,
+        profileId: entry.profileId,
+        kind: 'fanout',
+        purpose: args.purpose || `并行提取 (${args.urls?.length || 0} 页)`,
+        spec: {
+          urls: args.urls,
+          concurrency: args.concurrency,
+          mode: args.mode || 'article',
+          selector: args.selector,
+          fields: args.fields,
+          readySelector: args.readySelector,
+          scrollSteps: args.scrollSteps || 0,
+          scrollDelayMs: args.scrollDelayMs || 250,
+          feedPrefix: args.feedPrefix || '',
+          feedAllowSubdomains: args.feedAllowSubdomains === true,
+          feedPick: args.feedPick,
+          feedGraphqlOperation: args.feedGraphqlOperation || '',
+          fastLoad: args.fastLoad !== false,
+          resourcePolicy: args.resourcePolicy || 'turbo',
+          retries: args.retries ?? 1,
+          timeoutMs: args.timeoutMs,
+          maxChars: args.maxChars,
+        },
+      });
+    }
     const conn = isBitProfileId(entry.profileId)
       ? bitBrowser.getConnection(rawBitId(entry.profileId))?.conn
       : chromeProvider.getInstance(entry.profileId)?.conn;
     if (!conn || !conn.isOpen()) throw Error('当前 Profile 连接未就绪，无法并行提取。');
-    return runAuthenticatedFanout({
+    const rawRes = await runAuthenticatedFanout({
       urls: args.urls,
       concurrency: args.concurrency,
       mode: args.mode,
       selector: args.selector,
       fields: args.fields,
       readySelector: args.readySelector,
+      scrollSteps: args.scrollSteps || 0,
+      scrollDelayMs: args.scrollDelayMs || 250,
+      feedPrefix: args.feedPrefix || '',
+      feedAllowSubdomains: args.feedAllowSubdomains === true,
+      feedPick: args.feedPick,
+      feedGraphqlOperation: args.feedGraphqlOperation || '',
+      fastLoad: args.fastLoad !== false,
+      resourcePolicy: args.resourcePolicy || 'turbo',
+      retries: args.retries ?? 0,
       timeoutMs: args.timeoutMs,
       maxChars: args.maxChars,
       onProgress(progress) {
@@ -2975,19 +3307,20 @@ async function dispatchWindowAction(action, args, source, client, sessionId, ent
           progress: { done: progress.done, total: progress.total, succeeded: progress.succeeded, failed: progress.failed },
         });
       },
-      async openWorkerTab(url, { timeoutMs }) {
+      async acquireWorkerTab() {
         const page = await conn.createPage({ url: 'about:blank', background: true });
-        try {
-          await page.loadURL(url, { timeoutMs });
-          return { page, engine: new BrowserEngine({ view: { webContents: page }, id: 'fanout-' + randomUUID().slice(0, 8) }) };
-        } catch (error) {
-          await conn.send('Target.closeTarget', { targetId: page.targetId }).catch(() => {});
-          throw error;
-        }
+        return { page, engine: new BrowserEngine({ view: { webContents: page }, id: 'fanout-' + randomUUID().slice(0, 8) }) };
       },
-      async closeWorkerTab({ page }) {
+      async releaseWorkerTab({ page }) {
         await conn.send('Target.closeTarget', { targetId: page.targetId }).catch(() => {});
       },
+    });
+    return capSyncFanoutResponse(rawRes, {
+      saveToFile: args.saveToFile === true,
+      windowId: entry.id,
+      profileId: entry.profileId,
+      kind: 'fanout',
+      purpose: args.purpose || `并行提取 (${rawRes.total} 页)`,
     });
   }
   if (action === 'wait') {
@@ -3947,6 +4280,45 @@ async function handleShellRequest(action, args) {
     case 'stopJob':
     case 'resumeJob':
     case 'status': return dispatch(action, args, 'human');
+    case 'cancelJob': return dispatch('cancelJob', { jobId: args.jobId, userConfirmed: true }, 'human');
+    case 'retryFailedJob': return dispatch('resumeJob', { jobId: args.jobId, retryFailed: true }, 'human');
+    case 'exportJob': {
+      const job = allJobs().find(j => j.id === args.jobId);
+      if (!job) throw Error('找不到该采集任务。');
+      const fmt = ['csv', 'jsonl', 'json'].includes(args.format) ? args.format : 'csv';
+      const safeName = String(job.purpose || job.kind || 'collection').replace(/[\\/:*?"<>|\s]+/g, '_').slice(0, 40) || 'collection';
+      const defaultPath = path.join(app.getPath('downloads'), `${safeName}_${job.id.slice(0, 8)}.${fmt}`);
+      let targetPath = args.outputPath;
+      if (!targetPath && !isSmoke) {
+        const picked = await dialog.showSaveDialog(host, {
+          title: `导出采集结果 (${fmt.toUpperCase()})`,
+          defaultPath,
+          filters: fmt === 'csv'
+            ? [{ name: 'CSV 表格 (Excel 兼容)', extensions: ['csv'] }]
+            : fmt === 'jsonl'
+              ? [{ name: 'JSONL (NDJSON)', extensions: ['jsonl', 'ndjson'] }]
+              : [{ name: 'JSON', extensions: ['json'] }],
+        });
+        if (picked.canceled || !picked.filePath) return { canceled: true };
+        targetPath = picked.filePath;
+      } else if (!targetPath) {
+        targetPath = defaultPath;
+      }
+      const res = isCrawl(job.id)
+        ? await crawls.exportResults({ jobId: job.id, format: fmt, outputPath: targetPath })
+        : isFanoutJob(job.id)
+          ? await fanoutJobs.exportResults({ jobId: job.id, format: fmt, outputPath: targetPath })
+          : await jobs.exportResults({ jobId: job.id, format: fmt, outputPath: targetPath });
+      if (!isSmoke && res?.outputPath) shell.showItemInFolder(res.outputPath);
+      return res;
+    }
+    case 'openJobFolder': {
+      const job = allJobs().find(j => j.id === args.jobId);
+      const file = job?.rowsFile || job?.resultFile;
+      if (!file) throw Error('该任务尚无结果目录。');
+      shell.showItemInFolder(file);
+      return { opened: true };
+    }
     default: throw Error('未知软件操作。');
   }
 }
@@ -4129,12 +4501,61 @@ async function start() {
     },
   });
 
-  crawlBrowser = new ChromeCrawlBrowserPool({ chromeProvider });
+  crawlBrowser = new ChromeCrawlBrowserPool({
+    chromeProvider,
+    async profileConnProvider({ profileId }) {
+      if (isBitProfileId(profileId)) {
+        const rawId = rawBitId(profileId);
+        const bitEntry = await bitBrowser.ensureProfileConnected(rawId);
+        setBitProfileRunning(rawId, true);
+        return { conn: bitEntry.conn, provider: 'bitbrowser', profileId };
+      }
+      const inst = chromeProvider.getInstance(profileId);
+      if (inst?.conn?.isOpen()) return { conn: inst.conn, provider: 'chrome', profileId };
+      const { proxyUpstream, requireProxy } = await resolveProxyOptionsForLocalProfile(profileId);
+      const extensionDirs = library?.extensionDirsForProfile(profileId) || [];
+      const meta = profiles.get(profileId);
+      const launched = await chromeProvider.ensureProfileRunning(profileId, {
+        launchMode: isSmoke ? 'headless' : (meta?.launchMode || 'behind'),
+        proxyUpstream,
+        requireProxy,
+        extensionDirs,
+        enableExtensionDebugging: true,
+        lang: meta?.lang || '',
+        timezone: meta?.timezone || '',
+        muted: true,
+      });
+      return { conn: launched.conn, provider: 'chrome', profileId };
+    },
+    async presentVerification({ page, profileId }) {
+      if (profileId && isBitProfileId(profileId)) {
+        const bitConn = bitBrowser.getConnection(rawBitId(profileId))?.conn;
+        if (bitConn?.setWindowBoundsForTarget && page?.targetId) {
+          await bitConn.setWindowBoundsForTarget(page.targetId, { windowState: 'normal' }).catch(() => {});
+        }
+      }
+      await page?.bringToFront?.().catch(() => {});
+    },
+  });
   crawls = new CrawlManager({
     root: dataPath('crawler'),
     getWindow: id => windows.get(id),
     onChange: backgroundChanged,
+    onJobEnd: jobId => crawlBrowser?.closeJob(jobId),
+    async resolveHttpProxy(profileId) {
+      if (!profileId || isBitProfileId(profileId)) return null;
+      const inst = chromeProvider.getInstance(profileId);
+      if (inst?.bridge?.url) return inst.bridge.url;
+      const up = await profileProxies?.resolveUpstream(profileId).catch(() => null);
+      if (up && /^https?:\/\//i.test(up)) return up;
+      return null;
+    },
     browserPage: details => crawlBrowser.page(details),
+  });
+  fanoutJobs = new FanoutJobManager({
+    root: dataPath('fanout-jobs'),
+    onChange: backgroundChanged,
+    executeJob: executeFanoutBackgroundJob,
   });
 
   // OS sleep/unlock resilience (#18): probe all active CDP sessions after system resume.
@@ -4202,6 +4623,7 @@ app.on('before-quit', event => {
     passwordCsvImporter.disposeAll(),
     jobs?.close(),
     crawls?.close(),
+    fanoutJobs?.close(),
     gateway?.close(),
     library?.flush?.({ syncOpen: true }),
     stateWrite,

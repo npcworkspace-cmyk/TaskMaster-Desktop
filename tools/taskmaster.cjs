@@ -82,9 +82,24 @@ const crawlProject = { type: 'object', additionalProperties: false, required: ['
   maxPages: integer(1, 5000),
   concurrency: integer(1, 16), perOrigin: integer(1, 8), maxBytes: integer(1024, 8388608), retries: integer(0, 4),
   deadlineMs: integer(1000, 43200000), requestTimeoutMs: integer(500, 120000),
-  render: { enum: ['http', 'browser'], description: 'http is the fast default for public HTML, JSON and text. browser runs JavaScript in an isolated Chromium session. Neither shares Profile cookies or login.' },
-  strategy: { enum: ['auto', 'fast', 'cautious'], description: 'Default auto starts fast. In Chromium only, if a successful page misses readySelector after optional media was blocked, retry once with ordinary loading and limit subsequent work on that origin to one page at a time. fast pins the light policy. cautious allows all resources and at most one page per origin and two overall. Verification always needs the user.' },
-  readySelector: { type: 'string', maxLength: 300, description: 'Wait for this CSS selector in browser mode' },
+  render: { enum: ['http', 'browser'], description: 'http is fastest for public HTML/JSON/text. browser runs JavaScript via warm-pooled Chromium tabs.' },
+  authenticated: { type: 'boolean', description: 'Requires render:"browser". Runs inside the owning Profile (both Native Chrome and BitBrowser) with real cookies, proxy, fingerprint, and foreground verification handoff.' },
+  useProfileProxy: { type: 'boolean', description: 'For Native Chrome Profiles with a configured proxy, route http crawl requests through the Profile proxy bridge.' },
+  resourcePolicy: { enum: ['turbo', 'media', 'none'], description: 'Browser resource blocking policy. Default turbo blocks images, fonts, video/audio, and trackers for maximum speed; media blocks audio/video; none loads all resources.' },
+  extractMode: { enum: ['raw', 'article', 'table', 'rows'], description: 'Structured browser extraction mode: raw (title+text+links), article (clean Shadow-DOM Markdown), table (structured tables), or rows (selector + fields).' },
+  selector: { type: 'string', maxLength: 320, description: 'CSS selector for extractMode:"rows" or optional table container.' },
+  fields,
+  maxChars: integer(200, 65536),
+  scrollSteps: { ...integer(0, 20), description: 'Optional incremental auto-scroll steps per page in browser mode (stops early when page height plateaus).' },
+  scrollDelayMs: integer(100, 2000),
+  linkSelector: { type: 'string', maxLength: 300, description: 'Optional CSS selector restricting links followed when followLinks:true.' },
+  urlPattern: { type: 'string', maxLength: 200, description: 'Optional regex filtering discovered URLs when followLinks:true.' },
+  feedPrefix: { type: 'string', maxLength: 200, description: 'Optional API path prefix to capture 2xx JSON/GraphQL responses during browser crawl.' },
+  feedAllowSubdomains: boolean,
+  feedPick: { type: 'array', maxItems: 24, items: string },
+  feedGraphqlOperation: { type: 'string', maxLength: 120 },
+  strategy: { enum: ['auto', 'fast', 'cautious'], description: 'Default auto starts with turbo resource blocking and domcontentloaded early triggering, falling back to cautious on readiness timeout. cautious loads all resources at lower concurrency.' },
+  readySelector: { type: 'string', maxLength: 300, description: 'CSS selector to wait for in browser mode (MutationObserver instant wake).' },
   maxOutputBytes: integer(1024, 536870912),
 } };
 const actionProperties = {
@@ -356,38 +371,66 @@ const tools = [
   tool('browser_resume_verification', 'resumeVerification', 'Hand back the same paused tab only after the user explicitly tells you here that they completed human verification. For an expired Chromium crawl verification, supply its jobId with the owning window id. This resumes the same session without a Desktop click.', {
     id, jobId: string, userConfirmed: { type: 'boolean', const: true },
   }, ['id', 'userConfirmed']),
-  tool('browser_crawl', 'crawl', 'Start a bounded public-page crawl in a Profile in 批量采集. Default HTTP extracts page text and links or returns the JSON/text body. Use browser render for JavaScript. Neither renderer inherits Profile login. Use extract/feed on a signed-in tab.', {
+  tool('browser_crawl', 'crawl', 'Start a bounded high-speed crawl in a Profile in 批量采集. Supports public http/browser crawl OR authenticated:true browser crawl inside the owning Native Chrome / BitBrowser Profile with turbo resource blocking, domcontentloaded early trigger, structured extraction (article/table/rows), auto-scroll, API feed capture, durable checkpoints, and CSV/JSONL export.', {
     id, project: crawlProject,
   }, ['id', 'project']),
-  tool('browser_fanout', 'fanout', 'Batch extract in parallel: either 1–25 urls in one logged-in window (id + urls), OR 1–50 profiles visiting one url with queued launches and guaranteed auto-close (profiles + url). Isolated to crawl/full toolsets.', {
+  tool('browser_fanout', 'fanout', 'High-speed parallel extraction across Chrome and BitBrowser with warm worker tab reuse, turbo resource blocking, domcontentloaded early trigger, auto-scroll, API feed capture, and auto-retry: pass id + urls (up to 50 sync / 2000 background), profiles + url, group + url, or per-profile targets:[{profile,url}]. Set background:true for resumable NDJSON jobs with pause/resume/retryFailed and CSV export.', {
     id,
-    urls: { type: 'array', minItems: 1, maxItems: 25, items: string },
-    profiles: { type: 'array', minItems: 1, maxItems: 50, items: { type: 'string', minLength: 1, maxLength: PROFILE_VALUE_LIMIT }, description: 'Multi-profile sweep: 1–50 profile IDs/names.' },
-    url: { ...string, description: 'Target HTTP(S) URL for multi-profile sweep.' },
-    concurrency: integer(1, 4),
+    urls: { type: 'array', minItems: 1, maxItems: 2000, items: string },
+    profiles: { type: 'array', minItems: 1, maxItems: 500, items: { type: 'string', minLength: 1, maxLength: PROFILE_VALUE_LIMIT }, description: 'Multi-profile sweep: 1–500 profile IDs/names (Chrome or BitBrowser).' },
+    group: { type: 'string', minLength: 1, maxLength: 100, description: 'Sweep all Profiles matching this group name (Chrome and/or BitBrowser).' },
+    provider: { enum: ['all', 'chrome', 'bitbrowser'], description: 'Optional provider filter when sweeping by group.' },
+    targets: {
+      type: 'array', minItems: 1, maxItems: 500,
+      description: 'Per-profile custom URL pairs for heterogeneous multi-profile sweeps.',
+      items: {
+        type: 'object', additionalProperties: false, required: ['profile', 'url'],
+        properties: {
+          profile: { type: 'string', minLength: 1, maxLength: PROFILE_VALUE_LIMIT },
+          url: string,
+        },
+      },
+    },
+    url: { ...string, description: 'Target HTTP(S) URL for profiles/group sweep.' },
+    purpose: { type: 'string', maxLength: 160, description: 'Short task title shown in Desktop Jobs and Live Actions.' },
+    background: { type: 'boolean', description: 'Run asynchronously as a resumable NDJSON job (supports up to 2000 URLs or 500 Profiles, pause/resume/retryFailed, and CSV/JSONL export).' },
+    saveToFile: { type: 'boolean', description: 'Also persist synchronous results to NDJSON in the job ledger for CSV/JSONL export.' },
+    concurrency: integer(1, 6),
     mode: { enum: ['article', 'table', 'rows'] },
-    selector: string, fields, readySelector: string, timeoutMs: integer(1000, 60000),
+    selector: string, fields, readySelector: string,
+    scrollSteps: integer(0, 20), scrollDelayMs: integer(100, 2000),
+    feedPrefix: { type: 'string', maxLength: 200 },
+    feedAllowSubdomains: boolean,
+    feedPick: { type: 'array', maxItems: 24, items: string },
+    feedGraphqlOperation: { type: 'string', maxLength: 120 },
+    fastLoad: { type: 'boolean', description: 'Default true: blocks non-essential images/fonts/media/trackers and triggers on domcontentloaded.' },
+    resourcePolicy: { enum: ['turbo', 'media', 'none'] },
+    retries: integer(0, 3),
+    timeoutMs: integer(1000, 60000),
     maxChars: integer(200, 65536),
   }),
-  tool('browser_crawl_rows', 'crawlRows', 'Read a bounded NDJSON page. Rows report requestedUrl, url, status, attempts, elapsedMs, strategy, fallbackReason when the policy changed, and title/text/links for HTML, data for JSON, text for plain text, or error. Set includeLinks:false or maxTextChars to reduce the reply. Saved results are unchanged. Continue with next as after. done becomes true when the job ends and all rows are read.', {
-    id, jobId: string, after: integer(0, 5000), limit: integer(1, 100),
+  tool('browser_crawl_rows', 'crawlRows', 'Read bounded NDJSON rows from a crawl, fanout, or streaming MJS job, OR export the full dataset directly to disk without consuming context tokens by passing exportFormat:"csv"|"jsonl"|"json".', {
+    id, jobId: string, after: integer(0, 50000), limit: integer(1, 100),
     includeLinks: { type: 'boolean', description: 'Defaults to true. Set false to omit each row’s links.' },
     maxTextChars: { ...integer(0, 65536), description: 'Maximum text length per row. 0 returns empty text when the row has text. Truncated text is marked with truncated:true.' },
-  }, ['id', 'jobId'], true),
-  tool('browser_jobs', 'jobs', 'Read the local task ledger across app restarts. Lists purpose, Profile, status, progress, canResume and canCancel. Set recoverableOnly:true for tasks with a saved checkpoint, or jobId for one task. If the user’s request matches several tasks, show their name, Profile and progress so the user can choose.', {
+    exportFormat: { enum: ['csv', 'jsonl', 'json'], description: 'Export the full job results directly to disk (UTF-8 BOM CSV for Excel, JSONL, or JSON) and return outputPath + rowCount.' },
+    exportPath: { type: 'string', maxLength: 1024, description: 'Optional absolute destination file path when exportFormat is set.' },
+  }, ['jobId'], true),
+  tool('browser_jobs', 'jobs', 'Read the local task ledger across app restarts. Lists purpose, Profile, provider (chrome/bitbrowser), status, progress, canResume, canRetryFailed, canExport and canCancel.', {
     id, jobId: string, recoverableOnly: boolean, limit: integer(1, 100),
   }, [], true),
   tool('browser_wait_job', 'waitJob', 'Wait up to 30 seconds for this job to settle. Inspect job.verification on a Chromium crawl. If its state is expired, stop polling and wait for the user to confirm in chat, then call browser_resume_verification with the owning window and jobId. Otherwise repeat when ready is false.', {
     jobId: string, timeoutMs: integer(50, 30000),
   }, ['jobId'], true),
-  tool('browser_job_result', 'jobResult', 'Read a completed MJS job’s managed JSON result in bounded text chunks. Continue with next as offset until done. For crawl jobs use browser_crawl_rows.', {
+  tool('browser_job_result', 'jobResult', 'Read a completed MJS job’s managed JSON result in bounded text chunks. Continue with next as offset until done. For streaming rows (api.emit) or crawl/fanout jobs use browser_crawl_rows.', {
     jobId: string, offset: integer(0, 524288), limit: integer(1, 20000),
   }, ['jobId'], true),
-  tool('browser_submit_job', 'submitJob', 'Run custom offline steps after user enables 批量采集. Read taskmaster://docs/job-contract first. Named run({observe,act,extract,wait,feed,checkpoint,progress,recovered}) export, no imports.', {
+  tool('browser_submit_job', 'submitJob', 'Run a standardized custom .mjs driver in background after user switches Profile to 批量采集. Read taskmaster://docs/job-contract first (provides 3 minimal templates and fast driver API: setResourceBlocking, goto, scroll, sleep, observe, act, extract, wait, feed, emit, emitBatch, step, checkpoint, progress, recovered).', {
     id, filename: { ...string, description: 'Absolute path to a local UTF-8 .mjs file of at most 256 KiB.' }, project, diagnostics,
   }, ['id', 'filename', 'project']),
-  tool('browser_resume_job', 'resumeJob', 'Resume a previously approved task from its checkpoint in the original Profile, including after app restart. Pass its jobId from browser_jobs. A new mode switch is unnecessary. If supplied, id must be the original owning window.', {
+  tool('browser_resume_job', 'resumeJob', 'Resume a paused/interrupted/failed job from its checkpoint, or set retryFailed:true to retry ONLY the failed URLs/Profiles of a crawl or fanout job without re-running succeeded items.', {
     id, jobId: string,
+    retryFailed: { type: 'boolean', description: 'Retry ONLY failed items of a crawl or fanout job while preserving all already-succeeded rows.' },
   }, ['jobId']),
   tool('browser_script_versions', 'scriptVersions', 'List retained reusable MJS versions for this window Profile.', { id }, ['id'], true),
   tool('browser_rerun_script', 'rerunScript', 'Start one historical script version as a fresh job in the same Profile in collection mode.', {
